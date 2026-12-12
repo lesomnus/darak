@@ -54,7 +54,9 @@
 # another team, mounted in both tiers — this one included, so darak can serve
 # it. The roster key is strict, so this tier has to know it before a roster
 # that uses it lands.
-ARG USERSYNC_VERSION=9140f29c0c62c7e8f121ffced965963a077ea15e
+# b659740 adds `create: true` on a share (usersync#39) and retries blocked
+# shares every minute — same reason: the key has to be known here first.
+ARG USERSYNC_VERSION=b6597409d5b9afee7dc92ab2f45bf4145c4a62d1
 
 FROM golang:1.27-trixie AS build
 WORKDIR /src
