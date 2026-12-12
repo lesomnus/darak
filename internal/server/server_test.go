@@ -476,6 +476,17 @@ func TestErrnoToStatus(t *testing.T) {
 	}
 }
 
+// A write into a reader's read-only view fails with EROFS in the helper. That is
+// a refusal, and it has to read as one: 403, not a 500 that sends somebody
+// looking for a server fault.
+func TestReadOnlyMountIsForbidden(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeFSError(rec, &vfs.Errno{Op: "create", Path: "views/r/t/x", Err: unix.EROFS})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("EROFS = %d %s, want 403", rec.Code, rec.Body)
+	}
+}
+
 func TestLogoutClearsTheCookie(t *testing.T) {
 	h := newHarness(t, fakeAuth{ok: true})
 	c := h.login("alice")
