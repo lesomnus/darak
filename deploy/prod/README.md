@@ -17,7 +17,7 @@ docker compose up -d --build
 usersync는 아직 태그된 릴리즈가 없어서 **커밋 해시**로 고정합니다:
 
 ```
-USERSYNC_VERSION=379b8649f35abbe147056ba37d2527c604fd170a
+USERSYNC_VERSION=9140f29c0c62c7e8f121ffced965963a077ea15e
 ```
 
 `lesomnus/usersync`의 `main` HEAD입니다. 올릴 때는 그 저장소에서 `git rev-parse HEAD`를
