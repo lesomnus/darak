@@ -38,6 +38,19 @@ export function formatDate(iso: string): string {
   return `${(sameYear ? THIS_YEAR : OTHER_YEAR).format(d)} ${AT_TIME.format(d)}`
 }
 
+const DAY = new Intl.DateTimeFormat('ko-KR', { year: 'numeric', month: 'numeric', day: 'numeric' })
+
+/**
+ * The last day a share is in force, from the instant it ends. The roster says
+ * "until 2027-03-31" meaning through that day, and the server is told the
+ * instant after it, so the day to show is the one just before that instant.
+ */
+export function formatShareUntil(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return DAY.format(new Date(d.getTime() - 1))
+}
+
 const IMAGE = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'heic', 'avif']
 const VIDEO = ['mp4', 'mov', 'avi', 'mkv', 'webm']
 const AUDIO = ['mp3', 'wav', 'flac', 'm4a', 'ogg']

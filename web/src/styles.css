@@ -879,6 +879,23 @@ main {
   margin-left: 0.35rem;
   color: var(--muted);
 }
+.name .share-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  vertical-align: middle;
+  margin-left: 0.45rem;
+  padding: 0 0.4rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  font-size: var(--t-xs);
+  line-height: 1.4;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.name .share-badge .until {
+  opacity: 0.8;
+}
 .row .icon {
   display: flex;
   align-items: center;
@@ -1600,6 +1617,19 @@ dialog menu {
   font-size: 0.9375rem;
   font-weight: 600;
   margin: 0 0 0.35rem;
+}
+.team-shares {
+  margin-top: 0.5rem;
+}
+.team-shares p {
+  margin: 0 0 0.2rem;
+}
+.team-shares ul {
+  margin: 0;
+  padding-left: 1.1rem;
+}
+.team-shares li[data-expired] {
+  opacity: 0.6;
 }
 .members {
   list-style: none;

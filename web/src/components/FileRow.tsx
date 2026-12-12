@@ -1,8 +1,8 @@
 import * as Menu from '@radix-ui/react-dropdown-menu'
 import { useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
-import type { Entry } from '../types'
+import type { Entry, ShareMark } from '../types'
 import type { Folded, Match } from '../lib/fuzzy'
-import { formatDate, formatSize, iconFor, TRASH_DIR } from '../lib/format'
+import { formatDate, formatShareUntil, formatSize, iconFor, TRASH_DIR } from '../lib/format'
 import { Icon } from './Icon'
 
 /**
@@ -167,6 +167,7 @@ export function FileRow({
             <Icon name="lock" size={14} aria-label="접근 권한 없음" />
           </span>
         )}
+        {entry.share && <ShareBadge mark={entry.share} />}
       </span>
       {/* Wrapped so the two can move together. On a wide screen the wrapper is
           `display: contents` and they are columns of the row; on a narrow one it
@@ -330,4 +331,25 @@ export function Marked({ text, positions }: { text: string; positions?: number[]
   }
   if (at < text.length) out.push(text.slice(at))
   return <>{out}</>
+}
+
+/**
+ * Says a folder is one end of a share, and with whom. The other team reads and
+ * writes it too, which is worth knowing before deleting something in it — and
+ * the date is when they stop being able to.
+ */
+function ShareBadge({ mark }: { mark: ShareMark }) {
+  const with_ = mark.with.join(', ')
+  const until = mark.until ? formatShareUntil(mark.until) : ''
+  const title =
+    `${with_} 팀과 같이 쓰는 폴더입니다` +
+    (until ? ` (${until}까지)` : '') +
+    ' — 양쪽 팀 모두 읽고 쓸 수 있습니다'
+  return (
+    <span className="share-badge" title={title}>
+      <Icon name="team" size={13} aria-hidden />
+      {with_}
+      {until && <span className="until">~{until}</span>}
+    </span>
+  )
 }

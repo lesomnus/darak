@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
-import { formatDate, formatSize } from '../lib/format'
+import { formatDate, formatShareUntil, formatSize } from '../lib/format'
 import { Icon } from './Icon'
 import { Identities } from './Identities'
 import type {
@@ -12,6 +12,7 @@ import type {
   Inventory,
   TeamChange,
   TeamsView,
+  Share,
   TeamView,
 } from '../types'
 
@@ -434,6 +435,45 @@ const APPLY_STEPS: { key: string; label: string }[] = [
 const changeKey = (team: string, user: string) => `${team} ${user}`
 
 /**
+ * The shares a team is on either end of. Read-only: a share is declared in the
+ * roster, because it is made as a mount when the server starts, and ending it
+ * is removing the line there — so the panel says what is in force and when it
+ * ends, and leaves the change to whoever edits the roster.
+ */
+function TeamShares({ team, shares }: { team: string; shares: Share[] }) {
+  return (
+    <div className="team-shares">
+      <p className="muted small">같이 쓰는 폴더</p>
+      <ul className="small">
+        {shares.map((s) => {
+          const giving = s.team === team
+          const until = s.until ? formatShareUntil(s.until) : ''
+          return (
+            <li key={`${s.team}/${s.path}>${s.to}`} data-expired={s.expired || undefined}>
+              {giving ? (
+                <>
+                  <code>{s.path}</code> → <strong>{s.to}</strong>
+                  <span className="muted"> ({s.to}/{s.at})</span>
+                </>
+              ) : (
+                <>
+                  <strong>{s.team}</strong>/<code>{s.path}</code> → <code>{s.at}</code>
+                </>
+              )}
+              {s.expired ? (
+                <span className="muted"> · {until} 만료됨 — roster에서 지워도 됩니다</span>
+              ) : (
+                until && <span className="muted"> · {until}까지</span>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
+/**
  * Team membership, staged and applied together.
  *
  * Driven by /api/teams, which returns only the teams the caller may change --
@@ -588,6 +628,7 @@ function Teams({
                 onAdd={(user) => toggle(g.name, user, true, g.members.includes(user))}
               />
             )}
+            {g.shares && g.shares.length > 0 && <TeamShares team={g.name} shares={g.shares} />}
           </div>
         )
       })}

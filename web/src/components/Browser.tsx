@@ -51,6 +51,9 @@ export function Browser({
   const dialogs = useDialogs()
   const prefs = useViewPrefs()
   const [entries, setEntries] = useState<Entry[] | null>(null)
+  // Where this folder's trash is, as the server reports it. Null until a
+  // listing arrives, and then the path is the fallback.
+  const [listedDomain, setDomain] = useState<string | null>(null)
   const [loadError, setLoadError] = useState('')
   const [upload, setUpload] = useState<UploadState | null>(null)
   const uploadAbort = useRef<AbortController | null>(null)
@@ -165,7 +168,9 @@ export function Browser({
   const reload = useCallback(async () => {
     setLoadError('')
     try {
-      setEntries((await api.list(path)).entries)
+      const listing = await api.list(path)
+      setEntries(listing.entries)
+      setDomain(listing.domain ?? null)
     } catch (e) {
       setEntries(null)
       setLoadError(e instanceof Error ? e.message : '불러오지 못했습니다.')
@@ -174,6 +179,7 @@ export function Browser({
 
   useEffect(() => {
     setEntries(null)
+    setDomain(null)
     // Opening a directory puts you at ITS top. Without this the window keeps
     // whatever offset the previous listing was scrolled to, which with
     // windowing means arriving in the middle of a list you have not seen the
@@ -310,7 +316,9 @@ export function Browser({
   }
 
   function openTrash() {
-    const domain = domainRoot(path)
+    // The server's answer when it gave one: inside a share the trash is the
+    // share's own, which the path alone cannot tell.
+    const domain = listedDomain ?? domainRoot(path)
     if (!domain) {
       onError('휴지통은 내 폴더나 팀 폴더 안에서 볼 수 있습니다.')
       return
