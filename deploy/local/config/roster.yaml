@@ -9,42 +9,43 @@
 # rebuilt on every start with every file still belonging to the right person.
 # Destroy the container, bring it back, and check with stat(1).
 
+# Membership is declared on the group (`members`), not on the user — the
+# roster schema usersync reads. erin is listed although disabled: a disabled
+# account keeps its place, and it is usersync that leaves it out of the group.
 groups:
   - name: team-a
     gid: 10001
     description: Perception team
     owners: [bob]              # may add/remove members from the web page
+    members: [alice, bob, erin]
   - name: team-b
     gid: 10002
     description: Planning team
     owners: [carol]
+    members: [bob, carol]
 
 users:
   - name: alice
     uid: 3001
     full_name: Alice Kim
-    groups: [team-a]
 
   - name: bob
     uid: 3002
     full_name: Bob Lee
-    groups: [team-a, team-b]
 
   - name: carol
     uid: 3003
     full_name: Carol Choi
-    groups: [team-b]
 
   - name: dave
     uid: 3004
-    full_name: Dave Park          # no groups -> home only
+    full_name: Dave Park          # in no group -> home only
 
   # Two lifecycle states worth having present, because they are the ones with
   # no equivalent in the old users.conf and therefore never got exercised.
   - name: erin
     uid: 3005
     full_name: Erin Jung
-    groups: [team-a]
     status: disabled              # on leave: SMB off, home and uid kept
 
   - name: frank
