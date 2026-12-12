@@ -91,7 +91,7 @@ func TestPruneDropsWhatGitAgreesWith(t *testing.T) {
 	o.Prune([]Issue{
 		{Kind: IssueRedundant, Group: "team-a", Field: "members", Name: "bob"},
 		{Kind: IssueDangling, Group: "gone"},
-		{Kind: IssueRedundant, User: "carol"},
+		{Kind: IssueRedundant, Field: "status", Name: "carol"}, // how usersync names an account
 		{Kind: IssueInvalid, Group: "team-a", Field: "owners", Name: "bob"}, // kept: a person must look
 	})
 	if len(o.Groups) != 1 || len(o.Groups[0].Members) != 0 || len(o.Groups[0].Owners) != 1 {

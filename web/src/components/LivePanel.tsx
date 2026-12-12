@@ -199,8 +199,8 @@ export function LivePanel({
 }
 
 function describeIssue(is: LiveIssue): string {
-  const what = is.user
-    ? `계정 ${is.user}`
+  const what = is.user || is.field === 'status'
+    ? `계정 ${is.user ?? is.name ?? ''}`
     : `${is.group ?? ''}${is.field ? `.${is.field}` : ''}${is.name ? ` ${is.name}` : ''}`
   switch (is.kind) {
     case 'dangling':

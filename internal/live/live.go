@@ -169,8 +169,14 @@ func (o *Overlay) Prune(issues []Issue) {
 			continue
 		}
 		switch {
-		case is.User != "":
-			o.Users = slices.DeleteFunc(o.Users, func(x User) bool { return x.Name == is.User })
+		case is.Field == "status" || is.User != "":
+			// usersync names an account's entry by field "status" and the
+			// account in Name; User is accepted too.
+			name := is.Name
+			if is.User != "" {
+				name = is.User
+			}
+			o.Users = slices.DeleteFunc(o.Users, func(x User) bool { return x.Name == name })
 		case is.Group != "" && is.Field == "":
 			o.Groups = slices.DeleteFunc(o.Groups, func(x Group) bool { return x.Name == is.Group })
 		case is.Group != "":
@@ -241,6 +247,14 @@ func (s *Store) load(b []byte) error {
 }
 
 func (s *Store) marshal() ([]byte, error) {
+	// Lists, never null: usersync decodes the file strictly, and an empty
+	// list is the unambiguous spelling of "nothing here".
+	if s.cur.Groups == nil {
+		s.cur.Groups = []Group{}
+	}
+	if s.cur.Users == nil {
+		s.cur.Users = []User{}
+	}
 	b, err := json.MarshalIndent(s.cur, "", "  ")
 	if err != nil {
 		return nil, err
