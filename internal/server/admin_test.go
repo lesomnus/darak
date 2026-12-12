@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/lesomnus/darak/internal/admin"
 	"github.com/lesomnus/darak/internal/auth"
-	"github.com/lesomnus/darak/internal/control"
 	"github.com/lesomnus/darak/internal/helperpool"
+	"github.com/lesomnus/darak/internal/live"
 	"github.com/lesomnus/darak/internal/vfs"
 )
 
@@ -62,20 +63,15 @@ func adminHarnessWith(t *testing.T, a auth.Authenticator) (*harness, *scriptRunn
 				`"users":[{"name":"alice","uid":3001,"status":"active"},` +
 				`{"name":"bob","uid":3002,"status":"active"},` +
 				`{"name":"carol","uid":3003,"status":"active"}]}`,
-			"usersync member add alice team-a":    "",
-			"usersync member add carol team-a":    "",
-			"usersync member add carol team-b":    "",
-			"usersync member remove alice team-a": "",
-			"usersync apply":                      "",
-			"usersync passwd bob":                 "Hd-ABCDEFGHIJKLMNOP\n",
-			"usersync passwd alice":               "Hd-QRSTUVWXYZ234567\n",
+			"usersync passwd bob":   "Hd-ABCDEFGHIJKLMNOP\n",
+			"usersync passwd alice": "Hd-QRSTUVWXYZ234567\n",
 		},
 		err: map[string]error{},
 	}
 	adm, err := admin.New(admin.Config{
-		Root:       base.root,
-		Runner:     run,
-		Controller: control.Local(run, "usersync"),
+		Root:   base.root,
+		Runner: run,
+		Live:   liveStore(t),
 		Resolver: mapResolver{
 			// alice is an ADMIN (gid 2000) and owns no team.
 			"alice": {UID: 3001, GID: 3001, Groups: []uint32{3001, 2000}},
@@ -100,6 +96,15 @@ func adminHarnessWith(t *testing.T, a auth.Authenticator) (*harness, *scriptRunn
 	}
 	base.srv = s.Handler()
 	return base, run
+}
+
+func liveStore(t *testing.T) *live.Store {
+	t.Helper()
+	s, err := live.Open(filepath.Join(t.TempDir(), "roster.live.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 // adminRoutes is every route behind the gate, with a body where one is needed.
@@ -280,8 +285,8 @@ func TestOwnerReachesTeamRoutesButNotTheAdminPage(t *testing.T) {
 	bob := h.login("bob")
 
 	rec := h.do("POST", "/api/teams/team-a/members", strings.NewReader(`{"user":"alice","member":true}`), bob)
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("owner changing their own team = %d %s, want 204", rec.Code, rec.Body)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"generation":1`) {
+		t.Fatalf("owner changing their own team = %d %s, want 200 with the generation", rec.Code, rec.Body)
 	}
 
 	// ...and the operator page is still closed to him.
@@ -295,17 +300,12 @@ func TestOwnerReachesTeamRoutesButNotTheAdminPage(t *testing.T) {
 // An owner is refused on a team they do not own, with 404 rather than 403 —
 // a signed-in stranger learns nothing about which teams exist.
 func TestOwnerIsRefusedOnAnotherTeam(t *testing.T) {
-	h, run := adminHarness(t)
+	h, _ := adminHarness(t)
 	bob := h.login("bob")
 
 	rec := h.do("POST", "/api/teams/team-b/members", strings.NewReader(`{"user":"alice","member":true}`), bob)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("owner on another team = %d %s, want 404", rec.Code, rec.Body)
-	}
-	for _, c := range run.calls {
-		if strings.Contains(c, "team-b") && strings.HasPrefix(c, "usersync member") {
-			t.Errorf("the refusal still ran %q", c)
-		}
 	}
 }
 
@@ -330,8 +330,8 @@ func TestAdminReachesAnyTeamRoute(t *testing.T) {
 
 	for _, team := range []string{"team-a", "team-b"} {
 		rec := h.do("POST", "/api/teams/"+team+"/members", strings.NewReader(`{"user":"carol","member":true}`), alice)
-		if rec.Code != http.StatusNoContent {
-			t.Errorf("admin on %s = %d %s, want 204", team, rec.Code, rec.Body)
+		if rec.Code != http.StatusOK {
+			t.Errorf("admin on %s = %d %s, want 200", team, rec.Code, rec.Body)
 		}
 	}
 }

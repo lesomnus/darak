@@ -27,18 +27,15 @@ import (
 	"github.com/lesomnus/darak/internal/activity"
 	"github.com/lesomnus/darak/internal/admin"
 	"github.com/lesomnus/darak/internal/auth"
-	"github.com/lesomnus/darak/internal/control"
 	"github.com/lesomnus/darak/internal/helperpool"
 	"github.com/lesomnus/darak/internal/identity"
-	"github.com/lesomnus/darak/internal/provision"
+	"github.com/lesomnus/darak/internal/live"
 	"github.com/lesomnus/darak/internal/run"
 	"github.com/lesomnus/darak/internal/server"
 	"github.com/lesomnus/darak/internal/share"
 	"github.com/lesomnus/darak/internal/sso"
 	"github.com/lesomnus/darak/internal/uiproc"
 	"github.com/lesomnus/darak/internal/vfs"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 func main() {
@@ -76,7 +73,8 @@ func realMain() error {
 		allowRemapped = flag.Bool("allow-remapped-uids", false, "start even though uids here are not the numbers on disk (see the error this suppresses)")
 		adminGroup    = flag.String("admin-group", admin.DefaultGroup, "POSIX group whose members may use the operator page; empty disables it")
 		anonymousUser = flag.String("anonymous-user", "", "OS account to serve unauthenticated web requests as, for public (roster `anonymous:`) folders; must exist in NSS, be in no group, and have no SMB credential. Empty disables anonymous access entirely")
-		controlAddr   = flag.String("control-addr", "", "gRPC address of the control plane — the service that edits the roster's source and lands the change (usersync then reconciles). When set, group changes go through it (and onboarding, once wired) instead of running usersync on this host; the transport is insecure, so use a loopback sidecar. Empty keeps the local `usersync member` path")
+		liveOverlay   = flag.String("live-overlay", "", "the live layer of the roster: where a permission changed from the web (members, owners, readers, suspensions) is written, for usersync to merge over the git roster and apply in every pod within seconds. Must be the path usersync.yaml's `overlay:` names. Empty means permissions are changed in the roster only")
+		liveStatus    = flag.String("live-status", "", "directory each pod's usersync reports what it applied in (usersync watch --status-dir), so a change can be shown as landed everywhere rather than just written")
 		usageInterval = flag.Duration("usage-interval", 30*time.Minute, "how often per-user disk usage is remeasured")
 		activityDir   = flag.String("activity", "/var/lib/darak/activity", "where the who-changed-what record is kept; empty disables it")
 		activityKeep  = flag.Duration("activity-keep", activity.DefaultKeep, "how long to keep activity records (permanent retention is a backup's job)")
@@ -91,13 +89,10 @@ func realMain() error {
 		oidcTenant     = flag.String("oidc-tenant", "", "required `tid` claim; mandatory for the multi-tenant Microsoft endpoints, where the issuer names no directory")
 		oidcDomains    = flag.String("oidc-email-domains", "", "comma-separated address domains to accept; empty accepts every address the tenant asserts")
 		oidcForward    = flag.Bool("sso-forward-auth", false, "trust a reverse proxy (oauth2-proxy behind Traefik ForwardAuth) that authenticates and hands the verified id_token on the Authorization header; darak still verifies it. No client secret or redirect URL is used; -oidc-client-id is the audience the token must carry (the proxy's client id)")
-		ssoTrustEmail  = flag.Bool("sso-trust-email", false, "bind an EXISTING account to an SSO identity on first sign-in without operator approval, when a trusted-domain address derives that account's name. Removes the approval step for members the roster already has; new identities still go through provisioning/approval. Requires -oidc-email-domains (refused without it)")
+		ssoTrustEmail  = flag.Bool("sso-trust-email", false, "bind an EXISTING account to an SSO identity on first sign-in without operator approval, when a trusted-domain address derives that account's name. Removes the approval step for members the roster already has; new identities still go through approval. Requires -oidc-email-domains (refused without it)")
 		identitiesFile = flag.String("identities", "/var/lib/darak/identities.json", "where approved identity mappings are kept; must NOT be on the data volume")
 		pendingFile    = flag.String("identity-requests", "/var/lib/darak/identity-requests.json", "where unapproved sign-in requests are queued")
 		journalFile    = flag.String("identity-journal", "/var/lib/darak/identity-journal.jsonl", "append-only record of every mapping change; empty disables it")
-
-		provisionFile = flag.String("provision-config", "", "rules for asking an external service to create an account for an SSO identity nobody has approved; empty means every unmapped identity waits for an administrator")
-		provisionPoll = flag.Duration("provision-reload", provision.DefaultPollInterval, "how often the provisioning rules are re-read; a broken file keeps the last good one")
 	)
 	flag.Parse()
 
@@ -206,31 +201,24 @@ func realMain() error {
 	// The operator surface is optional and off by nothing but an empty flag:
 	// with no admin group there is no page, and every route behind it answers
 	// exactly as it does for a signed-in user who is not an admin.
-	// The control plane, if a deployment runs one. Opened lazily — grpc.NewClient
-	// does not connect here — so a control plane that is briefly down at startup
-	// does not stop darak from starting. Insecure transport, for a loopback
-	// sidecar; anything over a network would want credentials here.
-	var ctrl *control.Controller
-	if *controlAddr != "" {
-		ctrl, err = control.Dial(*controlAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// The live layer: permissions changed from the web, merged over the git
+	// roster by usersync. Optional — without it, the web shows permissions and
+	// changes them nowhere.
+	var liveStore *live.Store
+	if *liveOverlay != "" {
+		liveStore, err = live.Open(*liveOverlay)
 		if err != nil {
-			return fmt.Errorf("control plane at %s: %w", *controlAddr, err)
+			return fmt.Errorf("live overlay at %s: %w", *liveOverlay, err)
 		}
-	} else {
-		// No sidecar: edit the roster.yaml on this host directly, through
-		// `usersync member` + `usersync apply`. This is the common, non-GitOps
-		// deployment. Onboarding is not auto-provisioned here (Local leaves
-		// Enrollment nil), so an unmapped SSO identity goes to the approval queue.
-		ctrl = control.Local(run.Exec{}, "usersync")
 	}
-	defer ctrl.Close()
 
 	var adm *admin.Admin
 	if *adminGroup != "" {
 		adm, err = admin.New(admin.Config{
 			Group:      *adminGroup,
 			Root:       *root,
-			Controller: ctrl,
+			Live:       liveStore,
+			LiveStatus: *liveStatus,
 		})
 		if err != nil {
 			return err
@@ -267,8 +255,6 @@ func realMain() error {
 		pending     *identity.Queue
 		journal     *identity.Journal
 		gate        server.AccountGate
-		provisioner *provision.Provisioner
-		watcher     *provision.Watcher
 	)
 	if *oidcIssuer != "" {
 		// Trust-email binds an account whenever a token carries an address whose
@@ -323,26 +309,6 @@ func realMain() error {
 		}
 		gate = theGate
 
-		// Auto-provisioning. Off unless a rules file is named, and it is a FILE
-		// rather than anything editable from the page on purpose: this is the one
-		// path where an account can appear without an administrator acting, so
-		// what it may do has to be a reviewed, deployed artifact.
-		//
-		// A file that will not load is fatal here, unlike a reload: the operator
-		// asked for this by naming it, and coming up with it silently inert would
-		// send everybody to the approval queue with nothing saying why.
-		if *provisionFile != "" {
-			watcher, err = provision.NewWatcher(*provisionFile, *provisionPoll)
-			if err != nil {
-				return err
-			}
-			provisioner = &provision.Provisioner{
-				Config: watcher.Config,
-				Gate:   theGate,
-			}
-			slog.Info("auto-provisioning enabled", "config", *provisionFile,
-				"rules", len(watcher.Config().Rules))
-		}
 		// Discovery now rather than on the first click, so a mistyped issuer is
 		// an error in the log at boot. It is a warning and not a failure: the
 		// password path has to keep working, and it is needed most when the
@@ -382,35 +348,28 @@ func realMain() error {
 	}
 
 	srv, err := server.New(server.Config{
-		FS:             fs,
-		Activity:       acts,
-		Shares:         shares,
-		Admin:          adm,
-		UI:             web,
-		Brand:          brand,
-		Auth:           auth.NTLM{Runner: run.Exec{}, Path: *ntlmAuthBin},
-		Passwords:      &auth.PasswordStore{Runner: run.Exec{}, Path: *smbpasswdBin},
-		SSO:            ssoProvider,
-		SSOForwardAuth: *oidcForward,
-		Identities:     identities,
-		Pending:        pending,
-		Journal:        journal,
-		Gate:           gate,
-		TrustEmail:     *ssoTrustEmail,
-		Controller:     ctrl,
-		Provision:      provisioner,
-		// Only report a provisioning status when there is one. Left as a non-nil
-		// closure that answers with the zero Status when disabled, the operator
-		// page reads "enabled" and then renders a null rules list — so a
-		// deployment with provisioning off (no watcher) leaves this nil, and
-		// handleProvisioning answers `enabled: false`.
-		ProvisionConfig:  provisionStatus(watcher),
+		FS:               fs,
+		Activity:         acts,
+		Shares:           shares,
+		Admin:            adm,
+		UI:               web,
+		Brand:            brand,
+		Auth:             auth.NTLM{Runner: run.Exec{}, Path: *ntlmAuthBin},
+		Passwords:        &auth.PasswordStore{Runner: run.Exec{}, Path: *smbpasswdBin},
+		SSO:              ssoProvider,
+		SSOForwardAuth:   *oidcForward,
+		Identities:       identities,
+		Pending:          pending,
+		Journal:          journal,
+		Gate:             gate,
+		TrustEmail:       *ssoTrustEmail,
 		SessionTTL:       *sessionTTL,
 		SecureCookies:    *secureCookies,
 		CookieKey:        cookieKey,
 		SessionEpochPath: *epochsFile,
 		MaxUpload:        *maxUpload,
 		AnonymousUser:    *anonymousUser,
+		Evict:            pool.Evict,
 	})
 	if err != nil {
 		return err
@@ -420,15 +379,6 @@ func realMain() error {
 	defer stop()
 
 	go housekeeping(ctx, pool, srv, shares)
-	if watcher != nil {
-		// The rules reload without a restart, for the reason the roster does: a
-		// restart drops every session, and a cost like that is what makes people
-		// stop making changes through the mechanism that was built for them.
-		go watcher.Run(ctx.Done(), func(err error) {
-			slog.Warn("provisioning rules could not be reloaded; the last good ones are still in force",
-				"err", err)
-		})
-	}
 	if acts != nil && *smbLog != "" {
 		go acts.Tail(ctx.Done(), *smbLog, *root, func(err error) {
 			slog.Warn("could not record an SMB activity event", "err", err)
@@ -541,15 +491,4 @@ func measureUsage(ctx context.Context, adm *admin.Admin, every time.Duration) {
 		case <-time.After(every):
 		}
 	}
-}
-
-// provisionStatus returns the operator page's provisioning-status source, or nil
-// when provisioning is not configured. nil is what makes handleProvisioning
-// answer `enabled: false`; a non-nil closure that returns the zero Status would
-// read as "enabled" with a null rules list, which crashes the page.
-func provisionStatus(w *provision.Watcher) func() provision.Status {
-	if w == nil {
-		return nil
-	}
-	return w.Status
 }
