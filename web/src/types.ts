@@ -122,25 +122,11 @@ export interface Branding {
  * and not something a link can choose.
  */
 export interface SSONotice {
-  /** '' when there is nothing to say; 'pending', 'error', or 'enrollment'. */
+  /** '' when there is nothing to say; 'pending' or 'error'. */
   kind: string
   message?: string
   /** The address the provider asserted, so the person can quote it. */
   address?: string
-  /** For 'enrollment': the id GET /api/sso/enrollment is followed by, and the
-   *  stage it started at, so the first paint is the real state. */
-  enrollment_id?: string
-  stage?: string
-}
-
-/** One reading of an in-progress onboarding (GET /api/sso/enrollment). */
-export interface EnrollmentProgress {
-  /** STAGE_REQUESTED | STAGE_CREATING | STAGE_AWAITING_APPROVAL | STAGE_READY |
-   *  STAGE_DENIED | STAGE_FAILED */
-  stage: string
-  message: string
-  /** The account name, once one exists (stage READY). */
-  account: string
 }
 
 /** One approved binding of a directory identity to an account. */
@@ -178,46 +164,6 @@ export interface IdentityView {
   pending: IdentityRequest[]
   problems: IdentityProblem[]
   warning?: string
-}
-
-/**
- * One auto-provisioning rule as it is currently applied.
- *
- * Read-only everywhere: the rules are a deployed file, because a page that
- * could edit them would be a way to grant yourself an account. `bearer_file` is
- * the PATH a token is read from — the token itself never leaves the server.
- */
-export interface ProvisionRule {
-  name?: string
-  url: string
-  match: {
-    domains?: string[]
-    claims?: Record<string, string>
-  }
-  auth: {
-    bearer_file?: string
-  }
-}
-
-export interface ProvisionStatus {
-  path: string
-  loaded_at?: string
-  /** Short content hash, so an operator can tell which version is running. */
-  digest?: string
-  timeout?: string
-  wait?: string
-  rules: ProvisionRule[]
-  /**
-   * Set when the file on disk right now cannot be used. The rules above are
-   * then the last good ones, and they are still in force.
-   */
-  error?: string
-  error_at?: string
-}
-
-export interface ProvisionView {
-  enabled: boolean
-  status?: ProvisionStatus
 }
 
 export interface IdentityJournalEntry {
@@ -346,6 +292,12 @@ export interface TeamView {
   description?: string
   owners: string[]
   members: string[]
+  readers: string[]
+  /** What the live layer changed on top of git; absent when nothing. The lists
+   *  above already include it. */
+  live?: GroupLive
+  /** Every user of a cohort; its members are not edited. */
+  all?: boolean
   /** Shares this team is on either end of. */
   shares?: Share[]
 }
@@ -397,4 +349,86 @@ export interface ActivityReport {
   events: ActivityEvent[]
   /** False when no activity directory is configured. */
   enabled: boolean
+}
+
+/** What the live layer did to one of a group's lists (usersync's `live`). */
+export interface LiveDiff {
+  added?: string[]
+  /** Revoked: git gives them, the live layer takes them away. */
+  removed?: string[]
+}
+
+export interface GroupLive {
+  members: LiveDiff
+  owners: LiveDiff
+  readers: LiveDiff
+}
+
+/** One pod's report of what it last applied (usersync watch --status-dir). */
+export interface PodStatus {
+  name: string
+  generation: number
+  roster_sha256?: string
+  at?: string
+  ok: boolean
+  error?: string
+  /** Accounts whose SMB sessions were closed because their access narrowed. */
+  closed_sessions?: string[]
+}
+
+/** One frame of GET /api/teams/status. */
+export interface LiveProgress {
+  stage: 'pending' | 'applied' | 'failed' | 'unknown'
+  generation: number
+  pods: PodStatus[]
+}
+
+export interface LiveEntry {
+  name: string
+  op: 'add' | 'remove'
+  by: string
+  at: string
+  reason?: string
+}
+
+export interface LiveUser {
+  name: string
+  status: string
+  by: string
+  at: string
+  reason?: string
+}
+
+export interface LiveOverlay {
+  generation: number
+  groups: { name: string; members?: LiveEntry[]; owners?: LiveEntry[]; readers?: LiveEntry[] }[]
+  users: LiveUser[]
+}
+
+export interface LiveIssue {
+  kind: string
+  group?: string
+  user?: string
+  field?: string
+  name?: string
+  detail?: string
+}
+
+/** GET /api/admin/live. */
+export interface LiveState {
+  enabled: boolean
+  generation: number
+  source?: { roster_sha256: string; overlay_generation: number; issues?: LiveIssue[] }
+  pods: PodStatus[]
+  overlay?: LiveOverlay
+  effective: string
+  effective_error?: string
+}
+
+/** One change to owners, readers or members (POST /api/teams/grants). */
+export interface Grant {
+  team: string
+  field: 'members' | 'owners' | 'readers'
+  name: string
+  on: boolean
 }
