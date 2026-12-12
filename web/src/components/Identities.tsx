@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
 import { formatDate } from '../lib/format'
 import { Icon } from './Icon'
-import type { AdminUser, IdentityRequest, IdentityView, ProvisionView } from '../types'
+import type { AdminUser, IdentityRequest, IdentityView } from '../types'
 
 /**
  * Who may sign in with a company account, and who has asked to.
@@ -29,7 +29,6 @@ export function Identities({
   onError: (message: string) => void
 }) {
   const [view, setView] = useState<IdentityView | null>(null)
-  const [prov, setProv] = useState<ProvisionView | null>(null)
   const [busy, setBusy] = useState('')
 
   const load = useCallback(
@@ -39,7 +38,6 @@ export function Identities({
         onError(e instanceof Error ? e.message : '읽을 수 없습니다.')
       }
       api.adminIdentities(signal).then(setView).catch(handle)
-      api.adminProvisioning(signal).then(setProv).catch(handle)
     },
     [onError],
   )
@@ -81,8 +79,6 @@ export function Identities({
           {p.account}: {problemText(p.code)}
         </p>
       ))}
-
-      {prov?.enabled && prov.status && <Provisioning status={prov.status} />}
 
       <h3>승인 대기</h3>
       {view && view.pending.length === 0 ? (
@@ -183,70 +179,6 @@ export function Identities({
   )
 }
 
-/**
- * The auto-provisioning rules currently in force.
- *
- * Shown and not editable, and that is the design rather than an omission: these
- * rules can turn an SSO sign-in into an account without anybody clicking
- * approve, so they live in a deployed file. What a page can usefully add is the
- * answer to "which version of it is actually running" — which is why the digest
- * and the load time are here, and why a file that failed to reload says so
- * loudly while the rules above it keep working.
- */
-function Provisioning({ status }: { status: ProvisionView['status'] }) {
-  if (!status) return null
-  return (
-    <div className="provisioning">
-      <h3>
-        자동 프로비저닝{' '}
-        <span className="muted small">
-          {status.rules?.length ?? 0}개 규칙 · {status.digest}
-        </span>
-      </h3>
-
-      {status.error ? (
-        <p className="warn">
-          지금 파일을 읽을 수 없습니다: {status.error}
-          <br />
-          <strong>아래 규칙이 계속 적용됩니다</strong> — {formatDate(status.loaded_at ?? '')}에 읽은
-          것입니다. 파일을 고치면 다시 반영됩니다.
-        </p>
-      ) : (
-        <p className="muted small">
-          {status.path} · {status.loaded_at ? formatDate(status.loaded_at) : ''} 반영 · 응답 대기{' '}
-          {status.timeout} · 계정 생성 대기 {status.wait}
-        </p>
-      )}
-
-      {(status.rules?.length ?? 0) === 0 ? (
-        <p className="muted small">규칙이 없습니다. 모든 신규 신원은 위의 승인 대기로 갑니다.</p>
-      ) : (
-        <ol className="rules">
-          {(status.rules ?? []).map((r, i) => (
-            <li key={`${r.url} ${i}`}>
-              <div>
-                {r.name && <strong>{r.name} </strong>}
-                <code>{r.url}</code>
-              </div>
-              <div className="muted small">
-                {r.match.domains?.length ? `도메인 ${r.match.domains.join(', ')}` : '모든 도메인'}
-                {r.match.claims &&
-                  Object.entries(r.match.claims).map(([k, v]) => ` · ${k}=${v}`)}
-                {r.auth.bearer_file && ` · 토큰 ${r.auth.bearer_file}`}
-              </div>
-            </li>
-          ))}
-        </ol>
-      )}
-
-      <p className="muted small">
-        규칙은 위에서부터 <strong>처음 일치하는 하나만</strong> 적용됩니다. 어디에도 맞지 않으면
-        승인 대기로 갑니다. 이 설정은 배포된 파일이라 여기서 고칠 수 없습니다 — 웹에서 바꿀 수
-        있으면 그 페이지가 곧 스스로에게 계정을 발급하는 경로가 됩니다.
-      </p>
-    </div>
-  )
-}
 
 function problemText(code: string): string {
   switch (code) {

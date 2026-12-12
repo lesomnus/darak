@@ -342,29 +342,6 @@ textarea:focus-visible {
   border-radius: var(--r-sm);
 }
 
-/* The provisioning rules: shown, never editable. Set apart from the tables
-   around it because it is the only thing on this page an administrator cannot
-   change from here, and that difference is the point. */
-.provisioning {
-  border: 1px solid var(--line);
-  border-radius: var(--r-md);
-  background: var(--hover);
-  padding: 0.75rem 0.9rem;
-  margin: 0.5rem 0 1rem;
-}
-.provisioning h3 {
-  margin-top: 0;
-}
-.provisioning .rules {
-  margin: 0.5rem 0;
-  padding-left: 1.2rem;
-  display: grid;
-  gap: 0.5rem;
-}
-.provisioning code {
-  word-break: break-all;
-}
-
 /* Waiting for an approval is not an error: nothing went wrong, and there is
    something the person can do right now. */
 .notice {
@@ -803,33 +780,6 @@ main {
 .anon-tag {
   margin-left: auto;
   white-space: nowrap;
-}
-/* The onboarding stepper on the login page: 요청됨 · 생성 중 · 승인 대기 · 준비됨,
-   with the reached ones solid and the current one emphasised. */
-.enroll-steps {
-  display: flex;
-  gap: 0.4rem;
-  list-style: none;
-  padding: 0;
-  margin: 0.6rem 0 0;
-  font-size: 0.82em;
-}
-.enroll-steps li {
-  flex: 1;
-  text-align: center;
-  padding: 0.3rem 0.2rem;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-sm);
-  color: var(--muted);
-  opacity: 0.55;
-}
-.enroll-steps li[data-state='done'] {
-  opacity: 1;
-}
-.enroll-steps li[data-state='active'] {
-  opacity: 1;
-  font-weight: 600;
-  border-color: currentColor;
 }
 /* An icon sitting inside a sentence, rather than beside a label. */
 .inline-ico {
@@ -1720,8 +1670,96 @@ dialog menu {
   display: flex;
   gap: 0.4rem;
 }
-.team-status {
+/* --- the live layer --- */
+/* Where a permission comes from. git is the quiet default; live is what was
+   changed here; revoked is a git grant the live layer took away, which is the
+   one an operator most needs to notice. */
+.origin {
+  display: inline-block;
+  margin-left: 0.3rem;
+  padding: 0 0.35rem;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line);
+  font-size: var(--t-xs);
+  line-height: 1.45;
+  color: var(--muted);
+  vertical-align: middle;
+}
+.origin[data-origin='live'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.origin[data-origin='revoked'] {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.members li[data-revoked] {
+  border-style: dashed;
+}
+.grant-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.15rem 0 0.35rem;
+}
+.grant-list .grant {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+}
+.grant-list .struck {
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+.inline-add,
+.suspend-form {
+  display: inline-flex;
+  gap: 0.3rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.suspend-form {
+  margin: 0.4rem 0;
+}
+.live-progress {
   margin-top: 0.6rem;
+}
+.pods,
+.suspended {
+  list-style: none;
+  margin: 0.3rem 0;
+  padding: 0;
+  display: grid;
+  gap: 0.2rem;
+}
+.pods .pod-mark {
+  display: inline-block;
+  width: 1.1rem;
+  font-weight: 700;
+}
+.pods li[data-state='ok'] .pod-mark {
+  color: var(--ok);
+}
+.pods li[data-state='failed'] .pod-mark {
+  color: var(--error);
+}
+.pods li[data-state='pending'] .pod-mark {
+  color: var(--muted);
+}
+.suspended li {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.effective-roster {
+  max-height: 28rem;
+  overflow: auto;
+  padding: 0.6rem 0.75rem;
+  background: var(--hover);
+  border-radius: var(--r-md);
+  font-size: var(--t-sm);
+  line-height: 1.45;
 }
 
 /* --- activity --- */
