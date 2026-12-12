@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
 import { formatDate, formatShareUntil, formatSize } from '../lib/format'
 import { Icon } from './Icon'
 import { Identities } from './Identities'
+import { LivePanel } from './LivePanel'
+import { LiveProgressCard, useLiveProgress } from './LiveProgress'
 import type {
   ActivityEvent,
   ActivityReport,
@@ -12,6 +14,8 @@ import type {
   Inventory,
   TeamChange,
   TeamsView,
+  Grant,
+  LiveDiff,
   Share,
   TeamView,
 } from '../types'
@@ -96,7 +100,9 @@ export function Admin({
       <Capacity disk={disk} />
       <Drift drift={drift} />
 
-      <Teams view={teams} onChanged={() => load()} onError={onError} />
+      <Teams view={teams} isAdmin={isAdmin} onChanged={() => load()} onError={onError} />
+
+      {isAdmin && <LivePanel users={inv?.users.map((u) => u.name) ?? []} me={me} onError={onError} />}
 
       {isAdmin && <Activity onError={onError} />}
 
@@ -425,13 +431,6 @@ function explainDrift(code: string): string {
   }
 }
 
-// The steps an apply passes through, for the status stepper. "syncing" is not a
-// third step — it keeps "committed" active while the reconcile runs.
-const APPLY_STEPS: { key: string; label: string }[] = [
-  { key: 'committed', label: '기록됨' },
-  { key: 'applied', label: '반영됨' },
-]
-
 const changeKey = (team: string, user: string) => `${team} ${user}`
 
 /**
@@ -481,21 +480,22 @@ function TeamShares({ team, shares }: { team: string; shares: Share[] }) {
  * also why it does not read the inventory: an owner is not an administrator and
  * cannot fetch it.
  *
- * Changes are collected in the page, not sent one at a time: each membership
- * edit is a commit to a version-controlled roster that something downstream
- * reconciles, so one-at-a-time is one-commit-and-one-wait each. The operator
- * marks who is in and who is out, sees the pending set, and confirms it once ---
- * that lands as a single revision, and the status card follows the reconcile it
- * starts (committed -> syncing -> applied) instead of leaving a spinner and a
- * guess. The controls being drawn is a rendering decision; the server re-checks
- * every change on apply, so a browser that lies to itself gains nothing.
+ * Changes are collected in the page and confirmed together, as one write of the
+ * live layer; the card then follows each pod applying it. Every name says
+ * where it comes from: the roster in git, or the live layer. A member git
+ * declared can be taken out here too — that is a revocation, shown struck
+ * through with a way back, and it stays until it is lifted or git agrees. The
+ * controls being drawn is a rendering decision; the server re-checks every
+ * change, so a browser that lies to itself gains nothing.
  */
 function Teams({
   view,
+  isAdmin,
   onChanged,
   onError,
 }: {
   view: TeamsView | null
+  isAdmin: boolean
   onChanged: () => void
   onError: (message: string) => void
 }) {
@@ -504,10 +504,7 @@ function Teams({
   // original state drops the entry and a no-op apply is impossible to submit.
   const [pending, setPending] = useState<Record<string, boolean>>({})
   const [applying, setApplying] = useState(false)
-  const [status, setStatus] = useState<{ stage: string; message: string } | null>(null)
-  const esRef = useRef<EventSource | null>(null)
-
-  useEffect(() => () => esRef.current?.close(), [])
+  const { progress, follow } = useLiveProgress(onChanged)
 
   if (!view?.teams.length) return null
 
@@ -537,44 +534,30 @@ function Teams({
 
   async function apply() {
     setApplying(true)
-    setStatus({ stage: 'committed', message: '변경을 보내는 중입니다…' })
     try {
-      const { id } = await api.applyTeamChanges(changes)
-      // Server-Sent Events, like onboarding: the server emits a stage as the
-      // reconcile it committed advances, and closes at "applied". EventSource
-      // reconnects on its own, and the id stays valid across a reconnect.
-      esRef.current?.close()
-      const es = new EventSource(`/api/teams/status?id=${encodeURIComponent(id)}`)
-      esRef.current = es
-      es.onmessage = (ev) => {
-        try {
-          const p = JSON.parse(ev.data) as { stage: string; message: string }
-          setStatus(p)
-          if (p.stage === 'applied') {
-            es.close()
-            setPending({})
-            setApplying(false)
-            onChanged()
-          }
-        } catch {
-          // A malformed frame is skipped; the next replaces the state anyway.
-        }
-      }
-      es.onerror = () => {
-        // A drop is not a failure: the stream ends at the server's deadline and
-        // EventSource retries. The change is committed regardless, so the button
-        // is freed and the card keeps showing the last stage.
-        setApplying(false)
-      }
+      const { generation } = await api.applyTeamChanges(changes)
+      setPending({})
+      follow(generation)
+      onChanged()
     } catch (e) {
       onError(e instanceof Error ? e.message : '적용하지 못했습니다.')
-      setStatus(null)
+    } finally {
       setApplying(false)
     }
   }
 
-  const active = APPLY_STEPS.findIndex((s) => s.key === (status?.stage ?? ''))
-  const stepActive = status?.stage === 'applied' ? APPLY_STEPS.length : Math.max(active, 0)
+  // Owners and readers are changed one at a time and at once: they are rarer,
+  // administrators' only, and a reader revocation is the kind of thing done in
+  // a hurry.
+  async function grant(g: Grant) {
+    try {
+      const { generation } = await api.teamGrants([g])
+      follow(generation)
+      onChanged()
+    } catch (e) {
+      onError(e instanceof Error ? e.message : '변경하지 못했습니다.')
+    }
+  }
 
   return (
     <section>
@@ -582,11 +565,15 @@ function Teams({
         <Icon name="team" size={18} />팀
       </h2>
       {view.teams.map((g) => {
-        const outside = view.users.filter((u) => !isMember(g, u))
-        // Everyone who is a member now OR is currently in the group but staged for
-        // removal, so a removal shows struck-through with a way back rather than
-        // just vanishing.
-        const shown = view.users.filter((u) => g.members.includes(u) || isMember(g, u))
+        const revoked = g.live?.members.removed ?? []
+        const added = g.live?.members.added ?? []
+        const outside = view.users.filter((u) => !isMember(g, u) && !revoked.includes(u))
+        // Everyone who is a member now, is staged either way, or was revoked
+        // from git — so a removal shows struck-through with a way back rather
+        // than vanishing.
+        const shown = view.users.filter(
+          (u) => g.members.includes(u) || isMember(g, u) || revoked.includes(u),
+        )
         shown.sort()
         return (
           <div className="team" key={g.name}>
@@ -595,33 +582,59 @@ function Teams({
               <span className="muted small"> gid {g.gid}</span>
               {g.description && <span className="muted small"> · {g.description}</span>}
             </h3>
-            {g.owners.length > 0 && (
-              <p className="muted small">관리자: {g.owners.join(', ')}</p>
-            )}
-            <ul className="members">
-              {shown.length === 0 && <li className="muted">비어 있음</li>}
-              {shown.map((m) => {
-                const original = g.members.includes(m)
-                const member = isMember(g, m)
-                const staged = member !== original
-                return (
-                  <li key={m} data-staged={staged ? (member ? 'add' : 'remove') : undefined}>
-                    <span className={staged && !member ? 'struck' : undefined}>{m}</span>
-                    <button
-                      type="button"
-                      className="ghost tiny"
-                      title={
-                        member ? `${m}을(를) ${g.name}에서 제외` : `${m} 제외 되돌리기`
-                      }
-                      onClick={() => toggle(g.name, m, !member, original)}
+            <GrantList
+              label="관리자"
+              names={g.owners}
+              diff={g.live?.owners}
+              candidates={isAdmin ? view.users : undefined}
+              onSet={(name, on) => void grant({ team: g.name, field: 'owners', name, on })}
+            />
+            <GrantList
+              label="읽기 그룹"
+              names={g.readers ?? []}
+              diff={g.live?.readers}
+              candidates={isAdmin ? view.teams.map((t) => t.name).filter((t) => t !== g.name) : undefined}
+              onSet={(name, on) => void grant({ team: g.name, field: 'readers', name, on })}
+            />
+            {g.all ? (
+              <p className="muted small">모든 사용자(또는 한 프로필의 모든 사용자)가 자동으로 속하는 그룹입니다.</p>
+            ) : (
+              <ul className="members">
+                {shown.length === 0 && <li className="muted">비어 있음</li>}
+                {shown.map((m) => {
+                  const original = g.members.includes(m)
+                  const member = isMember(g, m)
+                  const staged = member !== original
+                  const isRevoked = revoked.includes(m) && !member
+                  const origin = added.includes(m) ? 'live' : 'git'
+                  return (
+                    <li
+                      key={m}
+                      data-staged={staged ? (member ? 'add' : 'remove') : undefined}
+                      data-revoked={isRevoked || undefined}
                     >
-                      {member ? '제외' : '되돌리기'}
-                    </button>
-                  </li>
-                )
-              })}
-            </ul>
-            {outside.length > 0 && (
+                      <span className={(staged && !member) || isRevoked ? 'struck' : undefined}>{m}</span>
+                      <OriginBadge origin={isRevoked ? 'revoked' : origin} />
+                      <button
+                        type="button"
+                        className="ghost tiny"
+                        title={
+                          isRevoked
+                            ? `${m}의 회수를 풀어 git 선언대로 되돌리기`
+                            : member
+                              ? `${m}을(를) ${g.name}에서 제외`
+                              : `${m} 제외 되돌리기`
+                        }
+                        onClick={() => toggle(g.name, m, !member, original)}
+                      >
+                        {isRevoked ? '복구' : member ? '제외' : '되돌리기'}
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+            {!g.all && outside.length > 0 && (
               <AddMember
                 team={g.name}
                 candidates={outside}
@@ -649,26 +662,14 @@ function Teams({
         </div>
       )}
 
-      {status && (
-        <div className="team-status notice" role="status" aria-live="polite">
-          <p>{status.message}</p>
-          <ol className="enroll-steps">
-            {APPLY_STEPS.map((s, i) => (
-              <li
-                key={s.key}
-                data-state={i < stepActive ? 'done' : i === stepActive ? 'active' : 'todo'}
-              >
-                {s.label}
-              </li>
-            ))}
-          </ol>
-        </div>
-      )}
+      {progress && <LiveProgressCard progress={progress} />}
 
       <p className="muted small">
-        팀 소속은 <code>roster.yaml</code>에 기록되고, 적용하면 하나의 커밋으로 반영됩니다.
-        동기화까지는 잠시 걸릴 수 있으며 위에서 진행 상태를 볼 수 있습니다. 계정 생성·삭제와
-        uid는 여전히 손으로 고칩니다.
+        여기서 바꾼 권한은 roster(git) 위에 덮어쓰는 <strong>live 레이어</strong>에 기록되고 몇
+        초 안에 웹과 SMB 모두에 반영됩니다. <span className="origin" data-origin="git">git</span>은{' '}
+        <code>roster.yaml</code>에 선언된 것, <span className="origin" data-origin="live">live</span>는
+        여기서 더한 것입니다. git에 있는 사람도 제외할 수 있고(회수), 복구하면 git 선언대로
+        돌아갑니다. 계정 생성과 uid는 roster에서만 합니다.
       </p>
     </section>
   )
@@ -936,4 +937,95 @@ function actionClass(a: ActivityEvent['action']): string {
   if (a === 'delete') return 'warn-text'
   if (a === 'rename') return 'muted'
   return ''
+}
+
+/** Where a name comes from: the git roster, the live layer, or revoked by it. */
+function OriginBadge({ origin }: { origin: 'git' | 'live' | 'revoked' }) {
+  const label = origin === 'revoked' ? '회수됨' : origin
+  const title =
+    origin === 'git'
+      ? 'roster.yaml(git)에 선언됨'
+      : origin === 'live'
+        ? '웹에서 더함 (live 레이어)'
+        : 'git에는 있지만 live 레이어에서 회수됨'
+  return (
+    <span className="origin" data-origin={origin} title={title}>
+      {label}
+    </span>
+  )
+}
+
+/**
+ * Owners or readers of one team: each name with where it comes from, and —
+ * for an administrator — a way to revoke it, restore a revoked one, or add one.
+ */
+function GrantList({
+  label,
+  names,
+  diff,
+  candidates,
+  onSet,
+}: {
+  label: string
+  names: string[]
+  diff?: LiveDiff
+  /** Absent: shown, not editable. */
+  candidates?: string[]
+  onSet: (name: string, on: boolean) => void
+}) {
+  const [pick, setPick] = useState('')
+  const revoked = diff?.removed ?? []
+  const added = diff?.added ?? []
+  if (names.length === 0 && revoked.length === 0 && !candidates) return null
+  const addable = (candidates ?? []).filter((c) => !names.includes(c) && !revoked.includes(c))
+  return (
+    <div className="grant-list small">
+      <span className="muted">{label}:</span>
+      {names.length === 0 && revoked.length === 0 && <span className="muted"> 없음</span>}
+      {names.map((n) => (
+        <span key={n} className="grant">
+          {n}
+          <OriginBadge origin={added.includes(n) ? 'live' : 'git'} />
+          {candidates && (
+            <button type="button" className="ghost tiny" title={`${n} 회수`} onClick={() => onSet(n, false)}>
+              ×
+            </button>
+          )}
+        </span>
+      ))}
+      {revoked.map((n) => (
+        <span key={n} className="grant" data-revoked>
+          <span className="struck">{n}</span>
+          <OriginBadge origin="revoked" />
+          {candidates && (
+            <button type="button" className="ghost tiny" onClick={() => onSet(n, true)}>
+              복구
+            </button>
+          )}
+        </span>
+      ))}
+      {candidates && addable.length > 0 && (
+        <form
+          className="inline-add"
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (pick) onSet(pick, true)
+            setPick('')
+          }}
+        >
+          <select value={pick} onChange={(e) => setPick(e.target.value)} aria-label={`${label} 추가`}>
+            <option value="">추가…</option>
+            {addable.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+          <button type="submit" className="ghost tiny" disabled={!pick}>
+            추가
+          </button>
+        </form>
+      )}
+    </div>
+  )
 }

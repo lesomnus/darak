@@ -84,12 +84,18 @@ else
 	args+=(-ui-dir "$UI_DIR" -ui-user "${DARAK_UI_USER:-65533:65533}")
 fi
 
-# The control plane: the gRPC address of the service that edits the roster's
-# source. When set, group changes (and onboarding) go through it instead of
-# running usersync on this host — which is what a read-only roster (a ConfigMap)
-# needs. A loopback sidecar; the transport is insecure.
-if [[ -n ${DARAK_CONTROL_ADDR:-} ]]; then
-	args+=(-control-addr "$DARAK_CONTROL_ADDR")
+# The live layer: permissions changed from the web, written here and merged over
+# the git roster by usersync in every pod (nas-design.md ADR-1, 2026-12-12). The
+# overlay path must be the one usersync.yaml's `overlay:` names; the status
+# directory is where each pod's `usersync watch --status-dir` reports what it
+# applied. Unset, permissions are changed in the roster only.
+if [[ -n ${DARAK_LIVE_OVERLAY:-} ]]; then
+	install -d -m 0755 "$(dirname "$DARAK_LIVE_OVERLAY")"
+	args+=(-live-overlay "$DARAK_LIVE_OVERLAY")
+fi
+if [[ -n ${DARAK_LIVE_STATUS:-} ]]; then
+	install -d -m 0755 "$DARAK_LIVE_STATUS"
+	args+=(-live-status "$DARAK_LIVE_STATUS")
 fi
 
 # The session-cookie signing key. Cookies are signed (HMAC), not stored, so more
@@ -161,12 +167,6 @@ if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 		[[ -n ${DARAK_OIDC_EMAIL_DOMAINS:-} ]] ||
 			die "DARAK_SSO_TRUST_EMAIL=1 needs DARAK_OIDC_EMAIL_DOMAINS — trusting an address to name an account is only safe within domains you control"
 		args+=(-sso-trust-email)
-	fi
-
-	if [[ -n ${DARAK_PROVISION_CONFIG:-} ]]; then
-		[[ -r ${DARAK_PROVISION_CONFIG} ]] ||
-			die "cannot read $DARAK_PROVISION_CONFIG — put it inside DARAK_CONFIG, which is mounted at /etc/darak"
-		args+=(-provision-config "$DARAK_PROVISION_CONFIG")
 	fi
 
 	# The secret goes in as a FILE, never as an argument and never as an
@@ -311,7 +311,12 @@ wbinfo -p >/dev/null 2>&1 || die "winbindd did not become ready; web logins woul
 # reconciles tdbsam and the folders). In `audit` mode usersync must not apply and
 # watch refuses it, so the watcher is only started in manage mode.
 if [[ ${mode:-manage} != audit ]]; then
-	usersync watch --nss-only &
+	watch_args=(--nss-only)
+	# Report what this pod applied, so a live change can be shown as landed here.
+	if [[ -n ${DARAK_LIVE_STATUS:-} ]]; then
+		watch_args+=(--status-dir "$DARAK_LIVE_STATUS" --status-name "${DARAK_LIVE_STATUS_NAME:-darak}")
+	fi
+	usersync watch "${watch_args[@]}" &
 	log "nss hot-reload watcher (pid $!)"
 	accounts_cache_follow
 else

@@ -170,8 +170,10 @@ func (s *Server) handleAdminUserOp(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Enabled  *bool  `json:"enabled"`
-		Password string `json:"password"`
+		Enabled   *bool  `json:"enabled"`
+		Password  string `json:"password"`
+		Suspended *bool  `json:"suspended"`
+		Reason    string `json:"reason"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "malformed request")
@@ -194,6 +196,9 @@ func (s *Server) handleAdminUserOp(w http.ResponseWriter, r *http.Request) {
 		err = s.cfg.Admin.SetSMBEnabled(r.Context(), name, *body.Enabled)
 	case "password":
 		err = s.cfg.Admin.SetSMBPassword(r.Context(), name, body.Password)
+	case "suspend":
+		s.handleSuspend(w, r, name, body.Suspended, body.Reason)
+		return
 	default:
 		writeError(w, http.StatusNotFound, "unknown operation "+op)
 		return
@@ -272,19 +277,14 @@ func (s *Server) handleTeamMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := s.cfg.Admin.SetTeamMembership(r.Context(), userOf(r), team, body.User, *body.Member)
-	switch {
-	case errors.Is(err, admin.ErrNotOwner):
-		// 404, like the admin routes: a signed-in stranger learns nothing about
-		// which teams exist or who owns them.
-		http.NotFound(w, r)
-	case errors.Is(err, admin.ErrUnknownUser):
-		writeError(w, http.StatusNotFound, "no such managed account")
-	case err != nil:
-		writeError(w, http.StatusServiceUnavailable, err.Error())
-	default:
-		w.WriteHeader(http.StatusNoContent)
+	gen, err := s.cfg.Admin.SetTeamMembership(r.Context(), userOf(r), team, body.User, *body.Member)
+	if writeLiveError(w, r, err) {
+		return
 	}
+	if !*body.Member {
+		s.evict(body.User)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"generation": gen})
 }
 
 // --- activity ---

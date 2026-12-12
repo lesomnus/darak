@@ -15,8 +15,10 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/darak ./cmd/darak \
 # usersync owns the accounts here exactly as it does in production. Pinned to a
 # commit so the image is reproducible, and so a local stack and a prod stack can
 # be put on the same version deliberately rather than by accident.
+#
+# The live layer (config/usersync.yaml `overlay:`) needs usersync#36 or later.
 FROM golang:1.27-trixie AS usersync
-ARG USERSYNC_VERSION=1f662f4a8588c78282008e85b52b0cba807bc8c5
+ARG USERSYNC_VERSION=379b8649f35abbe147056ba37d2527c604fd170a
 RUN CGO_ENABLED=0 go install -trimpath github.com/lesomnus/usersync@${USERSYNC_VERSION}
 
 # The interface, as in deploy/prod.

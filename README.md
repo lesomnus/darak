@@ -48,6 +48,7 @@ ordinary at the call site. `internal/lint` fails the build if one appears.
 | `internal/auth` | passwords, via `ntlm_auth` against Samba's passdb, and the sign-in gate |
 | `internal/sso` | signing in with a company account; it asserts who, never what |
 | `internal/identity` | which account an asserted identity belongs to, and who is waiting to be told |
+| `internal/live` | the live layer: permissions and suspensions changed from the web, on top of the git roster |
 | `internal/server` | HTTP |
 | `internal/share` | capability links |
 | `web` | the browser interface (TypeScript, React, Vite) |
@@ -116,7 +117,10 @@ POST   /s/<token>              password=... for a protected link
 
 GET    /api/teams              teams, owners, members
 GET    /api/teams/whoami       which teams you own
-POST   /api/teams/<team>/members   {"user":..., "member":...}
+POST   /api/teams/<team>/members   {"user":..., "member":...}   → live layer
+POST   /api/teams/apply        several membership changes, one generation
+POST   /api/teams/grants       owners / readers / members, admins only
+GET    /api/teams/status?generation=N   SSE: each pod applying it
 
 GET    /api/admin/whoami       every signed-in user may ask
 GET    /api/admin/users        admin group only, below here
@@ -125,6 +129,8 @@ GET    /api/admin/audit
 GET    /api/admin/activity
 POST   /api/admin/users/<user>/smb        {"enabled":...}
 POST   /api/admin/users/<user>/password   {"password":...}
+POST   /api/admin/users/<user>/suspend    {"suspended":..., "reason":...}
+GET    /api/admin/live         the live layer, each pod's state, effective roster
 ```
 
 Anything not matching a route is the browser interface — including a request
@@ -135,9 +141,9 @@ method name suggests.
 
 An SSO sign-in resolves to an account by, in order: the directory subject if it
 has been seen before; an address an operator has approved (which pins the
-subject); then provisioning for a genuinely new person. `-sso-trust-email`
-inserts one more step before provisioning — an EXISTING account whose name a
-trusted-domain address derives is bound on the spot, no approval — so a roster a
+subject); otherwise the request is queued for an operator — darak makes no
+accounts. `-sso-trust-email` inserts one more step before the queue — an
+EXISTING account whose name a trusted-domain address derives is bound on the spot, no approval — so a roster a
 directory already lists does not need an operator to rubber-stamp each member's
 first sign-in. It is opt-in and refuses to start without `-oidc-email-domains`,
 because trusting an address to name an account is only sound within domains you

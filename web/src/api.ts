@@ -5,13 +5,14 @@ import {
   type Branding,
   type DiskReport,
   type DriftReport,
+  type Grant,
+  type LiveState,
   type IdentityJournalEntry,
   type IdentityMapping,
   type IdentityView,
   type Inventory,
   type Listing,
   type Me,
-  type ProvisionView,
   type PublicFolder,
   type SSONotice,
   type SearchDone,
@@ -353,8 +354,6 @@ export const api = {
   adminIdentities: (signal?: AbortSignal) =>
     request<IdentityView>('/api/admin/identities', { signal }),
 
-  adminProvisioning: (signal?: AbortSignal) =>
-    request<ProvisionView>('/api/admin/provisioning', { signal }),
 
   adminIdentityJournal: (signal?: AbortSignal) =>
     request<{ entries: IdentityJournalEntry[] }>('/api/admin/identities/journal', { signal }),
@@ -383,17 +382,32 @@ export const api = {
   teams: (signal?: AbortSignal) => request<TeamsView>('/api/teams', { signal }),
 
   setTeamMember: (team: string, user: string, member: boolean) =>
-    request<void>(`/api/teams/${encodeURIComponent(team)}/members`, {
+    request<{ generation: number }>(`/api/teams/${encodeURIComponent(team)}/members`, {
       method: 'POST',
       body: { user, member },
     }),
 
-  // Land several staged membership changes as one commit. The returned id is
-  // followed over /api/teams/status (an EventSource) to watch the reconcile it
-  // starts — the same shape onboarding uses.
+  // Write several staged membership changes to the live layer as one
+  // generation. The generation is followed over /api/teams/status (an
+  // EventSource) to watch each pod apply it.
   applyTeamChanges: (changes: TeamChange[]) =>
-    request<{ id: string }>('/api/teams/apply', {
+    request<{ generation: number }>('/api/teams/apply', {
       method: 'POST',
       body: { changes },
+    }),
+
+  // Owners and readers (and members), live. Administrators only.
+  teamGrants: (grants: Grant[], reason = '') =>
+    request<{ generation: number }>('/api/teams/grants', {
+      method: 'POST',
+      body: { grants, reason },
+    }),
+
+  adminLive: (signal?: AbortSignal) => request<LiveState>('/api/admin/live', { signal }),
+
+  adminSuspend: (user: string, suspended: boolean, reason = '') =>
+    request<{ generation: number }>(`/api/admin/users/${encodeURIComponent(user)}/suspend`, {
+      method: 'POST',
+      body: { suspended, reason },
     }),
 }

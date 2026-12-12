@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/lesomnus/darak/control/controlpb"
+	"github.com/lesomnus/darak/internal/live"
 )
 
 // Team membership, delegated.
@@ -28,8 +28,10 @@ import (
 // ErrNotOwner is returned when the caller does not own the group.
 var ErrNotOwner = errors.New("admin: not an owner of this team")
 
-// Declaration is the roster as written, as `usersync roster` prints it. The
-// shape is usersync's documented interface (usersync docs/interface.md).
+// Declaration is the EFFECTIVE roster, as `usersync roster` prints it: git
+// with the live layer applied (lesomnus/usersync#36), each change marked with
+// where it came from. Without a live layer configured it is git as written.
+// The shape is usersync's documented interface (usersync docs/interface.md).
 type Declaration struct {
 	// Schema is usersync's version of this shape. One outside
 	// [minRosterSchema, rosterSchema] is refused: a newer one changed something
@@ -39,6 +41,44 @@ type Declaration struct {
 	Paths  *DeclaredPaths  `json:"paths,omitempty"`
 	Groups []DeclaredGroup `json:"groups"`
 	Users  []DeclaredUser  `json:"users"`
+	// Source says which git roster and which live generation this is, and which
+	// live entries usersync did not apply. Nil from a usersync that predates
+	// the live layer.
+	Source *Source `json:"source,omitempty"`
+}
+
+// Source is where an effective roster came from.
+type Source struct {
+	RosterSHA256      string       `json:"roster_sha256"`
+	OverlayGeneration uint64       `json:"overlay_generation"`
+	Issues            []live.Issue `json:"issues,omitempty"`
+}
+
+// LiveDiff is what the live layer did to one of a group's lists.
+type LiveDiff struct {
+	Added   []string `json:"added,omitempty"`
+	Removed []string `json:"removed,omitempty"`
+}
+
+// GroupLive is the live layer's changes to one group, as applied.
+type GroupLive struct {
+	Members LiveDiff `json:"members"`
+	Owners  LiveDiff `json:"owners"`
+	Readers LiveDiff `json:"readers"`
+}
+
+func (g *GroupLive) diff(f live.Field) LiveDiff {
+	if g == nil {
+		return LiveDiff{}
+	}
+	switch f {
+	case live.Members:
+		return g.Members
+	case live.Owners:
+		return g.Owners
+	default:
+		return g.Readers
+	}
 }
 
 // rosterSchema is the newest `usersync roster` shape this code understands, and
@@ -77,6 +117,9 @@ type DeclaredGroup struct {
 	// Views is the other side of Readers: the teams this group may read, each
 	// with the path of its view, as usersync mounts it.
 	Views []DeclaredView `json:"views,omitempty"`
+	// Live is what the live layer changed on this group, as applied. The lists
+	// above already include it; this says which entries it was.
+	Live *GroupLive `json:"live,omitempty"`
 	// Shares are this group's subdirectories mounted, read-write, inside other
 	// groups' folders. See shares.go.
 	Shares []DeclaredShare `json:"shares,omitempty"`
@@ -96,6 +139,9 @@ type DeclaredUser struct {
 	UID      uint32 `json:"uid"`
 	FullName string `json:"full_name,omitempty"`
 	Status   string `json:"status"`
+	// StatusOrigin is "live" when the live layer suspended this account, and
+	// empty when the status is git's.
+	StatusOrigin string `json:"status_origin,omitempty"`
 }
 
 // Declaration reads the roster.
@@ -238,81 +284,11 @@ func (a *Admin) MayManageTeam(ctx context.Context, actor, team string) (bool, er
 	return slices.Contains(owned, team), nil
 }
 
-// SetTeamMembership adds or removes a member, on behalf of actor.
-//
-// darak authorizes and validates here, then hands the write to the control
-// plane. The write itself is `usersync member` — which edits the roster's syntax
-// tree so the change is one line, validates the result before writing so a bad
-// request cannot leave a roster the next boot refuses, and takes a lock so two
-// owners editing at once do not lose one another's change — followed by
-// `usersync apply` to converge the system. Locally that runs on this host; behind
-// a sidecar it runs there against a repository. Either way it is synchronous, so
-// the request does not succeed while nothing happens until the next restart.
-func (a *Admin) SetTeamMembership(ctx context.Context, actor, team, user string, member bool) error {
-	ok, err := a.MayManageTeam(ctx, actor, team)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrNotOwner, team)
-	}
-
-	// Both names must be things the roster declares. `usersync member` checks
-	// this too and is the authority; checking here as well keeps a bad request
-	// from being reported as a tool failure.
-	d, err := a.Declaration(ctx)
-	if err != nil {
-		return err
-	}
-	if !slices.ContainsFunc(d.Users, func(u DeclaredUser) bool { return u.Name == user }) {
-		return fmt.Errorf("%w: %q", ErrUnknownUser, user)
-	}
-
-	op := "remove"
-	if member {
-		op = "add"
-	}
-
-	// darak has decided the caller may; the control plane does the writing. It
-	// edits the roster (a local file, or a repository behind a sidecar — the
-	// Controller was built one way or the other) and converges, and usersync
-	// reconciles the system to it. Adding puts the account in as an ordinary
-	// writing member; a later re-grade to reader/owner is Grade, which the
-	// current team panel does not yet drive.
-	if err := a.membership(); err != nil {
-		return err
-	}
-	var cerr error
-	if member {
-		_, cerr = a.cfg.Controller.Membership.Add(ctx, &controlpb.AddMembershipRequest{
-			Account: user, Group: team, Role: controlpb.Role_ROLE_MEMBER,
-		})
-	} else {
-		_, cerr = a.cfg.Controller.Membership.Erase(ctx, &controlpb.EraseMembershipRequest{
-			Account: user, Group: team,
-		})
-	}
-	if cerr != nil {
-		return fmt.Errorf("admin: %s %q %s team %q: %w", op, user, prep(member), team, cerr)
-	}
-	return nil
-}
-
-// membership reports the control plane can change group membership, so a caller
-// gets a clear error instead of a nil-pointer panic on a deployment wired
-// without one.
-func (a *Admin) membership() error {
-	if a.cfg.Controller == nil || a.cfg.Controller.Membership == nil {
-		return errors.New("admin: no control plane configured to change team membership")
-	}
-	return nil
-}
-
-func prep(member bool) string {
-	if member {
-		return "to"
-	}
-	return "from"
+// SetTeamMembership adds or removes a member, on behalf of actor, in the live
+// layer. It returns the overlay generation the change is in — the one to wait
+// for every pod to report applied.
+func (a *Admin) SetTeamMembership(ctx context.Context, actor, team, user string, member bool) (uint64, error) {
+	return a.BatchSetTeamMembership(ctx, actor, []MembershipChange{{Team: team, User: user, Member: member}})
 }
 
 // MembershipChange is one staged edit to a team's membership: add User to Team,
@@ -324,129 +300,19 @@ type MembershipChange struct {
 	Member bool   `json:"member"` // true to add, false to remove
 }
 
-// BatchSetTeamMembership applies several membership changes as one, on behalf of
-// actor.
-//
-// The point of doing it in one call is the same one that made a single change go
-// through the control plane: the roster is version-controlled and reconciled
-// downstream, so N separate edits are N commits and N syncs. An operator who
-// stages a handful of changes and confirms them wants one commit and one
-// convergence to watch — so the whole batch is authorized, validated, and then
-// handed down together, and it lands or it does not as a whole.
+// BatchSetTeamMembership applies several membership changes as one write of
+// the live layer, on behalf of actor.
 //
 // Authorization is per-team and total: if the actor may not manage even one of
 // the teams named, nothing is done. A team owner is not an administrator, and a
 // batch is not a loophole for touching a team they do not own by burying it
 // among ones they do.
-func (a *Admin) BatchSetTeamMembership(ctx context.Context, actor string, changes []MembershipChange) error {
-	if len(changes) == 0 {
-		return nil
-	}
-
-	// One read of the roster serves both the authorization and the validation
-	// below; the control plane re-checks everything downstream regardless.
-	d, err := a.Declaration(ctx)
-	if err != nil {
-		return err
-	}
-	users := map[string]bool{}
-	for _, u := range d.Users {
-		users[u.Name] = true
-	}
-	owners := map[string][]string{}
-	for _, g := range d.Groups {
-		owners[g.Name] = g.Owners
-	}
-
-	admin, err := a.IsAdmin(ctx, actor)
-	if err != nil {
-		return err
-	}
+func (a *Admin) BatchSetTeamMembership(ctx context.Context, actor string, changes []MembershipChange) (uint64, error) {
+	grants := make([]Grant, 0, len(changes))
 	for _, c := range changes {
-		if _, ok := owners[c.Team]; !ok {
-			// An unknown team reads as one the actor does not own — a stranger learns
-			// nothing about which teams exist.
-			return fmt.Errorf("%w: %q", ErrNotOwner, c.Team)
-		}
-		if !admin && !slices.Contains(owners[c.Team], actor) {
-			return fmt.Errorf("%w: %q", ErrNotOwner, c.Team)
-		}
-		if !users[c.User] {
-			return fmt.Errorf("%w: %q", ErrUnknownUser, c.User)
-		}
+		grants = append(grants, Grant{Team: c.Team, Field: live.Members, Name: c.User, On: c.Member})
 	}
-
-	// Hand the whole batch to the control plane, which lands it as one change (a
-	// single commit behind a sidecar, or one `usersync apply` locally) so the
-	// downstream reconcile converges once, not once per edit. Adds go in as
-	// ordinary writing members.
-	if err := a.membership(); err != nil {
-		return err
-	}
-	batch := make([]*controlpb.MembershipChange, 0, len(changes))
-	for _, c := range changes {
-		op := controlpb.MembershipChange_OP_ERASE
-		if c.Member {
-			op = controlpb.MembershipChange_OP_ADD
-		}
-		batch = append(batch, &controlpb.MembershipChange{
-			Op: op, Account: c.User, Group: c.Team, Role: controlpb.Role_ROLE_MEMBER,
-		})
-	}
-	if _, err := a.cfg.Controller.Membership.Batch(ctx, &controlpb.BatchMembershipsRequest{Changes: batch}); err != nil {
-		return fmt.Errorf("admin: apply %d membership changes: %w", len(changes), err)
-	}
-	return nil
-}
-
-// MembershipApplied reports whether the running system already reflects every
-// change — the signal a status view waits on. It reads NSS (`getent group`), not
-// the roster: a change is "applied" once the pipeline it started (commit → the
-// roster file syncs in → usersync converges the system) has actually reached the
-// group table, which is the thing the person who made the change is waiting to
-// become true. An add is applied when the account appears among the group's
-// members; a remove, when it no longer does.
-func (a *Admin) MembershipApplied(ctx context.Context, changes []MembershipChange) (bool, error) {
-	// Cache each group's members across the changes so a batch touching one team
-	// reads it once.
-	seen := map[string][]string{}
-	for _, c := range changes {
-		members, ok := seen[c.Team]
-		if !ok {
-			m, _, err := a.groupMembers(ctx, c.Team)
-			if err != nil {
-				return false, err
-			}
-			members = m
-			seen[c.Team] = m
-		}
-		has := slices.Contains(members, c.User)
-		if has != c.Member {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-// groupMembers lists a group's supplementary members from NSS, keyed by name for
-// the same reason lookupGroupGID is. A group NSS does not know yet is reported as
-// absent, not an error — the reconcile simply has not got there.
-func (a *Admin) groupMembers(ctx context.Context, name string) (members []string, found bool, err error) {
-	out, err := a.cfg.Runner.Run(ctx, "", "getent", "group", name)
-	if err != nil || strings.TrimSpace(out) == "" {
-		return nil, false, nil
-	}
-	// name:x:gid:members — members is a comma list, possibly empty.
-	f := strings.SplitN(strings.TrimSpace(out), ":", 4)
-	if len(f) < 4 {
-		return []string{}, true, nil
-	}
-	for _, m := range strings.Split(f[3], ",") {
-		if m = strings.TrimSpace(m); m != "" {
-			members = append(members, m)
-		}
-	}
-	return members, true, nil
+	return a.SetGrants(ctx, actor, grants, "")
 }
 
 // TeamView is one team as its manager sees it.
@@ -456,6 +322,14 @@ type TeamView struct {
 	Description string   `json:"description,omitempty"`
 	Owners      []string `json:"owners"`
 	Members     []string `json:"members"`
+	Readers     []string `json:"readers"`
+	// Live is what the live layer changed on top of git — who was added and
+	// who was revoked — so the panel can mark each name with where it comes
+	// from and offer to restore a revoked one. Nil when nothing was.
+	Live *GroupLive `json:"live,omitempty"`
+	// All marks a group whose membership is every user of a cohort; its members
+	// cannot be edited, only its owners and readers.
+	All bool `json:"all,omitempty"`
 	// Shares are the shares this team is on either end of: folders it gives
 	// (Team is this team) and folders it is given (To is this team). Expired ones
 	// still declared are included and marked, so the panel can say the line is
@@ -518,6 +392,9 @@ func (a *Admin) ManageableTeams(ctx context.Context, actor string) (*TeamsView, 
 			Description: g.Description,
 			Owners:      g.Owners,
 			Members:     members,
+			Readers:     append([]string{}, g.Readers...),
+			Live:        g.Live,
+			All:         g.All,
 			Shares:      mine,
 		})
 	}

@@ -193,6 +193,23 @@ func (p *Pool) release(e *entry) {
 	}
 }
 
+// Evict ends user's helper now rather than when its credentials next expire.
+//
+// A helper keeps the groups it started with for its whole life, and the pool
+// only notices a change when it re-resolves them (CredsTTL). That is fine for
+// a grant — the next minute is soon enough — and not for a revocation, where
+// the person must lose access when the operator says so. An in-flight request
+// finishes; the next one starts a helper with the groups NSS has now.
+func (p *Pool) Evict(user string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.helpers[user]
+	if !ok {
+		return
+	}
+	p.retire(e)
+}
+
 // retire removes an entry from the pool, stopping it once it is idle. Caller
 // holds the lock.
 func (p *Pool) retire(e *entry) {

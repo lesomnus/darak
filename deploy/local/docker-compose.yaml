@@ -34,10 +34,9 @@ services:
       # nas-design.md §7 keeps that volume free of application state, because it
       # is the one that later becomes a shared filesystem.
       - state:/var/lib/darak
-      # Writable, like production's DARAK_CONFIG. darak edits exactly one thing
-      # here -- `users[].groups`, on behalf of a team owner, through
-      # `usersync member`. Everything else the roster decides stays a hand edit.
-      - ./config:/etc/darak
+      # Read-only: darak does not edit the roster. Permissions changed from the
+      # web go to the live layer (DARAK_LIVE_OVERLAY, on the state volume).
+      - ./config:/etc/darak:ro
     # Appended to the darak command line by the entrypoint. The mark in the
     # corner belongs to whoever runs this, so the local stack sets one -- both
     # to show the flags and so that a change to the top bar is tested against a
@@ -51,6 +50,10 @@ services:
       # Who may reach the operator page. Comma-separated names, which must be
       # accounts the roster declares. Same variable as production.
       DARAK_ADMIN_MEMBERS: alice
+      # The live layer: team members, owners, readers and suspensions changed
+      # from the operator page, applied in seconds on top of roster.yaml. Must
+      # match `overlay:` in config/usersync.yaml.
+      DARAK_LIVE_OVERLAY: /var/lib/darak/live/roster.live.json
       # Initial passwords are DERIVED from a seed generated into the state
       # volume on first start, and printed in the container log -- the same
       # mechanism production uses, rather than one fixed password that only

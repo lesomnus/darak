@@ -179,37 +179,11 @@ IdP에 닿을 수 없으면 리다이렉트 대신 **아래의 안내 흐름**�
 
 1. **`(iss, sub)`** — 승인 후 첫 로그인에 고정된 IdP의 불변 식별자. 고정된 뒤로는 이것이 인증한다. 주소가 바뀌어도 로그인되고, 재할당된 주소는 여기서 아무것도 못 찾는다
 2. **승인된 주소** — 찾으면 그 계정으로 로그인시키고 **`sub` 를 고정한다.** 주소가 단독으로 신뢰받는 창은 이 한 번뿐이다
-3. **없음** — 자동 프로비저닝이 켜져 있고 규칙이 맞으면 아래 절차, 아니면 요청만 기록하고 거부
+3. **없음** — 요청만 기록하고 거부. darak 은 계정을 만들지 않는다 — roster 에 계정이 생기고 관리자가 연결해야 로그인된다
 
 이름이 정해져도 **계정 게이트**가 남아 있다: NSS 해석과 tdbsam `D` 플래그를 매 로그인마다 확인한다. `roster.yaml` 의 `status: disabled` 한 줄이 SMB·비밀번호·SSO를 함께 닫는 것이 이 검사다. 게이트가 거부한 이유(계정 없음 / 정지됨)는 **로그에만** 남고 응답에는 나오지 않는다 — 남의 계정에 대한 사실이고, 물어본 브라우저가 그 계정의 것이라는 증거는 아직 없다.
 
 이미 고정된 `sub` 로 들어온 사람이 **처음 보는 주소**를 들고 오면 그 주소는 매핑에 덧붙는다(승인 큐로 가지 않는다). `sub` 가 이미 그 사람임을 증명했으므로 도장만 찍는 승인 절차는 결정이 아니라 잡무다.
-
-#### 3.1.1 자동 프로비저닝 (선택)
-
-`-provision-config`가 비어 있으면 3번 갈래는 언제나 승인 큐다. 켜져 있으면 규칙이 맞는 신원에 대해 **바깥으로 나가는 유일한 요청**이 발생한다.
-
-```
-POST <rule.url>
-Authorization: Bearer <bearer_file의 내용>
-{"issuer":"...","subject":"...","emails":["..."],"name":"..."}
-```
-
-| 응답 | 뜻 | darak |
-|---|---|---|
-| `201` + `{"account":"..."}` | 만들었다 | 계정이 게이트를 통과할 때까지 대기 → **승인 없이 로그인** |
-| `200` + `{"account":"..."}` | 이미 있다 | 승인 큐 |
-| `202` | 접수했으나 미완 | 승인 큐 |
-| `403` / `404` / `204` | 주지 않는다 | 거부 |
-| 그 외 · 타임아웃 | 물어볼 수 없었다 | 승인 큐 |
-
-**201에는 계정 이름이 반드시 있어야 한다.** 없으면 "새로 생긴 계정 중 이 주소에 어울리는 것"을 추측해야 하고, 그 추측을 없애려고 이 설계 전체가 존재한다. 이름이 계정 이름 규칙(`^[a-z_][a-z0-9_.-]{0,31}$`)에 맞지 않으면 거부된다.
-
-그리고 **응답 시점에 이미 해석되는 이름은 `201`이어도 `200`으로 강등된다.** 이미 있던 계정은 이번 호출이 만든 것이 아니므로 자동 결합 대상이 아니다 — 망가진 엔드포인트가 남의 계정을 지목해도 사람의 승인을 거치게 된다. 정지된 계정도 "존재"에 포함된다.
-
-부수 조건: **신원당 10분에 1회**, 전역 **시간당 60회**, 리다이렉트는 따라가지 않는다(Authorization 헤더가 다른 호스트로 새는 것을 막는다), `https`만 허용(loopback 예외).
-
-대기가 끝나도 계정이 안 보이면 **실패가 아니다.** 다음 로그인이 완료시킨다.
 
 #### GET /api/sso/notice
 
@@ -492,9 +466,10 @@ mode 는 경로가 정한다 — 홈 0700, 팀 02770(setgid). 본문은 **읽지
 | `GET /api/admin/users/<user>/initial-password` | 시드 파생 초기 비밀번호 |
 | `POST /api/admin/users/<user>/smb` | `{"enabled": bool}` → 204 |
 | `POST /api/admin/users/<user>/password` | `{"password": string}` → 204 |
+| `POST /api/admin/users/<user>/suspend` | `{"suspended": bool, "reason"?: string}` → 200 `{"generation"}` — live 레이어 (§7.1) |
+| `GET /api/admin/live` | live 레이어, 파드별 반영 상태, effective roster (§7.1) |
 | `GET /api/admin/identities` | 승인된 매핑 + 대기 요청 + roster 대조 |
 | `GET /api/admin/identities/journal` | 매핑 변경 이력 (`?limit=`, 최대 1000) |
-| `GET /api/admin/provisioning` | 적용 중인 자동 프로비저닝 규칙 (읽기 전용) |
 | `POST /api/admin/identities` | `{"account","issuer","subject"}` → 200 매핑 |
 | `DELETE /api/admin/identities/pending?issuer=&subject=` | 요청 무시 → 204 |
 | `DELETE /api/admin/identities/<account>` | 매핑 삭제 → 204 |
@@ -509,9 +484,7 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 
 `identities` 계열은 **SSO가 꺼져 있으면 404** 다(관리자에게도). 승인은 **roster 가 아는 계정에만** 붙는다 — 아니면 400. 주소나 `sub` 가 이미 다른 계정에 물려 있으면 **409** 이고, 이때 아무것도 반쯤 쓰이지 않는다.
 
-`provisioning`은 **읽기만** 있고 쓰기 라우트가 없다. 규칙은 배포된 파일이며, 관리 페이지에서 엔드포인트를 바꿀 수 있으면 그 페이지가 곧 자기 자신에게 계정을 발급하는 경로가 된다. 응답에는 경로·반영 시각·내용 해시·규칙과 토큰 **파일 경로**가 들어가고, **토큰 자체는 절대 나가지 않는다.** 파일이 지금 깨져 있으면 `error`가 붙고 `rules`는 여전히 적용 중인 직전 규칙이다.
-
-매핑을 지워도 **세션은 닫히지 않고 SMB 접근도 그대로다.** 잘못 붙인 매핑을 떼는 용도이지 퇴사 처리가 아니다. 퇴사는 `roster.yaml` 의 `status: disabled` 이고 그 한 줄이 전부를 닫는다.
+매핑을 지워도 **세션은 닫히지 않고 SMB 접근도 그대로다.** 잘못 붙인 매핑을 떼는 용도이지 퇴사 처리가 아니다. 지금 막으려면 `suspend`(§7.1), 영구히는 `roster.yaml` 의 `status: disabled` 다.
 
 **자격 없는 호출자는 403 이 아니라 평문 404 를 받는다.** 운영 API 가 이 경로에 존재한다는 사실 자체를 확인해주지 않는다 — 그래서 아무도 자격이 없는 배포와 구분되지 않는다.
 
@@ -531,7 +504,10 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 |---|---|
 | `GET /api/teams` | 팀·소유자·구성원·선택 가능한 사용자, 팀이 주고받는 공유(`shares`) |
 | `GET /api/teams/whoami` | `{"teams": [내가 소유한 팀]}` |
-| `POST /api/teams/<team>/members` | `{"user": string, "member": bool}` → 204 |
+| `POST /api/teams/<team>/members` | `{"user": string, "member": bool}` → 200 `{"generation"}` |
+| `POST /api/teams/apply` | `{"changes": [{"team","user","member"}]}` → 200 `{"generation"}` — 한 번에, 최대 256 |
+| `POST /api/teams/grants` | `{"grants": [{"team","field","name","on"}], "reason"?}` → 200 `{"generation"}` — 관리자만 |
+| `GET /api/teams/status?generation=N` | SSE — 파드마다 N 을 적용했는지 |
 
 앞의 둘은 **모든 로그인 사용자**가 쓸 수 있다. 대부분에게 `whoami` 의 답은 빈 배열이다.
 
@@ -539,9 +515,40 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 
 `member` 는 `*bool` 이라 **반드시 있어야 한다.** 없거나 `null` 이면 400.
 
-이 호출은 `usersync member` 를 거쳐 roster 를 **실제로 편집한다.** 주석과 서식은 보존된다.
+이 호출들은 roster 를 편집하지 **않는다.** live 레이어에 쓴다(§7.1).
+
+`GET /api/teams` 의 각 팀에는 `readers`, `all`, 그리고 live 레이어가 바꾼 것이 있으면 `live: {"members"|"owners"|"readers": {"added"?, "removed"?}}` 가 붙는다. `members`·`owners`·`readers` 는 이미 **effective**(git + live)이고, `live` 는 그중 어느 것이 웹에서 왔는지, git 에 있지만 회수된 것이 누구인지를 말한다.
 
 `shares` 는 팀이 **어느 쪽 끝이든** 걸린 공유다: `{"team", "path", "to", "at", "until"?, "expired"?}`. `team/path` 가 원본, `to/at` 이 마운트 자리(둘 다 `teams/` 기준). 만료됐지만 roster 에 남은 것은 `expired: true` 로 같이 온다 — 지워도 된다는 표시다. **읽기 전용**이다: 공유는 기동 때 마운트로 만들어지므로 roster 에서 선언·해제한다.
+
+### 7.1 live 레이어
+
+권한(구성원·소유자·읽기 그룹)과 계정 정지는 `roster.yaml`(git) 위에 덮어쓰는 **live 레이어**(`-live-overlay`)에 기록되고, 각 파드의 usersync 가 몇 초 안에 합쳐 적용한다([nas-design ADR-1 개정 2026-12-12](../nas-design.md)). live 가 **git 을 이긴다** — git 에 있는 구성원도 회수된다. 단 계정 상태는 **좁히는 쪽만**: 정지는 되고, git 에서 정지된 계정을 여기서 되살리는 것은 **409** 다. 계정·그룹·uid 는 git 에서만.
+
+각 변경은 live 레이어가 가장 적게 들고 있도록 기록된다:
+
+| 요청 | live 레이어 |
+|---|---|
+| git 이 준 사람을 뺀다 | `remove` 항목 (회수) |
+| 회수된 사람을 다시 넣는다 | 그 항목을 지운다 (git 으로 복귀) |
+| git 에 없는 사람을 넣는다 | `add` 항목 |
+| live 로 넣은 사람을 뺀다 | 그 항목을 지운다 |
+| 이미 그런 상태 | 아무것도 쓰지 않는다 (같은 generation) |
+
+`grants` 의 `field` 는 `members`·`owners`·`readers`. 소유자는 **자기 팀의 `members`** 만, 나머지는 관리자만 — 아니면 404. `all` 그룹의 구성원, 자기 자신을 읽는 그룹, 없는 그룹은 **400**. 한 건이라도 거부되면 전체가 거부된다.
+
+응답의 `generation` 을 `GET /api/teams/status?generation=N` 으로 따라간다. 이벤트마다 `{"stage", "generation", "pods": [{"name","generation","ok","error"?,"closed_sessions"?}]}` 가 오고, `stage` 가 `pending` 이 아니게 되면 스트림이 끝난다:
+
+| `stage` | 뜻 |
+|---|---|
+| `applied` | 보고하는 모든 파드가 N 이상을 성공적으로 적용했다 |
+| `failed` | N 이상에서 실패를 보고한 파드가 있다 |
+| `unknown` | 보고하는 파드가 없다(`-live-status` 없음) — 기록은 됐지만 확인할 수 없다 |
+| `pending` | 기다리는 중. 2 분이 지나면 이 상태로 스트림이 끝난다 |
+
+이 서버가 그 자리에서 하는 것: 권한이 줄어든 사용자의 **헬퍼를 끝내고**(그룹을 기동 시점에 고정하므로), 정지된 계정의 **웹 세션을 모두 닫는다**. SMB 세션은 SMB 파드의 usersync 가 닫고 `closed_sessions` 로 보고한다.
+
+`GET /api/admin/live` 는 `{"enabled", "generation", "source": {"roster_sha256","overlay_generation","issues"}, "pods", "overlay", "effective", "effective_error"?}` — `effective` 는 `usersync roster --annotated` 의 출력 그대로다. live 레이어가 없으면 쓰기 라우트는 모두 **409** 다.
 
 ---
 
@@ -556,8 +563,8 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 - **검색 색인이 없다.** 매 요청이 실제로 걷습니다. 그래서 한도가 있고, 그래서 결과가 최신입니다 — 방금 올린 파일도 찾힙니다.
 - **즐겨찾기·최근 목록을 저장하지 않는다.** 인터페이스가 localStorage 에 넣는다. 사용자별 설정을 담을 라우트도 저장소도 없어서, 그 목록은 브라우저를 옮기면 따라가지 않는다.
 - **계정 생성·삭제·uid 변경이 없다.** roster.yaml 의 몫이다([ADR-8](../nas-design.md)).
-- **SSO 자동 등록이 기본으로는 없다.** 매핑되지 않은 신원은 요청으로 기록될 뿐이고, 관리자가 계정을 지정해야 로그인된다. `-provision-config`를 준 배포에서만 §3.1.1의 좁은 경로가 열린다.
-- **계정을 만들지 않는다.** 프로비저닝이 켜져 있어도 darak은 요청하고 기다릴 뿐이다.
+- **SSO 자동 등록이 없다.** 매핑되지 않은 신원은 요청으로 기록될 뿐이고, 관리자가 계정을 지정해야 로그인된다.
+- **계정을 만들지 않는다.** 계정은 roster(git)에만 선언된다. live 레이어도 권한만 바꾼다.
 - **레이트 리밋이 없다.** 로그인에도, 공유 링크 암호에도. SSO 요청 큐만 예외적으로 상한과 만료가 있다 — 인증만 된 사람이 무한히 키울 수 있는 유일한 저장소이기 때문이다.
 - **CSRF 토큰이 없다.**
 

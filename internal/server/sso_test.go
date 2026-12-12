@@ -5,108 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/lesomnus/darak/control/controlpb"
 	"github.com/lesomnus/darak/internal/auth"
-	"github.com/lesomnus/darak/internal/control"
 	"github.com/lesomnus/darak/internal/identity"
-	"github.com/lesomnus/darak/internal/provision"
 	"github.com/lesomnus/darak/internal/sso"
-	"google.golang.org/grpc"
 )
-
-// fakeEnrollment is a control-plane EnrollmentServiceClient. Embedding the
-// interface leaves List/Watch/Erase unimplemented — the tests here do not call
-// them.
-type fakeEnrollment struct {
-	controlpb.EnrollmentServiceClient
-	added   []string
-	stage   controlpb.Stage
-	account string
-}
-
-func (f *fakeEnrollment) Add(_ context.Context, in *controlpb.AddEnrollmentRequest, _ ...grpc.CallOption) (*controlpb.Enrollment, error) {
-	f.added = append(f.added, in.GetUsername())
-	return &controlpb.Enrollment{Id: "enr-" + in.GetUsername(), Stage: f.stage, Account: f.account}, nil
-}
-
-func (f *fakeEnrollment) Get(_ context.Context, in *controlpb.GetEnrollmentRequest, _ ...grpc.CallOption) (*controlpb.Enrollment, error) {
-	return &controlpb.Enrollment{Id: in.GetId(), Stage: f.stage, Account: f.account}, nil
-}
-
-// With a control plane, an unmapped identity is enrolled: the username is
-// derived from the address, an Enrollment is Added, and the notice the page gets
-// carries the id and stage to follow it by — not a static "waiting" line.
-func TestEnrollmentOnUnmappedIdentity(t *testing.T) {
-	s := ssoServer(t)
-	fake := &fakeEnrollment{stage: controlpb.Stage_STAGE_CREATING}
-	s.cfg.Controller = &control.Controller{Enrollment: fake}
-
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/api/sso/callback", nil)
-	s.queueIdentity(w, r, ident("obj-x", "new.person@example.com"))
-
-	if len(fake.added) != 1 || fake.added[0] != "new.person" {
-		t.Fatalf("Enrollment.Add username = %v, want [new.person]", fake.added)
-	}
-	loc := w.Result().Header.Get("Location")
-	u, err := url.Parse(loc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n, ok := s.notices.take(u.Query().Get("sso"))
-	if !ok || n.Kind != "enrollment" || n.Stage != "STAGE_CREATING" || n.EnrollmentID != "enr-new.person" {
-		t.Fatalf("enrollment notice = %+v", n)
-	}
-}
-
-// The progress endpoint streams the starting stage as an SSE event.
-func TestSSOEnrollmentStreamsInitialStage(t *testing.T) {
-	s := ssoServer(t)
-	s.enroll.put("enr-y", "p", controlpb.Stage_STAGE_CREATING, time.Now().Add(time.Minute))
-
-	// A cancelled context makes the poll loop return after the first send, so the
-	// test does not wait on the ticker.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	w := httptest.NewRecorder()
-	s.handleSSOEnrollment(w, httptest.NewRequest("GET", "/api/sso/enrollment?id=enr-y", nil).WithContext(ctx))
-
-	if ct := w.Header().Get("Content-Type"); ct != "text/event-stream" {
-		t.Errorf("Content-Type = %q, want text/event-stream", ct)
-	}
-	if !strings.Contains(w.Body.String(), "STAGE_CREATING") {
-		t.Fatalf("stream = %q, want a CREATING event", w.Body.String())
-	}
-}
-
-// A control-plane stage that is already terminal (DENIED) is sent once and the
-// stream ends without polling.
-func TestSSOEnrollmentTerminalStageEndsImmediately(t *testing.T) {
-	s := ssoServer(t)
-	s.enroll.put("enr-d", "p", controlpb.Stage_STAGE_DENIED, time.Now().Add(time.Minute))
-
-	w := httptest.NewRecorder()
-	s.handleSSOEnrollment(w, httptest.NewRequest("GET", "/api/sso/enrollment?id=enr-d", nil))
-	if !strings.Contains(w.Body.String(), "STAGE_DENIED") {
-		t.Fatalf("stream = %q, want a DENIED event", w.Body.String())
-	}
-}
-
-// An unknown id is a 404 — nothing to follow.
-func TestSSOEnrollmentUnknownID(t *testing.T) {
-	s := ssoServer(t)
-	w := httptest.NewRecorder()
-	s.handleSSOEnrollment(w, httptest.NewRequest("GET", "/api/sso/enrollment?id=nope", nil))
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("unknown enrollment = %d, want 404", w.Code)
-	}
-}
 
 // ssoServer builds just enough Server to exercise the resolution order. The
 // file paths, the pool and the authenticator play no part in it: what an SSO
@@ -119,7 +25,6 @@ func ssoServer(t *testing.T) *Server {
 		sessions: NewSessions(time.Hour, nil, nil),
 		flows:    sso.NewFlows(),
 		notices:  newNotices(),
-		enroll:   newEnrollTracker(),
 	}
 }
 
@@ -396,109 +301,6 @@ func (g *gateOf) MaySignIn(_ context.Context, user string) (auth.Verdict, error)
 		return auth.Verdict{Reason: "account is suspended"}, nil
 	}
 	return auth.Verdict{Allowed: true}, nil
-}
-
-// withProvisioning points a server at an endpoint that answers with status and
-// body, over rules that match everything.
-func withProvisioning(t *testing.T, s *Server, g *gateOf, status int, body any) {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		if body != nil {
-			_ = json.NewEncoder(w).Encode(body)
-		}
-	}))
-	t.Cleanup(srv.Close)
-
-	cfg, err := provision.Parse([]byte("wait: 2s\nrules:\n  - url: " + srv.URL + "\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.cfg.Gate = g
-	s.cfg.Provision = &provision.Provisioner{
-		Config: func() *provision.Config { return cfg },
-		Gate:   g,
-		Client: &http.Client{},
-	}
-}
-
-// The one path where access appears with nobody clicking anything. It has to
-// end with the identity bound and the subject pinned, exactly as an approval
-// would have left it.
-func TestProvisioningBindsWithoutApproval(t *testing.T) {
-	s := ssoServer(t)
-	// The account must NOT exist at the moment the endpoint answers -- that is
-	// the invariant -- and then appear, the way a reconcile would land it.
-	g := gate(nil)
-	withProvisioning(t, s, g, http.StatusCreated, map[string]string{"account": "new.person"})
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		g.add("new.person", true)
-	}()
-
-	got, err := s.resolveIdentity(context.Background(), ident("obj-1", "new@example.com"))
-	if err != nil || got != "new.person" {
-		t.Fatalf("resolveIdentity = %q, %v; want new.person", got, err)
-	}
-	if account, ok := s.cfg.Identities.BySubject("https://idp", "obj-1"); !ok || account != "new.person" {
-		t.Errorf("the provisioned identity was not pinned: %q, %v", account, ok)
-	}
-	if s.cfg.Pending.Len() != 0 {
-		t.Error("a provisioned identity was also queued for approval")
-	}
-}
-
-// A hook naming somebody else's existing account must not hand it over. This is
-// the sharpest failure this feature could have, so it is checked here as well
-// as in the package that enforces it.
-func TestProvisioningNeverBindsAnExistingAccount(t *testing.T) {
-	s := ssoServer(t)
-	withProvisioning(t, s, gate(map[string]bool{"admin.kim": true}), http.StatusCreated,
-		map[string]string{"account": "admin.kim"})
-
-	got, err := s.resolveIdentity(context.Background(), ident("obj-9", "stranger@example.com"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "" {
-		t.Fatalf("resolveIdentity = %q; want nobody — that account already existed", got)
-	}
-	if _, ok := s.cfg.Identities.Get("admin.kim"); ok {
-		t.Error("a mapping was written for an account the endpoint did not create")
-	}
-}
-
-// Everything short of "created, and now usable" falls back to the queue.
-func TestProvisioningFallsBackToTheQueue(t *testing.T) {
-	for name, tt := range map[string]struct {
-		status int
-		body   any
-	}{
-		"accepted for later": {status: http.StatusAccepted},
-		"declined":           {status: http.StatusForbidden},
-		"endpoint broke":     {status: http.StatusBadGateway},
-		// Created, but the reconcile never ran: not an error, and the next
-		// sign-in will find it.
-		"never converged": {status: http.StatusCreated, body: map[string]string{"account": "slow.person"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			s := ssoServer(t)
-			withProvisioning(t, s, gate(nil), tt.status, tt.body)
-			// A wait long enough to notice, short enough not to slow the suite.
-			cfg, err := provision.Parse([]byte("wait: 10ms\nrules:\n  - url: " +
-				s.cfg.Provision.Config().Rules[0].URL + "\n"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.cfg.Provision.Config = func() *provision.Config { return cfg }
-
-			got, err := s.resolveIdentity(context.Background(), ident("obj-2", "someone@example.com"))
-			if err != nil || got != "" {
-				t.Fatalf("resolveIdentity = %q, %v; want nobody", got, err)
-			}
-		})
-	}
 }
 
 // A callback with no flow cookie, a stale one, or a forged state must not be
