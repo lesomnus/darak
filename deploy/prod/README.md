@@ -108,36 +108,17 @@ DARAK_OIDC_EMAIL_DOMAINS=example.com
 DARAK_SSO_FORWARD_AUTH=1                    # 코드 플로우 대신 프록시를 신뢰
 ```
 
-`DARAK_SSO_FORWARD_AUTH=1`이면 `DARAK_OIDC_REDIRECT_URL`도 `DARAK_OIDC_CLIENT_SECRET*`도 필요 없습니다. 로그인 버튼(UI는 `/api/sso/login` 하나만 압니다)은 프록시가 지키는 `/api/sso/forward`로 넘기고, 거기서 프록시가 넘긴 Bearer id_token을 darak가 **테넌트 JWKS로 검증**한 뒤 나머지(신원 매핑·계정 게이트·자동 가입·세션)는 코드 플로우와 완전히 같은 길을 탑니다.
+`DARAK_SSO_FORWARD_AUTH=1`이면 `DARAK_OIDC_REDIRECT_URL`도 `DARAK_OIDC_CLIENT_SECRET*`도 필요 없습니다. 로그인 버튼(UI는 `/api/sso/login` 하나만 압니다)은 프록시가 지키는 `/api/sso/forward`로 넘기고, 거기서 프록시가 넘긴 Bearer id_token을 darak가 **테넌트 JWKS로 검증**한 뒤 나머지(신원 매핑·계정 게이트·세션)는 코드 플로우와 완전히 같은 길을 탑니다.
 
 **신뢰 경계는 서명 검증입니다, 네트워크가 아니라.** darak를 프록시를 거치지 않고 직접 때려 헤더를 위조해도, 테넌트가 이 audience로 실제 발급한 토큰이 아니면 세션이 생기지 않습니다. 그래서 이 모드는 darak가 프록시 뒤에 있다고 **가정만** 하지 않고 매번 토큰을 검증합니다.
 
 프록시가 `/api/sso/forward`에 `Authorization: Bearer <id_token>`을 실어 보내도록 미들웨어의 `authResponseHeaders`에 `Authorization`을 포함시키세요(oauth2-proxy는 `set_authorization_header = true`). 그리고 그 경로만 인증 미들웨어 뒤에 두어야 비밀번호 폴백(그 외 경로)이 살아 있습니다. **SMB(445)는 이 모드에서도 비밀번호뿐**입니다 — HTTP forward-auth가 낄 자리가 없습니다.
 
-### 자동 프로비저닝 (선택)
+### 계정이 없는 사람
 
-기본은 꺼져 있고, 켜지 않으면 새 신원은 전부 관리자 승인을 기다립니다.
-
-```
-DARAK_PROVISION_CONFIG=/etc/darak/provision.yaml
-```
-
-**이것이 켜는 것은 이 시스템에서 유일하게 사람 없이 계정이 생기는 경로입니다.** darak이 계정을 만드는 것은 아닙니다 — 파일에 적힌 엔드포인트에 "만들어 달라"고 요청하고, 계정이 실제로 나타나는지(NSS + tdbsam) 기다렸다가 로그인시킵니다. 계정을 만드는 주체는 여전히 roster → usersync입니다.
-
-흐름:
-
-1. 매핑 없는 신원이 SSO로 들어옴 → 규칙이 일치하면 엔드포인트에 POST
-2. **201 + `{"account":"..."}"`** → 그 계정이 나타날 때까지 대기(기본 30초) → 승인 없이 로그인 완료
-3. 그 외(202/403/5xx/규칙 불일치) → 지금까지처럼 승인 대기 큐로
-
-**계약과 각 응답 코드의 의미는 [`config/provision.yaml.example`](config/provision.yaml.example)에 전부 적혀 있습니다.**
-
-지켜지는 것 두 가지:
-
-- **이미 있는 계정에는 절대 자동 결합하지 않습니다.** 엔드포인트가 응답한 순간 이미 존재하던 이름이면 — 뭐라고 답했든 — 그것은 방금 만들어진 것이 아니므로 승인 큐로 갑니다. 망가진 엔드포인트가 쓰레기 계정을 만들 수는 있어도 **남의 홈 디렉터리를 넘겨줄 수는 없습니다.**
-- **대기 시간을 넘겨도 실패가 아닙니다.** roster 반영이 늦으면 다음 로그인에서 완료됩니다.
-
-설정 파일은 **재시작 없이 다시 읽힙니다.** 잘못 고치면 운영 페이지에 오류가 뜨고 **직전 규칙이 그대로 유지됩니다** — roster hot-reload와 같은 규칙입니다. 지금 어떤 버전이 적용 중인지(경로·반영 시각·내용 해시·규칙 목록)는 운영 페이지의 **회사 계정(SSO)** 패널에 표시됩니다.
+darak은 계정을 만들지 않습니다. roster에 없는 사람이 SSO로 들어오면 **승인 대기**에 기록되고,
+관리자가 roster에 계정을 추가한 뒤 운영 페이지에서 그 신원을 계정에 연결합니다.
+`DARAK_SSO_TRUST_EMAIL=1`이면 회사 주소가 이미 있는 계정 이름과 맞을 때 승인 없이 연결됩니다.
 
 **웹에서는 수정할 수 없고, 그럴 라우트도 없습니다.** 관리 페이지에서 엔드포인트 주소를 바꿀 수 있으면 그 페이지가 곧 자기 자신에게 계정을 발급하는 경로가 됩니다.
 
@@ -197,9 +178,21 @@ groups:
 관리자라고 자동으로 소유자가 되지는 않습니다. 어떤 팀을 실제로 운영하는 관리자는 다른 사람과
 똑같이 `owners`에 적으세요 — 그러지 않으면 "이 팀은 누가 책임지나"에 답할 수 없습니다.
 
-소유자가 웹에서 구성원을 바꾸면 `usersync member`가 `roster.yaml`의 해당 **한 줄만** 고치고
-(주석·서식 보존, 쓰기 전 검증, 파일 잠금), 이어서 `usersync apply`가 동기로 돌아 바로 반영됩니다.
-근거는 [ADR-10](../../nas-design.md).
+소유자가 웹에서 구성원을 바꾸면 `roster.yaml`이 아니라 **live 레이어**(`DARAK_LIVE_OVERLAY`)에
+기록되고, usersync가 몇 초 안에 roster 위에 덮어써 적용합니다. git에 선언된 구성원도 웹에서
+뺄 수 있고(회수), 관리자는 소유자·읽기 그룹을 바꾸고 계정을 즉시 정지할 수 있습니다.
+계정 생성·uid는 여전히 roster에서만 합니다. 근거는 [ADR-1 개정(2026-12-12)](../../nas-design.md).
+
+live 레이어를 쓰려면 세 곳이 같은 경로를 가리켜야 합니다:
+
+| | |
+| --- | --- |
+| `usersync.yaml` | `overlay: /var/lib/darak-live/roster.live.json` |
+| `.env` | `DARAK_LIVE_OVERLAY=/var/lib/darak-live/roster.live.json`, `DARAK_LIVE_STATUS=/var/lib/darak-live/status` |
+| SMB 쪽 `usersync watch` | `--status-dir /var/lib/darak-live/status --status-name <이름>` |
+
+**`live` 볼륨은 백업 대상입니다.** 웹에서 준 권한과 정지는 거기에만 있습니다 — 잃어도 계정과
+파일 소유는 그대로지만, 그 권한이 사라지고 정지가 풀립니다.
 
 사용자별 사용량은 백그라운드에서 잽니다(`-usage-interval`, 기본 30분). ZFS면 `zfs userspace`가
 즉답하고, 아니면 트리를 한 번 순회합니다. 페이지는 마지막 측정값을 잰 시각과 함께 보여줍니다.
@@ -281,9 +274,8 @@ docker compose exec darak sh -c 'cd /etc/darak && usersync plan'
 docker compose exec darak sh -c 'cd /etc/darak && usersync apply && usersync shares --write && smbcontrol smbd reload-config'
 ```
 
-> `/etc/darak`는 **쓰기 가능**합니다. darak이 팀 소유자를 대신해 `users[].groups`만 편집하기
-> 때문입니다(`usersync member` 경유, 쓰기 전 검증, 주석·서식 보존). 계정 생성·uid·`status`는
-> 여전히 손편집이고, 그 디렉터리는 계속 버전관리하에 두세요 — 강제되지는 않지만 이력이 곧 기록입니다.
+> `/etc/darak`는 **읽기 전용**입니다. darak은 roster를 고치지 않습니다 — 웹의 권한 변경은 live
+> 레이어로 갑니다. 그 디렉터리는 계속 버전관리하에 두세요. 이력이 곧 계정의 기록입니다.
 
 **은퇴자는 지우지 말고 `status: disabled` 또는 `reserved`로 남기세요.** 지우면 uid 예약이 풀리고, 볼륨에는 그 번호로 된 파일이 남아 있습니다. 여기서는 그게 사고입니다.
 

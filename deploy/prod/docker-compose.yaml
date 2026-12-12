@@ -54,24 +54,16 @@ services:
       # is the one that later becomes a shared filesystem.
       - state:/var/lib/darak
 
-      # The roster and its operational config. WRITABLE, which it was not.
-      #
-      # It was read-only on the reasoning that the roster is a reviewed input and
-      # the container has no business editing it. That reasoning still holds for
-      # everything the roster decides: who exists, what uid they have, whether a
-      # number is retired. None of that is writable from here.
-      #
-      # What changed is one narrow case. A team owner adding a member is a
-      # decision the roster already delegates to them (`groups[].owners`), and it
-      # is the one account change frequent enough that routing it through a
-      # commit and a restart means it does not happen. darak edits ONLY
-      # `users[].groups`, through `usersync member`, which validates before it
-      # writes and preserves the file's comments and layout so the change is
-      # still reviewable as a one-line diff. See nas-design.md ADR-10.
-      #
-      # Keep this directory in version control anyway. Nothing enforces that,
-      # and the history is still the record.
-      - ${DARAK_CONFIG:-./config}:/etc/darak
+      # The roster and its operational config. Read-only: the roster is a
+      # reviewed input, and nothing here edits it. Permissions changed from the
+      # web go to the live layer below instead (nas-design.md ADR-1, 2026-12-12).
+      - ${DARAK_CONFIG:-./config}:/etc/darak:ro
+
+      # The live layer: what the web changed on top of the roster, and each
+      # side's report of what it applied. usersync.yaml's `overlay:` must name
+      # the file in here. Back it up — the grants and blocks made from the web
+      # live nowhere else.
+      - live:/var/lib/darak-live
 
       # The seed usersync derives initial passwords from. Read-only, and kept
       # apart from the roster so it is not committed by accident.
@@ -115,3 +107,4 @@ services:
 volumes:
   samba:
   state:
+  live:

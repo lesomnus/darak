@@ -17,7 +17,7 @@
 /var/lib/samba/                        볼륨 — private/passdb.tdb (비밀번호), secrets.tdb (AD 조인 상태)
 /var/lib/darak/                        볼륨 — 공유 링크 토큰, 활동 기록, SSO 매핑·요청 큐
 /srv/data/                             볼륨 — 파일
-/etc/darak/                            roster.yaml, usersync.yaml  ※ 쓰기 가능해야 함 (아래)
+/etc/darak/                            roster.yaml, usersync.yaml  ※ 읽기 전용으로 충분 (8번)
 ```
 
 호스트에는 아무것도 만들지 않습니다. 확인해보면 그렇습니다:
@@ -202,14 +202,21 @@ Windows·macOS 클라이언트는 **445 자체**를 원합니다. 다른 포트�
         kubernetes.io/hostname: <데이터가 있는 노드>
 ```
 
-### 8. `roster.yaml`은 ConfigMap으로 두면 안 됩니다
+### 8. `roster.yaml`은 ConfigMap으로 충분합니다 — 웹의 권한 변경은 live 레이어로
 
-**ConfigMap 마운트는 읽기 전용입니다.** darak은 팀 소유자가 웹에서 구성원을 바꿀 때 `usersync member`로 **로스터의 그 한 줄을 실제로 편집**합니다. ConfigMap이면 그 기능이 실패합니다.
+darak은 roster를 고치지 않습니다. 팀 구성원·소유자·읽기 그룹·계정 정지는 **live 레이어**(`roster.live.json`)에 쓰고, 각 파드의 `usersync watch`가 roster 위에 덮어써 적용합니다([nas-design ADR-1 개정 2026-12-12](../nas-design.md)). 그래서 roster는 git에서 동기화되는 **읽기 전용 ConfigMap**이면 됩니다.
 
-두 갈래입니다:
+live 레이어는 데이터를 서빙하는 **모든 파드가 같이 봐야** 합니다. 계정과 마운트는 컨테이너마다 따로 만들어지기 때문입니다:
 
-- **작은 PVC에 두고 git에서 동기화** — 팀 소유자 기능이 살아 있습니다. 대신 파드가 쓴 내용을 git으로 되돌리는 절차가 필요합니다
-- **ConfigMap + 기능 포기** — 구성원 변경은 전부 로스터를 고쳐 재배포. 단순하지만, 그 변경이 잦으면 아무도 안 하게 됩니다
+| 파드 | `/var/lib/darak-live` | 쓰는 것 |
+|---|---|---|
+| 웹(darak) | rw | `roster.live.json`, `status/<이름>.json` |
+| SMB | ro + `status/` 만 rw | `status/<이름>.json` |
+
+- `usersync.yaml`에 `overlay: /var/lib/darak-live/roster.live.json`
+- 각 파드의 `usersync watch`에 `--status-dir /var/lib/darak-live/status --status-name <이름>`
+- darak에 `-live-overlay`, `-live-status`(env `DARAK_LIVE_OVERLAY`, `DARAK_LIVE_STATUS`)
+- **이 디렉터리는 백업 대상입니다.** 웹에서 준 권한과 정지는 거기에만 있습니다
 
 `usersync.yaml`은 읽기만 하므로 ConfigMap으로 충분합니다. **`seed.secret`은 Secret으로**, 읽기 전용이 맞습니다.
 
@@ -265,7 +272,7 @@ spec:
             - { name: data,   mountPath: /srv/data }        # 1 — 블록/로컬
             - { name: samba,  mountPath: /var/lib/samba }   # 비밀번호
             - { name: state,  mountPath: /var/lib/darak }
-            - { name: config, mountPath: /etc/darak }       # 8 — 쓰기 가능
+            - { name: config, mountPath: /etc/darak, readOnly: true }  # 8
             - { name: seed,   mountPath: /etc/darak/seed.secret, subPath: seed.secret, readOnly: true }
 ```
 
