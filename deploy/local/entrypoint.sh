@@ -278,6 +278,22 @@ if [[ -n ${DARAK_UI_DIR-/usr/share/darak/ui} ]]; then
 	ui_args+=(-ui-dir "${DARAK_UI_DIR-/usr/share/darak/ui}")
 fi
 
+# The live layer: permissions changed from the web, merged over roster.yaml by
+# usersync. Here that is a watcher in this same container — the one pod both
+# serves SMB and the web — reporting what it applied to the status directory.
+# usersync.yaml's `overlay:` names the same file.
+live_args=()
+if [[ -n ${DARAK_LIVE_OVERLAY:-} ]]; then
+	live_status=${DARAK_LIVE_STATUS:-$(dirname "$DARAK_LIVE_OVERLAY")/status}
+	install -d -m 0755 "$(dirname "$DARAK_LIVE_OVERLAY")" "$live_status"
+	live_args+=(-live-overlay "$DARAK_LIVE_OVERLAY" -live-status "$live_status")
+	if [[ ${mode:-manage} != audit ]]; then
+		log "live layer: $DARAK_LIVE_OVERLAY"
+		(cd "$CONFIG_DIR" && exec usersync watch --reload-smb \
+			--status-dir "$live_status" --status-name local) &
+	fi
+fi
+
 log "darak"
 exec /usr/local/bin/darak \
 	-root "$DATA_ROOT" \
@@ -287,4 +303,5 @@ exec /usr/local/bin/darak \
 	-secure-cookies=false \
 	"${ui_args[@]}" \
 	"${anon_args[@]}" \
+	"${live_args[@]}" \
 	"$@"

@@ -30,3 +30,8 @@ mode: manage
 on_out_of_scope: error
 seed_file: /var/lib/darak/seed.secret
 provider: auto
+
+# The live layer (nas-design.md ADR-1, 2026-12-12): what darak's operator page
+# changed on top of this roster. darak writes it; every usersync command merges
+# it. Same path as DARAK_LIVE_OVERLAY in docker-compose.yaml.
+overlay: /var/lib/darak/live/roster.live.json
