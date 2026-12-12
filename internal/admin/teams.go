@@ -77,6 +77,9 @@ type DeclaredGroup struct {
 	// Views is the other side of Readers: the teams this group may read, each
 	// with the path of its view, as usersync mounts it.
 	Views []DeclaredView `json:"views,omitempty"`
+	// Shares are this group's subdirectories mounted, read-write, inside other
+	// groups' folders. See shares.go.
+	Shares []DeclaredShare `json:"shares,omitempty"`
 	// All is a hint that this is an `all` group (every active user, or a profile
 	// cohort). Its concrete membership is already resolved into Members by
 	// `usersync roster`, so this is informational only — the access and panel logic
@@ -453,6 +456,11 @@ type TeamView struct {
 	Description string   `json:"description,omitempty"`
 	Owners      []string `json:"owners"`
 	Members     []string `json:"members"`
+	// Shares are the shares this team is on either end of: folders it gives
+	// (Team is this team) and folders it is given (To is this team). Expired ones
+	// still declared are included and marked, so the panel can say the line is
+	// left over in the roster.
+	Shares []Share `json:"shares,omitempty"`
 }
 
 // TeamsView is what the team panel renders from.
@@ -488,9 +496,16 @@ func (a *Admin) ManageableTeams(ctx context.Context, actor string) (*TeamsView, 
 	}
 	slices.Sort(view.Users)
 
+	shares := declaredShares(d, a.now())
 	for _, g := range d.Groups {
 		if !admin && !slices.Contains(g.Owners, actor) {
 			continue
+		}
+		var mine []Share
+		for _, s := range shares {
+			if s.Team == g.Name || s.To == g.Name {
+				mine = append(mine, s)
+			}
 		}
 		// Membership is declared on the group; `usersync roster` already resolves an
 		// `all` group to its concrete cohort (every active user, or a profile's
@@ -503,6 +518,7 @@ func (a *Admin) ManageableTeams(ctx context.Context, actor string) (*TeamsView, 
 			Description: g.Description,
 			Owners:      g.Owners,
 			Members:     members,
+			Shares:      mine,
 		})
 	}
 	return view, nil

@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lesomnus/darak/internal/control"
 	"github.com/lesomnus/darak/internal/helperpool"
@@ -67,6 +68,10 @@ type Config struct {
 	// deployment whose roster is read-only (a ConfigMap, a checked-out repo) sets
 	// this and one that edits the file in place does not.
 	Controller *control.Controller
+
+	// Now is the clock a share's expiry is compared against. Nil means
+	// time.Now; tests set it.
+	Now func() time.Time
 }
 
 // Admin serves the operator surface.

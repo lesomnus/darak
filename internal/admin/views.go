@@ -92,12 +92,21 @@ func (a *Admin) ReaderRoutes(ctx context.Context, user string) (map[string]strin
 	if err != nil {
 		return nil, err
 	}
+	return a.readerRoutes(d, memberships(d, user)), nil
+}
+
+// memberships is the set of groups the roster puts user in.
+func memberships(d *Declaration, user string) map[string]bool {
 	mine := map[string]bool{}
 	for _, g := range d.Groups {
 		if slices.Contains(g.Members, user) {
 			mine[g.Name] = true
 		}
 	}
+	return mine
+}
+
+func (a *Admin) readerRoutes(d *Declaration, mine map[string]bool) map[string]string {
 	type key struct{ reader, team string }
 	declared := map[key]string{}
 	for _, g := range d.Groups {
@@ -126,7 +135,7 @@ func (a *Admin) ReaderRoutes(ctx context.Context, user string) (map[string]strin
 			break
 		}
 	}
-	return out, nil
+	return out
 }
 
 // underRoot turns an absolute path usersync gave into one relative to the data
@@ -143,28 +152,38 @@ func (a *Admin) underRoot(p string) (string, bool) {
 }
 
 // ReroutePath returns the path the helper should actually open for user, given
-// the path the person asked for. Anything that is not a reader's request at a
-// team folder comes back unchanged.
+// the path the person asked for. Anything that is not a reader's or a share
+// recipient's request at a team folder comes back unchanged.
+//
+// A share is tried first. Somebody who both reads a team and has one of its
+// subdirectories shared with them is meant to WRITE there, and the reader view
+// would take that away.
 func (a *Admin) ReroutePath(ctx context.Context, user, p string) string {
 	if a == nil || p == "" {
 		return p
 	}
 	// teams/<team>[/...]. The root itself, a home, and a view's own path
 	// (views/...) are all left alone — the last of these is what makes this
-	// idempotent.
-	rest, ok := strings.CutPrefix(path.Clean(p), teamsDir+"/")
+	// idempotent. A share's mount is inside the receiving team's folder, where
+	// its user is a member, so it is left alone too.
+	clean := path.Clean(p)
+	rest, ok := strings.CutPrefix(clean, teamsDir+"/")
 	if !ok || rest == "" {
 		return p
 	}
 	team, tail, _ := strings.Cut(rest, "/")
-	routes, err := a.ReaderRoutes(ctx, user)
+	d, err := a.cachedDeclaration(ctx)
 	if err != nil {
 		// Unrouted means the reader hits the team's own folder and is refused.
 		// That is the direction to fail in, and it is visible as a permission
 		// error rather than as data somebody should not have seen.
 		return p
 	}
-	out, ok := routes[team]
+	mine := memberships(d, user)
+	if out := shareRoute(activeShares(d, a.now()), mine, clean); out != "" {
+		return out
+	}
+	out, ok := a.readerRoutes(d, mine)[team]
 	if !ok {
 		return p
 	}
