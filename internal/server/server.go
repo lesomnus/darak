@@ -415,6 +415,10 @@ type Entry struct {
 	// teams a person cannot open instead of letting them find out by clicking.
 	// Nil means "not computed" (every listing but the teams root), never "no".
 	Accessible *bool `json:"accessible,omitempty"`
+	// Share, when set, says this folder is one end of a share: a folder its team
+	// shares with another, or where another team's folder is mounted. A label from
+	// the roster, like Accessible; the mount is what gives the access.
+	Share *admin.ShareMark `json:"share,omitempty"`
 }
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
@@ -506,7 +510,26 @@ func (s *Server) listDir(w http.ResponseWriter, r *http.Request, user, p string)
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"path": p, "entries": out})
+	// Mark the folders that are an end of a share. Cached roster, so a listing
+	// does not cost a subprocess; a stale mark mislabels a folder for seconds.
+	if !s.isAnon(r) && s.cfg.Admin != nil {
+		if marks, err := s.cfg.Admin.ShareMarks(r.Context()); err == nil && len(marks) > 0 {
+			dir := path.Clean(p)
+			for i := range out {
+				if m, ok := marks[path.Join(dir, out[i].Name)]; ok && out[i].Dir {
+					out[i].Share = &m
+				}
+			}
+		}
+	}
+	resp := map[string]any{"path": p, "entries": out}
+	// The domain is where this folder's trash is. Usually the first two segments,
+	// but inside a share it is the share itself, and only vfs knows where those
+	// are.
+	if domain, err := s.cfg.FS.Domain(r.Context(), p); err == nil {
+		resp["domain"] = domain
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, user, p string, st *wire.Stat) {
@@ -892,6 +915,20 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // when the caller might prefer 404: pretending a file the user cannot reach does
 // not exist would be a second, invented rule about who may know what.
 func writeFSError(w http.ResponseWriter, err error) {
+	// Not kernel verdicts: the two refusals vfs makes on its own, about where a
+	// file may go rather than who may touch it.
+	switch {
+	case errors.Is(err, vfs.ErrShareRoot):
+		writeError(w, http.StatusConflict,
+			"다른 팀과 공유 중인 폴더(또는 그것을 담은 폴더)는 옮기거나 지울 수 없습니다. "+
+				"공유를 끝내려면 관리자에게 요청하세요.")
+		return
+	case errors.Is(err, vfs.ErrCrossDomain):
+		writeError(w, http.StatusConflict,
+			"접근 권한이 다른 곳으로는 옮길 수 없습니다 — 다른 팀·개인 폴더나 공유 폴더 경계를 넘는 이동입니다. "+
+				"복사한 뒤 원본을 지워 주세요.")
+		return
+	}
 	var e *vfs.Errno
 	if !errors.As(err, &e) {
 		writeError(w, http.StatusInternalServerError, "internal error")

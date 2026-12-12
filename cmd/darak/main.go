@@ -362,6 +362,10 @@ func realMain() error {
 		// reader's own folder, so a reader asking for teams/<team> has to be sent
 		// there. The roster is what knows; the kernel still decides.
 		fs.Reroute = adm.ReroutePath
+		// A share is a read-write mount of one team's subdirectory in another
+		// team's folder. Both ends are permission domains of their own, so the
+		// trash stays on the near side of the mount boundary.
+		fs.Shares = adm.ShareRoots
 	}
 	if acts != nil {
 		fs.Record = func(user, action, p, to string) {

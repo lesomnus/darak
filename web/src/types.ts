@@ -14,11 +14,29 @@ export interface Entry {
   /** Only set at the `teams` root: whether this user may enter the folder,
    *  computed from the roster. Absent elsewhere; `false` shows a lock. */
   accessible?: boolean
+  /** Set when this folder is one end of a share: a folder its team shares with
+   *  another, or where another team's folder is mounted. A label; the mount is
+   *  what grants the access. */
+  share?: ShareMark
+}
+
+/** server: admin.ShareMark. */
+export interface ShareMark {
+  /** The team whose folder it is. */
+  owner: string
+  /** The other end: who it is shared with, or (at a mount) the owner. */
+  with: string[]
+  /** RFC 3339 — the instant it ends, i.e. the start of the day after the last
+   *  day. Absent when it does not expire. */
+  until?: string
 }
 
 export interface Listing {
   path: string
   entries: Entry[]
+  /** The permission domain this folder is in — where its trash is. Usually
+   *  homes/<user> or teams/<team>, but a share is a domain of its own. */
+  domain?: string
 }
 
 /** One line of the search stream (server.searchHit). */
@@ -328,6 +346,24 @@ export interface TeamView {
   description?: string
   owners: string[]
   members: string[]
+  /** Shares this team is on either end of. */
+  shares?: Share[]
+}
+
+/** server: admin.Share — one team's subdirectory mounted in another's folder. */
+export interface Share {
+  /** The team that owns the folder. */
+  team: string
+  /** The folder, relative to teams/<team>. */
+  path: string
+  /** The team it is shared with. */
+  to: string
+  /** Where it is mounted, relative to teams/<to>. */
+  at: string
+  /** RFC 3339, the instant it ends. */
+  until?: string
+  /** Its end has passed; the roster line is left over. */
+  expired?: boolean
 }
 
 /** What the team panel renders from. Available to owners, who cannot read the

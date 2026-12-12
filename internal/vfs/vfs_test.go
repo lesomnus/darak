@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -556,5 +557,101 @@ func TestTrashDoesNotOverwriteAnEarlierDeletion(t *testing.T) {
 	}
 	if !seen["first"] || !seen["second"] {
 		t.Errorf("trash contents = %v, want both versions", seen)
+	}
+}
+
+// shareFS is newFS with one share in force: teams/design/proj is shared with
+// ops and mounted at teams/ops/collab/proj. A mount cannot be made here
+// unprivileged, so both ends are plain directories; what is checked is where
+// the protocol PUTS things, which is what decides whether a rename would cross
+// the mount boundary.
+func shareFS(t *testing.T) (*FS, string) {
+	t.Helper()
+	fs, root := newFS(t)
+	for _, d := range []string{"teams/design/proj", "teams/ops", "teams/ops/collab", "teams/ops/collab/proj"} {
+		if err := os.Mkdir(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fs.Shares = func(context.Context) []string {
+		return []string{"teams/design/proj", "teams/ops/collab/proj"}
+	}
+	return fs, root
+}
+
+// A share is a mount; the team folder's trash is on the other side of it, and a
+// rename into it would be EXDEV. So a share keeps its own trash, on both ends.
+func TestShareKeepsItsTrashInsideItself(t *testing.T) {
+	fs, root := shareFS(t)
+	ctx := context.Background()
+
+	for _, p := range []string{"teams/design/proj/a.txt", "teams/ops/collab/proj/b.txt"} {
+		if err := fs.Write(ctx, "alice", p, strings.NewReader("1"), 0o660); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.Write(ctx, "alice", p, strings.NewReader("2"), 0o660); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.Remove(ctx, "alice", p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := trashOf(t, root, "teams/design/proj"); len(got) != 2 {
+		t.Errorf("owner end trash = %v; want the overwritten and the deleted a.txt", got)
+	}
+	if got := trashOf(t, root, "teams/ops/collab/proj"); len(got) != 2 {
+		t.Errorf("mount end trash = %v; want the overwritten and the deleted b.txt", got)
+	}
+	for _, d := range []string{"teams/design", "teams/ops"} {
+		if got := trashOf(t, root, d); len(got) != 0 {
+			t.Errorf("%s trash = %v; nothing from a share belongs there", d, got)
+		}
+	}
+	// Outside the share the team folder is its own domain as before.
+	if d, _ := fs.domainRoot(ctx, "teams/design/project/x"); d != "teams/design" {
+		t.Errorf("a sibling sharing the prefix is in %q", d)
+	}
+}
+
+// Moving into a shared folder would open a file to another team; moving out
+// would take one away from them. Both are a change of access, which a rename
+// must never be.
+func TestMoveDoesNotCrossAShare(t *testing.T) {
+	fs, root := shareFS(t)
+	ctx := context.Background()
+	for _, p := range []string{"teams/design/plan.txt", "teams/design/proj/run.txt"} {
+		if err := os.WriteFile(filepath.Join(root, p), []byte("x"), 0o660); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fs.Move(ctx, "alice", "teams/design/plan.txt", "teams/design/proj/plan.txt"); !errors.Is(err, ErrCrossDomain) {
+		t.Errorf("into a share: %v; want ErrCrossDomain", err)
+	}
+	if err := fs.Move(ctx, "alice", "teams/design/proj/run.txt", "teams/design/run.txt"); !errors.Is(err, ErrCrossDomain) {
+		t.Errorf("out of a share: %v; want ErrCrossDomain", err)
+	}
+	if err := fs.Move(ctx, "alice", "teams/design/proj/run.txt", "teams/design/proj/run2.txt"); err != nil {
+		t.Errorf("within a share: %v", err)
+	}
+}
+
+// The share is declared by path and mounted at boot; its folder moving breaks
+// the next mount, and deleting a folder that holds the mount point would take
+// the mount into the trash with it.
+func TestShareRootsCannotBeMovedOrDeleted(t *testing.T) {
+	fs, _ := shareFS(t)
+	ctx := context.Background()
+	for _, p := range []string{
+		"teams/design/proj",     // the shared folder
+		"teams/ops/collab/proj", // the mount point
+		"teams/ops/collab",      // a folder holding the mount point
+		"teams/design/proj/",    // however it is spelled
+	} {
+		if err := fs.Remove(ctx, "alice", p); !errors.Is(err, ErrShareRoot) {
+			t.Errorf("Remove(%q) = %v; want ErrShareRoot", p, err)
+		}
+		if err := fs.Move(ctx, "alice", p, path.Join(path.Dir(path.Clean(p)), "renamed")); !errors.Is(err, ErrShareRoot) {
+			t.Errorf("Move(%q) = %v; want ErrShareRoot", p, err)
+		}
 	}
 }
