@@ -928,6 +928,11 @@ func writeFSError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "not found")
 	case unix.EACCES, unix.EPERM:
 		writeError(w, http.StatusForbidden, "not permitted")
+	case unix.EROFS:
+		// A read-only mount: a reader's view of another team's folder. The
+		// kernel refusing a write there is a permission answer like any other,
+		// not a fault of this server — before this it surfaced as a 500.
+		writeError(w, http.StatusForbidden, "read-only: this folder can be read but not changed")
 	case unix.EEXIST:
 		writeError(w, http.StatusConflict, "already exists")
 	case unix.EISDIR:

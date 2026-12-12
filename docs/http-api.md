@@ -41,6 +41,7 @@
 |---|---|---|
 | `ENOENT`, `ENOTDIR` | 404 | `not found` |
 | `EACCES`, `EPERM` | 403 | `not permitted` |
+| `EROFS` | 403 | `read-only: this folder can be read but not changed` — reader 의 읽기 전용 뷰 |
 | `EEXIST` | 409 | `already exists` |
 | `ENOTEMPTY` | 409 | `directory is not empty` |
 | `EISDIR` | 400 | `is a directory` |
