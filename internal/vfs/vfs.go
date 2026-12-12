@@ -40,6 +40,20 @@ type Errno struct {
 func (e *Errno) Error() string { return fmt.Sprintf("%s %s: %v", e.Op, e.Path, e.Err) }
 func (e *Errno) Unwrap() error { return e.Err }
 
+// ErrCrossDomain is returned for a move whose two ends are in different
+// permission domains. Not a kernel verdict: the kernel might well allow it, and
+// it would carry the file somewhere with different access than where it was.
+var ErrCrossDomain = errors.New("vfs: cannot move between permission domains")
+
+// ErrShareRoot is returned for moving or deleting a shared folder, either end of
+// it, or a folder that holds one.
+//
+// The share is declared by path and mounted at boot, so moving its folder
+// breaks the next mount — and deleting a folder that holds a mount point moves
+// the mount into the trash with it, where the receiving team keeps writing into
+// a folder nobody can find. Ending a share is done in the roster.
+var ErrShareRoot = errors.New("vfs: a shared folder, or a folder holding one, cannot be moved or deleted")
+
 func errnoOf(op, p string, code uint32) error {
 	if code == 0 {
 		return nil
@@ -92,6 +106,63 @@ type FS struct {
 	// read it was always meant to allow; a wrong answer here — or none — ends in
 	// EACCES or EROFS, never in access that should not exist.
 	Reroute func(ctx context.Context, user, p string) string
+
+	// Shares lists the paths, as a person asks for them, that are permission
+	// domains of their own inside a team's folder: both ends of every share in
+	// force — the folder a team shares and the place it is mounted in the other
+	// team's folder. Nil means there are none.
+	//
+	// A share is a mount, and a rename cannot cross one. The trash of the team
+	// folder around it is on the far side of that boundary, so a delete inside a
+	// share has to keep its trash inside the share. Both teams then see one
+	// trash, and what the other team deleted stays with the folder's owner when
+	// the share ends.
+	//
+	// Like Reroute it decides nothing: a root missing here makes a delete fail at
+	// the mount boundary (EXDEV), and a stale one puts a trash in a folder the
+	// same people could already write.
+	Shares func(ctx context.Context) []string
+}
+
+// domainRoot is DomainRoot with shares: the deepest share root p is at or
+// under, else the home or team folder.
+func (f *FS) domainRoot(ctx context.Context, p string) (string, error) {
+	base, err := DomainRoot(p)
+	if err != nil || f.Shares == nil {
+		return base, err
+	}
+	clean := path.Clean(p)
+	best := base
+	for _, r := range f.Shares(ctx) {
+		if !strings.HasPrefix(r, base+"/") || len(r) <= len(best) {
+			continue
+		}
+		if clean == r || strings.HasPrefix(clean, r+"/") {
+			best = r
+		}
+	}
+	return best, nil
+}
+
+// Domain is the permission domain p belongs to, shares included — where its
+// trash is. The interface needs it to open the right trash, and only this
+// package knows where the shares are.
+func (f *FS) Domain(ctx context.Context, p string) (string, error) {
+	return f.domainRoot(ctx, p)
+}
+
+// guardShares refuses to move or delete p when it is a share root or holds one.
+func (f *FS) guardShares(ctx context.Context, p string) error {
+	if f.Shares == nil {
+		return nil
+	}
+	clean := path.Clean(p)
+	for _, r := range f.Shares(ctx) {
+		if r == clean || strings.HasPrefix(r, clean+"/") {
+			return fmt.Errorf("%w: %q", ErrShareRoot, r)
+		}
+	}
+	return nil
 }
 
 // note records a change if recording is enabled.
@@ -251,17 +322,24 @@ func (f *FS) Chmod(ctx context.Context, user, p string, mode uint32) error {
 // domain, so a rename can change a file's NAME but never carry it somewhere with
 // different access than where it was; the caller additionally keeps a rename
 // within one directory.
+//
+// A share is a domain of its own, so a file cannot be moved into a shared folder
+// (that would open it to another team) or out of one (that would take it from
+// them) — and the root of a share cannot be moved at all; see ErrShareRoot.
 func (f *FS) Move(ctx context.Context, user, from, to string) error {
-	fromDomain, err := DomainRoot(from)
+	fromDomain, err := f.domainRoot(ctx, from)
 	if err != nil {
 		return err
 	}
-	toDomain, err := DomainRoot(to)
+	toDomain, err := f.domainRoot(ctx, to)
 	if err != nil {
+		return err
+	}
+	if err := f.guardShares(ctx, from); err != nil {
 		return err
 	}
 	if fromDomain != toDomain {
-		return fmt.Errorf("vfs: cannot move %q out of %q into %q", from, fromDomain, toDomain)
+		return fmt.Errorf("%w: %q is in %q, %q is in %q", ErrCrossDomain, from, fromDomain, to, toDomain)
 	}
 	resp, _, err := f.do(ctx, user, &wire.Request{
 		Op: wire.OpRename, Path: from, Path2: to, Flags: unix.RENAME_NOREPLACE,
@@ -367,7 +445,7 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 	if dir == "." || dir == "/" {
 		return fmt.Errorf("vfs: %q has no parent directory", p)
 	}
-	domain, err := DomainRoot(p)
+	domain, err := f.domainRoot(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -509,8 +587,11 @@ func (f *FS) ensureTrash(ctx context.Context, user, domain string) (string, erro
 // design accepts last-write-wins precisely because losing work is always
 // undoable, and that argument does not hold if delete is exempt from it.
 func (f *FS) Remove(ctx context.Context, user, p string) error {
-	domain, err := DomainRoot(p)
+	domain, err := f.domainRoot(ctx, p)
 	if err != nil {
+		return err
+	}
+	if err := f.guardShares(ctx, p); err != nil {
 		return err
 	}
 	if path.Base(path.Dir(p)) == TrashDir {
