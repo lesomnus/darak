@@ -5,66 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/lesomnus/darak/control/controlpb"
-	"github.com/lesomnus/darak/internal/control"
 	"github.com/lesomnus/darak/internal/helperpool"
-	"google.golang.org/grpc"
-	"google.golang.org/protobuf/types/known/emptypb"
+	"github.com/lesomnus/darak/internal/live"
 )
-
-// fakeMembership is a control-plane MembershipServiceClient that records what it
-// was asked. Embedding the interface leaves List/Grade unimplemented — the tests
-// here do not call them, and a call would panic rather than pass silently.
-type fakeMembership struct {
-	controlpb.MembershipServiceClient
-	added  []string
-	erased []string
-}
-
-func (f *fakeMembership) Add(_ context.Context, in *controlpb.AddMembershipRequest, _ ...grpc.CallOption) (*controlpb.Membership, error) {
-	f.added = append(f.added, in.GetAccount()+"@"+in.GetGroup()+":"+in.GetRole().String())
-	return &controlpb.Membership{Account: in.GetAccount(), Group: in.GetGroup(), Role: in.GetRole()}, nil
-}
-
-func (f *fakeMembership) Erase(_ context.Context, in *controlpb.EraseMembershipRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
-	f.erased = append(f.erased, in.GetAccount()+"@"+in.GetGroup())
-	return &emptypb.Empty{}, nil
-}
-
-// With a control plane, a team change goes through it as a Membership Add/Erase,
-// and NOT out to `usersync member` on the host.
-func TestSetTeamMembershipThroughController(t *testing.T) {
-	r, res := teamFixture()
-	fake := &fakeMembership{}
-	a, err := New(Config{Root: "/srv/data", Runner: r, Resolver: res, Controller: &control.Controller{Membership: fake}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-
-	// alice is an admin and owns team-a; carol is a declared user.
-	if err := a.SetTeamMembership(ctx, "alice", "team-a", "carol", true); err != nil {
-		t.Fatalf("add through controller: %v", err)
-	}
-	if len(fake.added) != 1 || fake.added[0] != "carol@team-a:ROLE_MEMBER" {
-		t.Fatalf("controller Add = %v, want [carol@team-a:ROLE_MEMBER]", fake.added)
-	}
-	if err := a.SetTeamMembership(ctx, "alice", "team-a", "carol", false); err != nil {
-		t.Fatalf("remove through controller: %v", err)
-	}
-	if len(fake.erased) != 1 || fake.erased[0] != "carol@team-a" {
-		t.Fatalf("controller Erase = %v, want [carol@team-a]", fake.erased)
-	}
-	// The local usersync path must not have run.
-	for _, c := range r.calls {
-		if strings.HasPrefix(c, "usersync member") || c == "usersync apply" {
-			t.Errorf("control-plane path shelled out to %q; it must not", c)
-		}
-	}
-}
 
 // TeamAccess is computed from the roster, not the filesystem: a team is
 // enterable when it is world-open (anonymous), when the user is in the group, or
@@ -147,10 +94,13 @@ func (f fakeResolver) Resolve(ctx context.Context, user string) (helperpool.Cred
 
 func newTestAdmin(t *testing.T, r *fakeRunner, res fakeResolver) *Admin {
 	t.Helper()
-	// The local control plane is the default deployment: team changes go through
-	// it as `usersync member` + `usersync apply` on this host, which is what the
-	// membership tests observe on the same fake runner.
-	a, err := New(Config{Root: "/srv/data", Runner: r, Resolver: res, Controller: control.Local(r, "usersync")})
+	// Every test admin has a live layer of its own, so a team change has
+	// somewhere to land and the test can read what it wrote.
+	store, err := live.Open(filepath.Join(t.TempDir(), "roster.live.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(Config{Root: "/srv/data", Runner: r, Resolver: res, Live: store})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,9 +494,6 @@ const declJSON = `{
 func teamFixture() (*fakeRunner, fakeResolver) {
 	r, res := inventoryFixture()
 	r.out["usersync roster"] = declJSON
-	r.out["usersync member add bob team-a"] = ""
-	r.out["usersync member remove alice team-a"] = ""
-	r.out["usersync apply"] = ""
 	// carol is neither an admin nor an owner.
 	res["carol"] = helperpool.Creds{UID: 3003, GID: 3003, Groups: []uint32{3003, 10002}}
 	return r, res
@@ -605,26 +552,30 @@ func TestOwnerMayManageOnlyTheirOwnTeam(t *testing.T) {
 	res["alice"] = helperpool.Creds{UID: 3001, GID: 3001, Groups: []uint32{3001, 10001}}
 	a := newTestAdmin(t, r, res)
 
-	if err := a.SetTeamMembership(context.Background(), "alice", "team-a", "bob", true); err != nil {
+	if _, err := a.SetTeamMembership(context.Background(), "alice", "team-a", "bob", true); err != nil {
 		t.Fatalf("owner refused on their own team: %v", err)
 	}
-	if !contains(r.calls, "usersync member add bob team-a") {
-		t.Errorf("calls = %v, want the member edit", r.calls)
-	}
-	// And it converged, rather than leaving the change to the next restart.
-	if !contains(r.calls, "usersync apply") {
-		t.Errorf("calls = %v, want an apply after the edit", r.calls)
+	o := overlayOf(t, a)
+	if len(o.Groups) != 1 || o.Groups[0].Name != "team-a" || o.Groups[0].Members[0].Name != "bob" {
+		t.Fatalf("live layer = %+v, want bob added to team-a", o.Groups)
 	}
 
-	err := a.SetTeamMembership(context.Background(), "alice", "team-b", "bob", true)
+	_, err := a.SetTeamMembership(context.Background(), "alice", "team-b", "bob", true)
 	if !errors.Is(err, ErrNotOwner) {
 		t.Errorf("alice on team-b = %v, want ErrNotOwner", err)
 	}
-	for _, c := range r.calls {
-		if strings.Contains(c, "team-b") {
-			t.Errorf("the refusal still ran %q", c)
-		}
+	if o := overlayOf(t, a); o.Generation != 1 {
+		t.Errorf("the refusal still wrote: generation %d", o.Generation)
 	}
+}
+
+func overlayOf(t *testing.T, a *Admin) live.Overlay {
+	t.Helper()
+	o, err := a.cfg.Live.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
 }
 
 // Someone who owns nothing is refused everywhere.
@@ -633,7 +584,7 @@ func TestNonOwnerIsRefused(t *testing.T) {
 	a := newTestAdmin(t, r, res)
 
 	for _, team := range []string{"team-a", "team-b"} {
-		if err := a.SetTeamMembership(context.Background(), "carol", team, "bob", true); !errors.Is(err, ErrNotOwner) {
+		if _, err := a.SetTeamMembership(context.Background(), "carol", team, "bob", true); !errors.Is(err, ErrNotOwner) {
 			t.Errorf("carol on %s = %v, want ErrNotOwner", team, err)
 		}
 	}
@@ -682,34 +633,10 @@ func TestUnknownTargetUserIsRefused(t *testing.T) {
 	r, res := teamFixture()
 	a := newTestAdmin(t, r, res)
 
-	if err := a.SetTeamMembership(context.Background(), "alice", "team-a", "nobody", true); !errors.Is(err, ErrUnknownUser) {
+	if _, err := a.SetTeamMembership(context.Background(), "alice", "team-a", "nobody", true); !errors.Is(err, ErrUnknownUser) {
 		t.Errorf("target nobody = %v, want ErrUnknownUser", err)
 	}
-	for _, c := range r.calls {
-		if strings.HasPrefix(c, "usersync member") {
-			t.Errorf("the refusal still ran %q", c)
-		}
-	}
-}
-
-// A failed apply must not be reported as success, and must not undo the roster
-// edit: the declaration now says the right thing, so the recovery is another
-// apply rather than putting it back to something nobody asked for.
-func TestApplyFailureIsReportedAndNotRolledBack(t *testing.T) {
-	r, res := teamFixture()
-	r.err["usersync apply"] = errors.New("exit status 1: useradd busy")
-	a := newTestAdmin(t, r, res)
-
-	err := a.SetTeamMembership(context.Background(), "alice", "team-a", "bob", true)
-	if err == nil {
-		t.Fatal("a failed apply was reported as success")
-	}
-	if !strings.Contains(err.Error(), "usersync apply") {
-		t.Errorf("error = %v, want it to name the recovery", err)
-	}
-	for _, c := range r.calls {
-		if strings.Contains(c, "member remove bob team-a") {
-			t.Error("the edit was rolled back")
-		}
+	if o := overlayOf(t, a); o.Generation != 0 {
+		t.Errorf("the refusal still wrote: generation %d", o.Generation)
 	}
 }

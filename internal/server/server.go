@@ -20,9 +20,7 @@ import (
 	"github.com/lesomnus/darak/internal/activity"
 	"github.com/lesomnus/darak/internal/admin"
 	"github.com/lesomnus/darak/internal/auth"
-	"github.com/lesomnus/darak/internal/control"
 	"github.com/lesomnus/darak/internal/identity"
-	"github.com/lesomnus/darak/internal/provision"
 	"github.com/lesomnus/darak/internal/share"
 	"github.com/lesomnus/darak/internal/sso"
 	"github.com/lesomnus/darak/internal/vfs"
@@ -80,30 +78,22 @@ type Config struct {
 	// this server still has an account for them.
 	Gate AccountGate
 
-	// Controller, when set, is the control plane an unmapped SSO identity is
-	// enrolled through: darak Adds an Enrollment (which starts the roster-update
-	// pipeline) and reports its Stage back to the person, instead of leaving them
-	// a static "waiting for approval" line. Nil keeps the pending-approval queue.
-	Controller *control.Controller
-
 	// TrustEmail, when true, binds an existing account to an SSO identity on the
 	// first sign-in WITHOUT an operator approval, whenever a trusted-domain
 	// address the token carries derives that account's name and the account
 	// exists. It removes the rubber-stamp step for members the roster already
-	// has, leaving only genuinely new identities for provisioning/approval. It
+	// has, leaving only genuinely new identities for approval. It
 	// is only sound with a domain allow-list (the provider filters addresses to
 	// it), so a deployment that sets this MUST also set the accepted domains;
 	// main refuses the combination otherwise.
 	TrustEmail bool
 
-	// Provision asks something outside this server to create an account for an
-	// identity nothing here answers for yet. Nil leaves every unmapped identity
-	// to the approval queue, which is the default and the conservative one.
-	Provision *provision.Provisioner
-	// ProvisionConfig reports the rules currently in force, for the operator
-	// page. Read-only by construction: the rules are a deployed file, and a page
-	// that could edit them would be a way to grant yourself an account.
-	ProvisionConfig func() provision.Status
+	// Evict ends a user's helper process now instead of when its credentials
+	// next expire. A helper holds the groups it started with for its whole
+	// life, so a suspension or a revoked membership is not complete on the web
+	// path until it is gone. Nil means helpers are replaced on their own
+	// schedule (helperpool.DefaultCredsTTL).
+	Evict func(user string)
 
 	// UI, if set, is served at / for anything that is not an API route.
 	UI http.Handler
@@ -150,12 +140,10 @@ const defaultMaxUpload = 64 << 30 // 64 GiB
 
 // Server serves the HTTP API.
 type Server struct {
-	cfg       Config
-	sessions  *Sessions
-	flows     *sso.Flows
-	notices   *notices
-	enroll    *enrollTracker
-	reconcile *reconcileTracker
+	cfg      Config
+	sessions *Sessions
+	flows    *sso.Flows
+	notices  *notices
 }
 
 func New(cfg Config) (*Server, error) {
@@ -182,12 +170,10 @@ func New(cfg Config) (*Server, error) {
 		epochs = newEpochStore(cfg.SessionEpochPath)
 	}
 	return &Server{
-		cfg:       cfg,
-		sessions:  NewSessions(cfg.SessionTTL, cfg.CookieKey, epochs),
-		flows:     sso.NewFlows(),
-		notices:   newNotices(),
-		enroll:    newEnrollTracker(),
-		reconcile: newReconcileTracker(),
+		cfg:      cfg,
+		sessions: NewSessions(cfg.SessionTTL, cfg.CookieKey, epochs),
+		flows:    sso.NewFlows(),
+		notices:  newNotices(),
 	}, nil
 }
 
@@ -221,9 +207,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sso/callback", s.handleSSOCallback)
 	mux.HandleFunc("GET /api/sso/forward", s.handleSSOForward)
 	mux.HandleFunc("GET /api/sso/notice", s.handleSSONotice)
-	// Following an onboarding: the id in the notice is the capability, so no
-	// session, exactly like the notice it came in.
-	mux.HandleFunc("GET /api/sso/enrollment", s.handleSSOEnrollment)
 
 	// Not behind authed(): the login page carries the mark too, and it is drawn
 	// before anyone has signed in.
@@ -258,13 +241,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/admin/activity", s.authed(s.adminOnly(s.handleActivity)))
 	mux.HandleFunc("GET /api/admin/users/", s.authed(s.adminOnly(s.handleAdminUserRead)))
 	mux.HandleFunc("POST /api/admin/users/", s.authed(s.adminOnly(s.handleAdminUserOp)))
+	// The live layer: what it holds, what each pod applied, and the effective
+	// roster. Suspension is in handleAdminUserOp, next to the other things done
+	// to one account.
+	mux.HandleFunc("GET /api/admin/live", s.authed(s.adminOnly(s.handleAdminLive)))
 
 	// The identity mapping is an operator surface for the same reason resetting
 	// an SMB password is: it changes who can get in without touching the roster,
 	// which is the boundary internal/admin/ops.go draws.
 	mux.HandleFunc("GET /api/admin/identities", s.authed(s.adminOnly(s.ssoOnly(s.handleIdentityList))))
 	mux.HandleFunc("GET /api/admin/identities/journal", s.authed(s.adminOnly(s.ssoOnly(s.handleIdentityJournal))))
-	mux.HandleFunc("GET /api/admin/provisioning", s.authed(s.adminOnly(s.ssoOnly(s.handleProvisioning))))
 	mux.HandleFunc("POST /api/admin/identities", s.authed(s.adminOnly(s.ssoOnly(s.handleIdentityApprove))))
 	mux.HandleFunc("DELETE /api/admin/identities/pending", s.authed(s.adminOnly(s.ssoOnly(s.handleIdentityDiscard))))
 	mux.HandleFunc("DELETE /api/admin/identities/", s.authed(s.adminOnly(s.ssoOnly(s.handleIdentityForget))))
@@ -275,10 +261,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/teams", s.authed(s.handleTeams))
 	mux.HandleFunc("GET /api/teams/whoami", s.authed(s.handleTeamWhoami))
 	// More specific than the /api/teams/ prefix below, so these win for their
-	// paths: apply lands a batch of changes, status streams the reconcile it
-	// started. status is a cookie-authed SSE stream (EventSource carries it).
+	// paths: apply writes a batch of changes to the live layer, status streams
+	// each pod applying it. status is a cookie-authed SSE stream (EventSource
+	// carries it).
 	mux.HandleFunc("POST /api/teams/apply", s.authed(s.handleTeamsApply))
-	mux.HandleFunc("GET /api/teams/status", s.authed(s.handleTeamsStatus))
+	mux.HandleFunc("GET /api/teams/status", s.authed(s.handleLiveStatus))
+	// Owners and readers, live. Administrators only, checked inside.
+	mux.HandleFunc("POST /api/teams/grants", s.authed(s.handleTeamGrants))
 	mux.HandleFunc("POST /api/teams/", s.authed(s.handleTeamMembers))
 
 	// The public side takes no session: the URL is the credential.

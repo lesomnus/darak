@@ -1,87 +1,36 @@
 package server
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
-	"sync"
+	"strconv"
 	"time"
 
 	"github.com/lesomnus/darak/internal/admin"
+	"github.com/lesomnus/darak/internal/live"
 )
 
-// Batch team-membership changes, with something to watch.
+// Permissions, changed live, with something to watch.
 //
-// A single add or remove already goes through the control plane, which edits the
-// version-controlled roster and lets usersync reconcile the system to it. That
-// makes one change one commit and one convergence — fine for one, but an operator
-// adjusting a team tends to make several at once, and doing them one at a time is
-// several commits, several syncs, and several waits. So the page stages the
-// changes and confirms them together: /api/teams/apply lands the whole set as one
-// revision, and /api/teams/status streams how far the reconcile it started has
-// got, the same way an enrollment streams its stage. "Applied" is this server's
-// answer, read from NSS — the moment the group table actually reflects the change.
+// A change is written to the live layer (internal/live) and darak's part is
+// over; usersync in every pod merges it over the git roster and applies it
+// within its poll interval, then says so in a status file. So a change answers
+// with the live layer's GENERATION, and /api/teams/status streams each pod
+// reaching it — "웹 반영 ✓ · SMB 반영 ✓ · 세션 종료 ✓" — from what the pods
+// report rather than from what this server guesses.
+//
+// Two things a pod cannot do for darak are done here, at the moment of the
+// change: a narrowed user's helper is ended (it holds the groups it started
+// with), and a suspended user's web sessions are closed.
 
-// reconcileTracker remembers, per apply id, the changes to watch for, so the
-// status stream can poll NSS until the system reflects them. Lost on a restart,
-// which just means the page stops following an apply that has already committed —
-// the convergence runs regardless.
-type reconcileTracker struct {
-	mu sync.Mutex
-	m  map[string]reconcileEntry
-}
-
-type reconcileEntry struct {
-	changes []admin.MembershipChange
-	expires time.Time
-}
-
-func newReconcileTracker() *reconcileTracker {
-	return &reconcileTracker{m: map[string]reconcileEntry{}}
-}
-
-func (t *reconcileTracker) put(id string, changes []admin.MembershipChange, exp time.Time) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.m[id] = reconcileEntry{changes: changes, expires: exp}
-}
-
-func (t *reconcileTracker) get(id string) (reconcileEntry, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	v, ok := t.m[id]
-	return v, ok
-}
-
-func (t *reconcileTracker) sweep(now time.Time) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for id, v := range t.m {
-		if now.After(v.expires) {
-			delete(t.m, id)
-		}
-	}
-}
-
-func newApplyID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
-
-// handleTeamsApply lands a batch of membership changes as one, and hands back an
-// id the page follows for its progress.
+// handleTeamsApply writes a batch of membership changes as one generation.
 //
 //	POST /api/teams/apply  {"changes": [{"team": "...", "user": "...", "member": true|false}]}
-//	→ 200 {"id": "..."}
-//
-// The batch is authorized and validated whole in the admin layer; a caller who
-// may not manage even one team named changes nothing. The id is only minted after
-// the commit lands, so following it means following a change that is really on its
-// way.
+//	→ 200 {"generation": N}
 func (s *Server) handleTeamsApply(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Admin == nil {
 		http.NotFound(w, r)
@@ -91,7 +40,7 @@ func (s *Server) handleTeamsApply(w http.ResponseWriter, r *http.Request) {
 		Changes []admin.MembershipChange `json:"changes"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<18)).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "expected {\"changes\": [{\"team\": \"...\", \"user\": \"...\", \"member\": true|false}]}")
+		writeError(w, http.StatusBadRequest, "expected {\"changes\": [...]}")
 		return
 	}
 	if len(body.Changes) == 0 {
@@ -102,42 +51,158 @@ func (s *Server) handleTeamsApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "too many changes at once")
 		return
 	}
-
-	err := s.cfg.Admin.BatchSetTeamMembership(r.Context(), userOf(r), body.Changes)
-	switch {
-	case errors.Is(err, admin.ErrNotOwner):
-		// 404, like the single-change route: a signed-in stranger learns nothing
-		// about which teams exist or who owns them.
-		http.NotFound(w, r)
-		return
-	case errors.Is(err, admin.ErrUnknownUser):
-		writeError(w, http.StatusNotFound, "no such managed account")
-		return
-	case err != nil:
-		writeError(w, http.StatusServiceUnavailable, err.Error())
+	gen, err := s.cfg.Admin.BatchSetTeamMembership(r.Context(), userOf(r), body.Changes)
+	if writeLiveError(w, r, err) {
 		return
 	}
-
-	id := newApplyID()
-	s.reconcile.put(id, body.Changes, time.Now().Add(15*time.Minute))
-	writeJSON(w, http.StatusOK, map[string]any{"id": id})
+	for _, c := range body.Changes {
+		if !c.Member {
+			s.evict(c.User)
+		}
+	}
+	slog.Info("live: membership changed", "by", userOf(r), "changes", len(body.Changes), "generation", gen)
+	writeJSON(w, http.StatusOK, map[string]any{"generation": gen})
 }
 
-// handleTeamsStatus streams how far an apply's reconcile has got, as Server-Sent
-// Events, so the page can show it landing rather than a spinner and a guess.
+// handleTeamGrants changes owners and readers — and members, for an
+// administrator who wants them in the same batch.
 //
-//	GET /api/teams/status?id=...
-//
-// It emits "committed" at once (the change is in the roster's source), then polls
-// NSS and emits "applied" the moment the group table reflects every change —
-// which is the pipeline, commit → the roster syncs in → usersync converges,
-// having actually run. A heartbeat "syncing" goes out between polls. If it does
-// not converge before the deadline the stream ends on "syncing"; the change is
-// committed regardless and the next read of the page will show it.
-func (s *Server) handleTeamsStatus(w http.ResponseWriter, r *http.Request) {
-	entry, ok := s.reconcile.get(r.URL.Query().Get("id"))
-	if !ok {
+//	POST /api/teams/grants  {"grants": [{"team","field","name","on"}], "reason": "..."}
+//	→ 200 {"generation": N}
+func (s *Server) handleTeamGrants(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Admin == nil {
 		http.NotFound(w, r)
+		return
+	}
+	var body struct {
+		Grants []admin.Grant `json:"grants"`
+		Reason string        `json:"reason"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<18)).Decode(&body); err != nil || len(body.Grants) == 0 {
+		writeError(w, http.StatusBadRequest, "expected {\"grants\": [...]}")
+		return
+	}
+	if len(body.Grants) > 256 {
+		writeError(w, http.StatusBadRequest, "too many changes at once")
+		return
+	}
+	gen, err := s.cfg.Admin.SetGrants(r.Context(), userOf(r), body.Grants, body.Reason)
+	if writeLiveError(w, r, err) {
+		return
+	}
+	for _, g := range body.Grants {
+		if g.On {
+			continue
+		}
+		switch g.Field {
+		case live.Members:
+			s.evict(g.Name)
+		case live.Readers:
+			// Everybody in the reader group loses the view.
+			s.evictMembersOf(r.Context(), g.Name)
+		}
+	}
+	slog.Info("live: grants changed", "by", userOf(r), "grants", len(body.Grants), "generation", gen)
+	writeJSON(w, http.StatusOK, map[string]any{"generation": gen})
+}
+
+// handleSuspend stops or resumes an account from the live layer.
+//
+//	POST /api/admin/users/<user>/suspend  {"suspended": true|false, "reason": "..."}
+//	→ 200 {"generation": N}
+//
+// Stopping is immediate on this server: the account's web sessions are closed
+// and its helper ended before this answers. Everything else — tdbsam, NSS, open
+// SMB sessions — is usersync's, in each pod, and shows up in the status stream.
+func (s *Server) handleSuspend(w http.ResponseWriter, r *http.Request, name string, suspended *bool, reason string) {
+	if suspended == nil {
+		writeError(w, http.StatusBadRequest, "expected {\"suspended\": true|false}")
+		return
+	}
+	if *suspended && name == userOf(r) {
+		writeError(w, http.StatusConflict, "refusing to suspend your own account")
+		return
+	}
+	var gen uint64
+	var err error
+	if *suspended {
+		gen, err = s.cfg.Admin.Suspend(r.Context(), userOf(r), name, reason)
+	} else {
+		gen, err = s.cfg.Admin.Resume(r.Context(), userOf(r), name)
+	}
+	if writeLiveError(w, r, err) {
+		return
+	}
+	if *suspended {
+		s.sessions.DeleteOthers(name, "")
+		s.evict(name)
+	}
+	slog.Info("live: account suspension changed", "by", userOf(r), "account", name,
+		"suspended", *suspended, "generation", gen)
+	writeJSON(w, http.StatusOK, map[string]any{"generation": gen})
+}
+
+// writeLiveError answers a failed live change and reports whether it did.
+func writeLiveError(w http.ResponseWriter, r *http.Request, err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, admin.ErrNotOwner), errors.Is(err, admin.ErrNotAdmin):
+		// 404, like the admin routes: a signed-in stranger learns nothing about
+		// which teams exist or who owns them.
+		http.NotFound(w, r)
+	case errors.Is(err, admin.ErrUnknownUser):
+		writeError(w, http.StatusNotFound, "no such managed account")
+	case errors.Is(err, admin.ErrInvalidGrant):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, admin.ErrGitSuspended):
+		writeError(w, http.StatusConflict, "roster(git)에서 정지된 계정입니다. 해제는 roster 변경으로만 할 수 있습니다.")
+	case errors.Is(err, admin.ErrNoLive):
+		writeError(w, http.StatusConflict, "이 서버에는 live 레이어가 설정되어 있지 않습니다. 권한은 roster에서만 바꿀 수 있습니다.")
+	default:
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+	}
+	return true
+}
+
+func (s *Server) evict(user string) {
+	if s.cfg.Evict != nil && user != "" {
+		s.cfg.Evict(user)
+	}
+}
+
+func (s *Server) evictMembersOf(ctx context.Context, group string) {
+	d, err := s.cfg.Admin.Declaration(ctx)
+	if err != nil {
+		return
+	}
+	for _, g := range d.Groups {
+		if g.Name == group {
+			for _, m := range g.Members {
+				s.evict(m)
+			}
+		}
+	}
+}
+
+// handleLiveStatus streams each pod applying a generation, as Server-Sent
+// Events.
+//
+//	GET /api/teams/status?generation=N
+//
+// Every event carries every pod's report, so the page redraws from the latest
+// one; the stream ends on "applied" (every pod at or past N, all well),
+// "failed" (a pod at or past N reports an error), "unknown" (no pod reports at
+// all — the deployment has no -live-status, or usersync predates it) or after
+// two minutes with the last "pending". The change is written either way.
+func (s *Server) handleLiveStatus(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Admin == nil {
+		http.NotFound(w, r)
+		return
+	}
+	gen, err := strconv.ParseUint(r.URL.Query().Get("generation"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "expected ?generation=N")
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -149,38 +214,65 @@ func (s *Server) handleTeamsStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
 
-	send := func(stage, message string) {
-		b, _ := json.Marshal(map[string]any{"stage": stage, "message": message})
+	send := func(stage string, pods []live.PodStatus) {
+		if pods == nil {
+			pods = []live.PodStatus{}
+		}
+		b, _ := json.Marshal(map[string]any{"stage": stage, "generation": gen, "pods": pods})
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
-
-	send("committed", "변경을 기록했습니다. 반영되는 중입니다…")
-
-	ctx := r.Context()
-	// Check once straight away: a batch that was all no-ops (or a very fast
-	// reconcile) is already applied and should not wait for the first tick.
-	if applied, err := s.cfg.Admin.MembershipApplied(ctx, entry.changes); err == nil && applied {
-		send("applied", "반영되었습니다.")
-		return
+	// check emits the current state and reports whether the stream is over.
+	check := func() bool {
+		all, failed, pods, err := s.cfg.Admin.Applied(gen)
+		switch {
+		case err != nil:
+			send("unknown", nil)
+			return true
+		case len(pods) == 0:
+			send("unknown", pods)
+			return true
+		case failed:
+			send("failed", pods)
+			return true
+		case all:
+			send("applied", pods)
+			return true
+		}
+		send("pending", pods)
+		return false
 	}
 
-	ticker := time.NewTicker(3 * time.Second)
+	if check() {
+		return
+	}
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	deadline := time.NewTimer(10 * time.Minute)
+	deadline := time.NewTimer(2 * time.Minute)
 	defer deadline.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-r.Context().Done():
 			return
 		case <-deadline.C:
 			return
 		case <-ticker.C:
-			if applied, err := s.cfg.Admin.MembershipApplied(ctx, entry.changes); err == nil && applied {
-				send("applied", "반영되었습니다.")
+			if check() {
 				return
 			}
-			send("syncing", "동기화를 기다리는 중입니다…")
 		}
 	}
+}
+
+// handleAdminLive reports the live layer, what each pod applied, and the
+// effective roster as usersync renders it.
+//
+//	GET /api/admin/live
+func (s *Server) handleAdminLive(w http.ResponseWriter, r *http.Request) {
+	st, err := s.cfg.Admin.Live(r.Context())
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }

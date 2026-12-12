@@ -109,7 +109,8 @@ const localStateMarker = "//darak:local-state"
 //	internal/server/branding.go  the -brand-logo image, read once before serving
 //	internal/identity/file.go    the SSO mapping and its approval queue, two flags
 //	internal/sso/secret.go       the OIDC client secret, read once at startup
-//	internal/provision/file.go   the provisioning rules and the token they send
+//	internal/live/status.go      what each pod's usersync reports it applied,
+//	                             read from an operator-given directory
 //	internal/server/epoch.go     the session-epoch file + the cookie-signing key,
 //	                             both operator-supplied paths for server-owned state
 //	internal/statefile/statefile.go  the cross-replica coordinator for the share

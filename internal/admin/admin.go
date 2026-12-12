@@ -24,8 +24,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lesomnus/darak/internal/control"
 	"github.com/lesomnus/darak/internal/helperpool"
+	"github.com/lesomnus/darak/internal/live"
 	"github.com/lesomnus/darak/internal/run"
 )
 
@@ -61,13 +61,16 @@ type Config struct {
 	PdbeditBin   string
 	SmbpasswdBin string
 
-	// Controller, when set, is the control plane a group change is made through:
-	// darak asks it to edit the roster's source and the change lands the pipeline
-	// (see internal/control). Nil falls back to running `usersync member` and
-	// `usersync apply` here, which needs a writable roster on this host — so a
-	// deployment whose roster is read-only (a ConfigMap, a checked-out repo) sets
-	// this and one that edits the file in place does not.
-	Controller *control.Controller
+	// Live is the live layer: where a permission changed from the web is
+	// written, for usersync to merge over the git roster and apply in every pod
+	// (internal/live). Nil means permissions are changed in the roster only, and
+	// the web's edits answer ErrNoLive.
+	Live *live.Store
+
+	// LiveStatus is the directory each pod's usersync reports what it applied
+	// in (usersync watch --status-dir). Empty means no reports to read, and a
+	// change is shown as written but not confirmed.
+	LiveStatus string
 
 	// Now is the clock a share's expiry is compared against. Nil means
 	// time.Now; tests set it.

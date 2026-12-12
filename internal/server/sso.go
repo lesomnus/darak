@@ -2,9 +2,7 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -13,10 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lesomnus/darak/control/controlpb"
 	"github.com/lesomnus/darak/internal/auth"
 	"github.com/lesomnus/darak/internal/identity"
-	"github.com/lesomnus/darak/internal/provision"
 	"github.com/lesomnus/darak/internal/sso"
 )
 
@@ -188,7 +184,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 // request that reaches this server directly with a made-up header gets a
 // rejection, not a session — the proxy is trusted for WHO, not for the token
 // being genuine. Everything after the identity is the code flow's path exactly:
-// resolve, gate, provision, session.
+// resolve, gate, session.
 func (s *Server) handleSSOForward(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.SSO == nil || !s.cfg.SSOForwardAuth {
 		http.NotFound(w, r)
@@ -361,7 +357,7 @@ func (s *Server) resolveIdentity(ctx context.Context, ident *sso.Identity) (stri
 			// for a member who had none, records only the address that named the
 			// account, and REFUSES if that account already answers to a different
 			// subject or address (the reassignment case), so the store keeps the
-			// last word here exactly as it does for a provisioned or approved bind.
+			// last word here exactly as it does for an approved bind.
 			if _, err := s.cfg.Identities.Approve(account, ident.Issuer, ident.Subject, []string{e}, "trust-email", time.Now()); err != nil {
 				if errors.Is(err, identity.ErrSubjectPinned) || errors.Is(err, identity.ErrTaken) {
 					slog.Warn("sso trust-email conflicts with an existing binding",
@@ -380,88 +376,9 @@ func (s *Server) resolveIdentity(ctx context.Context, ident *sso.Identity) (stri
 		}
 	}
 
-	// 3. Nobody yet. Provisioning may be able to change that.
-	return s.provision(ctx, ident), nil
-}
-
-// provision asks the configured endpoint to create an account, and returns the
-// name only if one now exists that did not before.
-//
-// This is the only path in the system where access appears without a person
-// acting, so what it will accept is narrow: a rule has to match, the endpoint
-// has to report having CREATED an account (not merely that one exists), the
-// name has to be one that did not resolve when it answered, and the gate has to
-// then admit it — which means the roster reconcile has actually run and tdbsam
-// has the account enabled. Anything short of all four ends in the queue with a
-// human deciding, exactly as before.
-func (s *Server) provision(ctx context.Context, ident *sso.Identity) string {
-	if s.cfg.Provision == nil {
-		return ""
-	}
-	req := provision.Request{
-		Issuer:  ident.Issuer,
-		Subject: ident.Subject,
-		Emails:  ident.Emails,
-		Name:    ident.Name,
-	}
-	out := s.cfg.Provision.Run(ctx, req, ident.Claims)
-
-	switch out.Kind {
-	case provision.NoRule:
-		return ""
-	case provision.Denied:
-		slog.Info("provisioning declined an identity", "rule", out.Rule, "subject", ident.Subject)
-		return ""
-	case provision.Unavailable:
-		slog.Warn("provisioning could not be completed", "rule", out.Rule, "err", out.Err,
-			"subject", ident.Subject)
-		return ""
-	case provision.Accepted:
-		// The endpoint took it but is not finished — a pull request against the
-		// roster, most likely. Nothing to wait for, and nothing for an operator to
-		// do here either; the next sign-in will find the account.
-		slog.Info("provisioning accepted an identity for later", "rule", out.Rule,
-			"subject", ident.Subject)
-		return ""
-	case provision.Existing:
-		// The endpoint named an account that already exists. It did not create it,
-		// whatever it said, so this is a person to be looked at rather than let
-		// in: it is either a re-registration, or a hook pointing at somebody
-		// else's account.
-		slog.Warn("provisioning named an account that already exists; sending it to the queue instead",
-			"rule", out.Rule, "account", out.Account, "subject", ident.Subject)
-		return ""
-	case provision.Created:
-	default:
-		return ""
-	}
-
-	if !s.cfg.Provision.Await(ctx, out.Account) {
-		// The account was created but the system has not caught up. Not an error
-		// and not something to act on — the reconcile is running, and the next
-		// attempt finds it.
-		slog.Info("provisioned an account that has not converged yet",
-			"rule", out.Rule, "account", out.Account)
-		return ""
-	}
-
-	// Bind, with the same call an administrator's approval makes. Approve
-	// refuses if the account already answers to a different identity, so the
-	// last word still belongs to the store rather than to the endpoint.
-	if _, err := s.cfg.Identities.Approve(
-		out.Account, ident.Issuer, ident.Subject, ident.Emails,
-		"provision:"+out.Rule, time.Now(),
-	); err != nil {
-		slog.Warn("could not bind a provisioned identity", "account", out.Account, "err", err)
-		return ""
-	}
-	s.journal(identity.JournalEntry{
-		Action: "provision", Account: out.Account,
-		Issuer: ident.Issuer, Subject: ident.Subject, Emails: ident.Emails,
-	})
-	slog.Info("provisioned and bound an identity", "rule", out.Rule, "account", out.Account,
-		"subject", ident.Subject)
-	return out.Account
+	// 3. Nobody yet. darak does not make accounts — they are declared in the
+	// roster, by a person — so this ends in the queue.
+	return "", nil
 }
 
 // queueIdentity records an unmapped identity and tells the person what happens
@@ -470,43 +387,6 @@ func (s *Server) provision(ctx context.Context, ident *sso.Identity) string {
 // Nothing is created and nothing is granted — this is a request, and it is kept
 // in a store that has no lookup path into the sign-in decision at all.
 func (s *Server) queueIdentity(w http.ResponseWriter, r *http.Request, ident *sso.Identity) {
-	// With a control plane, an unmapped identity is enrolled rather than queued:
-	// darak Adds an Enrollment (starting the roster-update pipeline) and hands the
-	// page an id to follow it by, so the person sees live progress instead of a
-	// static line. It falls through to the queue when no username can be derived
-	// or the control plane refuses — a person darak cannot name still gets a
-	// human to look at them.
-	if s.cfg.Controller != nil && s.cfg.Controller.Enrollment != nil {
-		if username, ok := firstAccountName(ident.Emails); ok {
-			e, err := s.cfg.Controller.Enrollment.Add(r.Context(), &controlpb.AddEnrollmentRequest{
-				Username: username,
-				Issuer:   ident.Issuer,
-				Subject:  ident.Subject,
-				Emails:   ident.Emails,
-				Name:     ident.Name,
-			})
-			if err != nil {
-				slog.Warn("could not start an enrollment; queueing instead",
-					"subject", ident.Subject, "err", err)
-			} else {
-				slog.Info("started an enrollment",
-					"account", username, "subject", ident.Subject, "stage", e.GetStage().String())
-				// Remember what the page will follow: the username to poll the gate
-				// for (READY is this server's to decide, since the control plane
-				// cannot see NSS) and the stage the control plane started it at.
-				s.enroll.put(e.GetId(), username, e.GetStage(), time.Now().Add(30*time.Minute))
-				s.notice(w, r, notice{
-					Kind:         "enrollment",
-					EnrollmentID: e.GetId(),
-					Stage:        e.GetStage().String(),
-					Message:      enrollMessage(e.GetStage(), e.GetMessage()),
-					Address:      firstEmail(ident.Emails),
-				})
-				return
-			}
-		}
-	}
-
 	req := identity.Request{
 		Issuer:  ident.Issuer,
 		Subject: ident.Subject,
@@ -539,9 +419,6 @@ func (s *Server) queueIdentity(w http.ResponseWriter, r *http.Request, ident *ss
 // caller can grow, and nothing else would ever prune a request that stopped
 // being retried.
 func (s *Server) SweepSSO() {
-	// The reconcile tracker backs the team page's batch-apply, which does not need
-	// SSO, so sweep it before the SSO guard.
-	s.reconcile.sweep(time.Now())
 	if s.cfg.SSO == nil {
 		return
 	}
@@ -549,7 +426,6 @@ func (s *Server) SweepSSO() {
 	s.notices.mu.Lock()
 	s.notices.sweep(time.Now())
 	s.notices.mu.Unlock()
-	s.enroll.sweep(time.Now())
 	if err := s.cfg.Pending.Sweep(); err != nil {
 		slog.Warn("could not persist the access request queue", "err", err)
 	}
@@ -567,12 +443,6 @@ type notice struct {
 	Kind    string `json:"kind"`
 	Message string `json:"message"`
 	Address string `json:"address,omitempty"`
-
-	// For an "enrollment" notice: the id the page follows the onboarding by (see
-	// handleSSOEnrollment) and the stage it started at, so the first paint is the
-	// real state rather than a spinner.
-	EnrollmentID string `json:"enrollment_id,omitempty"`
-	Stage        string `json:"stage,omitempty"`
 
 	expires time.Time
 }
@@ -706,26 +576,6 @@ func (s *Server) handleIdentityList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// handleProvisioning reports the auto-provisioning rules in force.
-//
-// Read-only, and there is no route that writes them. The rules are a deployed
-// file precisely because they can grant an account without anybody clicking
-// anything — an endpoint an administrator could point somewhere else from a web
-// page would be a way to grant themselves one. What this answers is the
-// question that leaves: "which version of that file is actually running", which
-// somebody will ask the first time an edit does not seem to have taken.
-func (s *Server) handleProvisioning(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.ProvisionConfig == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
-		return
-	}
-	st := s.cfg.ProvisionConfig()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled": true,
-		"status":  st,
-	})
-}
-
 // handleIdentityApprove binds a queued request to an account.
 //
 // POST /api/admin/identities  {"account":"...","issuer":"...","subject":"..."}
@@ -849,157 +699,4 @@ func accountFromEmail(email string) (string, bool) {
 		return "", false
 	}
 	return local, true
-}
-
-// firstAccountName is the account name the first usable address derives, for an
-// enrollment's username. An address whose local part is not a valid name is
-// skipped, not mangled.
-func firstAccountName(emails []string) (string, bool) {
-	for _, e := range emails {
-		if a, ok := accountFromEmail(e); ok {
-			return a, true
-		}
-	}
-	return "", false
-}
-
-func firstEmail(emails []string) string {
-	if len(emails) > 0 {
-		return emails[0]
-	}
-	return ""
-}
-
-// enrollMessage is the line shown to a person waiting on an enrollment: the
-// server's own, if it gave one, else a default for the stage.
-func enrollMessage(stage controlpb.Stage, server string) string {
-	if server != "" {
-		return server
-	}
-	switch stage {
-	case controlpb.Stage_STAGE_REQUESTED:
-		return "가입 요청이 접수되었습니다."
-	case controlpb.Stage_STAGE_CREATING:
-		return "계정을 만드는 중입니다."
-	case controlpb.Stage_STAGE_AWAITING_APPROVAL:
-		return "관리자 승인을 기다리는 중입니다."
-	case controlpb.Stage_STAGE_READY:
-		return "계정이 준비되었습니다. 다시 로그인해 주세요."
-	case controlpb.Stage_STAGE_DENIED:
-		return "이 계정으로는 가입할 수 없습니다. 관리자에게 문의해 주세요."
-	case controlpb.Stage_STAGE_FAILED:
-		return "지금 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
-	default:
-		return "요청을 처리하는 중입니다."
-	}
-}
-
-// enrollTracker remembers, per enrollment id, the account name to watch for and
-// the stage the control plane started it at. It exists because READY is this
-// server's answer, not the control plane's: the control plane edits the roster's
-// source and cannot see whether usersync has applied it, but this server's gate
-// asks exactly that. So the id the page follows is looked up here, the gate is
-// polled, and READY is emitted when the account can actually sign in. Lost on a
-// restart, which just means the person signs in again.
-type enrollTracker struct {
-	mu sync.Mutex
-	m  map[string]enrollEntry
-}
-
-type enrollEntry struct {
-	username string
-	stage    controlpb.Stage
-	expires  time.Time
-}
-
-func newEnrollTracker() *enrollTracker { return &enrollTracker{m: map[string]enrollEntry{}} }
-
-func (e *enrollTracker) put(id, username string, stage controlpb.Stage, exp time.Time) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.m[id] = enrollEntry{username: username, stage: stage, expires: exp}
-}
-
-func (e *enrollTracker) get(id string) (enrollEntry, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	v, ok := e.m[id]
-	return v, ok
-}
-
-func (e *enrollTracker) sweep(now time.Time) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for id, v := range e.m {
-		if now.After(v.expires) {
-			delete(e.m, id)
-		}
-	}
-}
-
-func terminalStage(s controlpb.Stage) bool {
-	return s == controlpb.Stage_STAGE_READY || s == controlpb.Stage_STAGE_DENIED
-}
-
-// handleSSOEnrollment streams where an onboarding stands, as Server-Sent Events,
-// for the login page to render as live progress. Unauthenticated — the id it is
-// keyed by is the capability, the same way the notice id is. Each event carries
-// only the stage, a line to show, and the account once it is READY, never the
-// addresses or subject the enrollment holds. It emits the starting stage, then
-// polls this server's own gate and emits READY the moment the account can sign
-// in; a control-plane stage that is already terminal (DENIED) is sent once and
-// the stream ends.
-func (s *Server) handleSSOEnrollment(w http.ResponseWriter, r *http.Request) {
-	entry, ok := s.enroll.get(r.URL.Query().Get("id"))
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Connection", "keep-alive")
-
-	send := func(stage controlpb.Stage) {
-		account := ""
-		if stage == controlpb.Stage_STAGE_READY {
-			account = entry.username
-		}
-		b, _ := json.Marshal(map[string]any{
-			"stage":   stage.String(),
-			"message": enrollMessage(stage, ""),
-			"account": account,
-		})
-		fmt.Fprintf(w, "data: %s\n\n", b)
-		flusher.Flush()
-	}
-
-	send(entry.stage)
-	if terminalStage(entry.stage) {
-		return
-	}
-
-	ctx := r.Context()
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
-	deadline := time.NewTimer(10 * time.Minute)
-	defer deadline.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-deadline.C:
-			return
-		case <-ticker.C:
-			if v, err := s.cfg.Gate.MaySignIn(ctx, entry.username); err == nil && v.Allowed {
-				send(controlpb.Stage_STAGE_READY)
-				return
-			}
-			send(entry.stage) // heartbeat: still creating
-		}
-	}
 }
