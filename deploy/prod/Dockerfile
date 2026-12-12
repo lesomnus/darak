@@ -50,7 +50,11 @@
 # `roster --annotated`, `watch --status-dir`, and closing narrowed SMB sessions.
 # darak's live layer (#49) needs it on this tier too — the web pod's watch must
 # read the same overlay key the SMB pod does.
-ARG USERSYNC_VERSION=379b8649f35abbe147056ba37d2527c604fd170a
+# 9140f29 adds roster `shares` (usersync#35): a subdirectory lent read-write to
+# another team, mounted in both tiers — this one included, so darak can serve
+# it. The roster key is strict, so this tier has to know it before a roster
+# that uses it lands.
+ARG USERSYNC_VERSION=9140f29c0c62c7e8f121ffced965963a077ea15e
 
 FROM golang:1.27-trixie AS build
 WORKDIR /src
