@@ -46,7 +46,11 @@
 # 49bc8de drops the legacy view location and moves `roster` to schema 2
 # (usersync#27), which internal/admin accepts; it also carries the otel warning
 # fix (#26).
-ARG USERSYNC_VERSION=49bc8de3addd6a2e004345a28489b404522d4aed
+# 379b864 adds the live overlay (usersync#36): `overlay:` in usersync.yaml,
+# `roster --annotated`, `watch --status-dir`, and closing narrowed SMB sessions.
+# darak's live layer (#49) needs it on this tier too — the web pod's watch must
+# read the same overlay key the SMB pod does.
+ARG USERSYNC_VERSION=379b8649f35abbe147056ba37d2527c604fd170a
 
 FROM golang:1.27-trixie AS build
 WORKDIR /src

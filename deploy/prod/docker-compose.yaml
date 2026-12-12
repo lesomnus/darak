@@ -20,7 +20,7 @@ services:
       args:
         # Empty means the Dockerfile's pinned commit. See .env.example and
         # deploy/prod/README.md for why it is a commit and not a tag yet.
-        USERSYNC_VERSION: ${USERSYNC_VERSION:-33478f66b851a588a8ddf157c72d6206cf983705}
+        USERSYNC_VERSION: ${USERSYNC_VERSION:-379b8649f35abbe147056ba37d2527c604fd170a}
     image: darak:${DARAK_VERSION:-local}
 
     # Root inside the container: starting a helper AS the requesting user is the
