@@ -126,7 +126,7 @@ func (s *Server) handleBranding(w http.ResponseWriter, r *http.Request) {
 	// restarts with a new logo should see it, not spend ten minutes doubting the
 	// flag they just set.
 	w.Header().Set("Cache-Control", "no-cache")
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"name": s.cfg.Brand.Name,
 		"logo": len(s.cfg.Brand.Logo) > 0,
 		// Whether to draw the sign-on button. It reports that a provider is
@@ -136,7 +136,11 @@ func (s *Server) handleBranding(w http.ResponseWriter, r *http.Request) {
 		"sso": s.cfg.SSO != nil,
 		// And whether there is a page about one's own keys, for the menu.
 		"keys": s.cfg.Keyring != nil,
-	})
+	}
+	if s.cfg.Terminal != (Terminal{}) {
+		out["terminal"] = s.cfg.Terminal
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleBrandingLogo(w http.ResponseWriter, r *http.Request) {

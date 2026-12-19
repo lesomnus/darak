@@ -151,6 +151,7 @@ type Provider struct {
 	mu       sync.Mutex
 	oauth    *oauth2.Config
 	verifier *oidc.IDTokenVerifier
+	keys     oidc.KeySet
 	nextTry  time.Time
 	lastErr  error
 }
@@ -250,6 +251,15 @@ func (p *Provider) ready(ctx context.Context) (*oauth2.Config, *oidc.IDTokenVeri
 		RedirectURL:  p.cfg.RedirectURL,
 		Scopes:       scopes,
 	}
+	var found struct {
+		Keys string `json:"jwks_uri"`
+	}
+	if err := provider.Claims(&found); err != nil || found.Keys == "" {
+		p.lastErr = fmt.Errorf("the provider says nowhere its keys are: %v", err)
+		p.nextTry = time.Now().Add(p.cfg.Retry)
+		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, p.lastErr)
+	}
+	p.keys = oidc.NewRemoteKeySet(p.ctx(context.Background()), found.Keys)
 	p.verifier = provider.Verifier(&oidc.Config{ClientID: p.cfg.ClientID})
 	p.lastErr = nil
 	return p.oauth, p.verifier, nil

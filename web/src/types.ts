@@ -380,6 +380,8 @@ export interface ActivityEvent {
   from?: string
   /** The key a web request came with, when it was a script and not the person. */
   key?: string
+  /** The app it was done through, for somebody signed in to it. */
+  app?: string
 }
 
 export interface ActivityReport {

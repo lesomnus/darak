@@ -86,6 +86,8 @@ type Event struct {
 	// the page: "it was not me" is then answered by which script it was. The
 	// name and never the secret — it is what the owner sees in their list.
 	Key string `json:"key,omitempty"`
+	// App names the app instead, where one did it for somebody signed in to it.
+	App string `json:"app,omitempty"`
 }
 
 // Query filters a listing.

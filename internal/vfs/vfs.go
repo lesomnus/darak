@@ -45,6 +45,10 @@ func (e *Errno) Unwrap() error { return e.Err }
 // it would carry the file somewhere with different access than where it was.
 var ErrCrossDomain = errors.New("vfs: cannot move between permission domains")
 
+// ErrNoDomain is a path that is in nobody's home and no team's folder, or is the
+// root of either kind. Nothing is made, moved or removed there.
+var ErrNoDomain = errors.New("vfs: not inside a permission domain")
+
 // ErrShareRoot is returned for moving or deleting a shared folder, either end of
 // it, or a folder that holds one.
 //
@@ -377,16 +381,16 @@ func (f *FS) mkdir(ctx context.Context, user, p string, mode uint32) error {
 func DomainRoot(p string) (string, error) {
 	parts := strings.Split(path.Clean(p), "/")
 	if len(parts) < 2 {
-		return "", fmt.Errorf("vfs: %q is not inside a permission domain", p)
+		return "", fmt.Errorf("%w: %q", ErrNoDomain, p)
 	}
 	switch parts[0] {
 	case "homes", "teams":
 		if parts[1] == "" || parts[1] == "." || parts[1] == ".." {
-			return "", fmt.Errorf("vfs: %q is not inside a permission domain", p)
+			return "", fmt.Errorf("%w: %q", ErrNoDomain, p)
 		}
 		return parts[0] + "/" + parts[1], nil
 	default:
-		return "", fmt.Errorf("vfs: %q is not inside a permission domain", p)
+		return "", fmt.Errorf("%w: %q", ErrNoDomain, p)
 	}
 }
 

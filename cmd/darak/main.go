@@ -98,6 +98,7 @@ func realMain() error {
 		tokenGroup     = flag.String("token-roster-group", "", "the group there that holds /darak.FileService/Read and /Write, by alias; somebody who signs in with the company account is put in it, so that they can make a key. Empty leaves that to whoever runs the service")
 		tokenApp       = flag.String("token-roster-app", "", "what this server is called at -token-roster, by alias. With -token-roster-account, people make, see and end their keys from the web here")
 		tokenAccount   = flag.String("token-roster-account", "", "the account app of -token-roster, as a browser reaches it, e.g. https://account.example.com: where a person says yes to a key being made. Its `account.terminal` has to be on")
+		tokenAudience  = flag.String("token-audience", "", "what -oidc-issuer calls this server's API, a URL such as https://nas.example.com/api: an app somebody is signed in to may use the file routes as them with an access token for it and nothing else. It is the API's own name and must not be a client id. Needs -token-roster; empty takes none")
 		identitiesFile = flag.String("identities", "/var/lib/darak/identities.json", "where approved identity mappings are kept; must NOT be on the data volume")
 		pendingFile    = flag.String("identity-requests", "/var/lib/darak/identity-requests.json", "where unapproved sign-in requests are queued")
 		journalFile    = flag.String("identity-journal", "/var/lib/darak/identity-journal.jsonl", "append-only record of every mapping change; empty disables it")
@@ -342,6 +343,8 @@ func realMain() error {
 	var (
 		tokens  server.Tokens
 		keyring server.Keyring
+
+		terminal server.Terminal
 	)
 	if *tokenRoster != "" {
 		if ssoProvider == nil {
@@ -351,19 +354,29 @@ func realMain() error {
 		if err != nil {
 			return fmt.Errorf("-token-roster-key-file: %w", err)
 		}
-		checker, err := token.New(token.Config{
+		tc := token.Config{
 			Roster: *tokenRoster, Key: key, Tenant: *tokenTenant, Group: *tokenGroup,
 			App: *tokenApp, Account: *tokenAccount,
-		})
+		}
+		if *tokenAudience != "" {
+			// An ID token is for a client, and every app has one for everybody who
+			// uses it.
+			if *tokenAudience == *oidcClientID {
+				return errors.New("-token-audience is the client id; the API needs a name of its own, or an ID token would be taken for an access token")
+			}
+			tc.Issuer, tc.Audience = ssoProvider, *tokenAudience
+		}
+		checker, err := token.New(tc)
 		if err != nil {
 			return err
 		}
 		tokens = checker
 		if *tokenAccount != "" {
 			keyring = checker
+			terminal = server.Terminal{App: *tokenApp, Account: *tokenAccount}
 		}
-	} else if *tokenAccount != "" || *tokenApp != "" {
-		return errors.New("-token-roster-app and -token-roster-account require -token-roster")
+	} else if *tokenAccount != "" || *tokenApp != "" || *tokenAudience != "" {
+		return errors.New("-token-roster-app, -token-roster-account and -token-audience require -token-roster")
 	}
 
 	fs := &vfs.FS{Pool: pool}
@@ -379,10 +392,11 @@ func realMain() error {
 	}
 	if acts != nil {
 		fs.Record = func(ctx context.Context, user, action, p, to string) {
+			key, app := server.Through(ctx)
 			e := activity.Event{
 				User: user, Action: activity.Action(action),
 				Path: p, To: to, Source: activity.SourceWeb,
-				Key: server.KeyOf(ctx),
+				Key: key, App: app,
 			}
 			// A failure to write the note must not fail the operation that
 			// already succeeded -- so it is logged, loudly, and dropped.
@@ -397,6 +411,7 @@ func realMain() error {
 		Activity:         acts,
 		Tokens:           tokens,
 		Keyring:          keyring,
+		Terminal:         terminal,
 		Shares:           shares,
 		Admin:            adm,
 		UI:               web,

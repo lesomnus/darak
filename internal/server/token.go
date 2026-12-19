@@ -34,16 +34,19 @@ type access int
 const (
 	reading access = iota
 	writing
+	// being is what does nothing to files: a key ending itself.
+	being
 )
 
 const callerKey ctxKey = 1
 
-// KeyOf is the key a request came with, or "" for a session. For the activity
-// record, which says who did something and, where it was not them in person,
-// through what.
-func KeyOf(ctx context.Context) string {
+// Through is what a request came through where it was not its person at a page:
+// a key of theirs, by name, or an app they are signed in to. Both empty is a
+// session. For the activity record, which says who did something and, where it
+// was not them in person, through what.
+func Through(ctx context.Context) (key, app string) {
 	c, _ := ctx.Value(callerKey).(token.Caller)
-	return c.Key
+	return c.Key, c.App
 }
 
 // presented is the key on a request, and whether there is one.
@@ -66,18 +69,26 @@ func (s *Server) presented(r *http.Request) (string, bool) {
 // sent it would be answered as somebody else and not be told.
 func (s *Server) keyed(need access, next http.HandlerFunc) http.HandlerFunc {
 	orElse := s.authedOrAnon(next)
+	admit := s.admit(need, `Bearer realm="darak", error="invalid_token"`, next)
 	return func(w http.ResponseWriter, r *http.Request) {
-		key, ok := s.presented(r)
-		if !ok {
-			orElse(w, r)
+		if key, ok := s.presented(r); ok {
+			admit(w, r, key)
 			return
 		}
+		orElse(w, r)
+	}
+}
 
+// admit serves a request as whoever its key stands for, or says why not. unknown
+// is the challenge for one that does not work, which is what tells a client how
+// to ask its person for another.
+func (s *Server) admit(need access, unknown string, next http.HandlerFunc) func(http.ResponseWriter, *http.Request, string) {
+	return func(w http.ResponseWriter, r *http.Request, key string) {
 		who, err := s.cfg.Tokens.Check(r.Context(), key)
 		switch {
 		case err == nil:
 		case errors.Is(err, token.ErrRefused):
-			w.Header().Set("WWW-Authenticate", `Bearer realm="darak", error="invalid_token"`)
+			w.Header().Set("WWW-Authenticate", unknown)
 			writeError(w, http.StatusUnauthorized, "this key does not work: it was never one, has ended, or is for something else")
 			return
 		default:
@@ -92,7 +103,7 @@ func (s *Server) keyed(need access, next http.HandlerFunc) http.HandlerFunc {
 		// what their account was pinned to when they first did.
 		account, ok := s.cfg.Identities.BySubject(s.cfg.SSO.Issuer(), who.Person)
 		if !ok {
-			slog.Info("a key of somebody with no account here", "person", who.Person, "key", who.Key)
+			slog.Info("a key of somebody with no account here", "person", who.Person, "key", who.Key, "app", who.App)
 			writeError(w, http.StatusForbidden, "no account here is linked to this key's owner yet; sign in to the web once with the company account")
 			return
 		}
@@ -107,7 +118,7 @@ func (s *Server) keyed(need access, next http.HandlerFunc) http.HandlerFunc {
 		if !verdict.Allowed {
 			// As on sign-in, why is for the log: whoever holds the key is not
 			// known to be the account's owner.
-			slog.Warn("a key was refused by the account gate", "account", account, "reason", verdict.Reason, "key", who.Key)
+			slog.Warn("a key was refused by the account gate", "account", account, "reason", verdict.Reason, "key", who.Key, "app", who.App)
 			writeError(w, http.StatusForbidden, "this account cannot be used right now")
 			return
 		}
@@ -116,6 +127,10 @@ func (s *Server) keyed(need access, next http.HandlerFunc) http.HandlerFunc {
 			msg := "this key may not read"
 			if need == writing {
 				msg = "this key may only read"
+			}
+			if who.App != "" {
+				msg = "this token was not given " + map[access]string{reading: token.ScopeRead, writing: token.ScopeWrite}[need] +
+					", or its person may not make one that is"
 			}
 			writeError(w, http.StatusForbidden, msg)
 			return

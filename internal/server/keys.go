@@ -227,6 +227,30 @@ func (s *Server) endKey(w http.ResponseWriter, r *http.Request, account, key str
 	}
 }
 
+// Terminal is where a command line signs somebody in, for a key of its own: the
+// account app to ask, and what this server is called there.
+type Terminal struct {
+	App     string `json:"app"`
+	Account string `json:"account"`
+}
+
+// handleKeyEndItself ends the key the request came with. Which key is not asked:
+// one that could name another would be a key that ends its person's others.
+//
+// DELETE /api/keys/this
+func (s *Server) handleKeyEndItself(w http.ResponseWriter, r *http.Request) {
+	who, _ := r.Context().Value(callerKey).(token.Caller)
+	if s.cfg.Keyring == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if who.Key == "" {
+		keyError(w, http.StatusBadRequest, "none", "this ends the key it is asked with, and there is none")
+		return
+	}
+	s.endKey(w, r, userOf(r), who.Key)
+}
+
 // handleKeys lists one's own.
 //
 // GET /api/keys

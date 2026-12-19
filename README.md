@@ -144,7 +144,10 @@ The file routes also take a person's key, `Authorization: Bearer rt_…`, where
 that issues them. darak makes and keeps none: a key is served as its owner, does
 no more than it was given there, and opens the file routes and nothing else.
 With `-token-roster-account` the web has a page for one's own keys; a new one
-takes its person's yes at that service, since it acts as them.
+takes its person's yes at that service, since it acts as them. The same files are
+at `/dav/` for tools that speak WebDAV ([`docs/webdav.md`](docs/webdav.md)), and
+with `-token-audience` an app somebody is signed in to can use them as that person
+([`docs/apps.md`](docs/apps.md)).
 
 An SSO sign-in resolves to an account by, in order: the directory subject if it
 has been seen before; who the issuer says they were at the one before it, while

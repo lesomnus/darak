@@ -103,6 +103,15 @@ func withKeys(t *testing.T) (func(*Config), *keys, *countingGate) {
 	}, k, g
 }
 
+// through is Through on one line: a key, an app said to be one, or nothing.
+func through(ctx context.Context) string {
+	key, app := Through(ctx)
+	if app != "" {
+		return key + "app:" + app
+	}
+	return key
+}
+
 // keyHarness serves them over a filesystem, and a visitor's account.
 func keyHarness(t *testing.T) (*harness, *keys, *countingGate, *[]string) {
 	t.Helper()
@@ -111,7 +120,7 @@ func keyHarness(t *testing.T) (*harness, *keys, *countingGate, *[]string) {
 	recorded := &[]string{}
 	cfg := Config{
 		FS: &vfs.FS{Pool: h.doer, Record: func(ctx context.Context, user, action, p, _ string) {
-			*recorded = append(*recorded, fmt.Sprintf("%s %s %s key=%s", user, action, p, KeyOf(ctx)))
+			*recorded = append(*recorded, fmt.Sprintf("%s %s %s key=%s", user, action, p, through(ctx)))
 		}},
 		Auth: fakeAuth{ok: true}, AnonymousUser: "nobody",
 	}
@@ -277,6 +286,7 @@ func TestTheRoutesAKeyOpens(t *testing.T) {
 		"GET /api/whoami reading", "GET /api/files/ reading", "GET /api/search/ reading",
 		"PUT /api/files/ writing", "DELETE /api/files/ writing",
 		"POST /api/dirs/ writing", "POST /api/rename/ writing", "POST /api/move/ writing",
+		"DELETE /api/keys/this being",
 	}
 	slices.Sort(keyed)
 	slices.Sort(want)
