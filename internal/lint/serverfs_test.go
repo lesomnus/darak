@@ -78,12 +78,17 @@ var pathCalls = map[string]map[string]bool{
 //     unprivileged child or a separate deployment. What it resolves, it resolves
 //     as somebody the kernel actually checks. TestOnlyDarakUIImportsUI holds
 //     the second half.
+//   - cmd/darak-cli is not the server. It runs on a person's own machine, as
+//     them, over their own files, and reaches the served ones by HTTP like the
+//     page does. It imports nothing of internal/, which is held below: code it
+//     shared with the server would be server code this check had stopped reading.
 var helperOnly = map[string]bool{
 	"internal/helper":      true,
 	"internal/integration": true,
 	"internal/lint":        true,
 	"internal/ui":          true,
 	"cmd/darak-helper":     true,
+	"cmd/darak-cli":        true,
 }
 
 // localStateMarker exempts a file that resolves a FIXED path outside the served
@@ -455,5 +460,23 @@ func TestOnlyDarakUIImportsUI(t *testing.T) {
 	}
 	if len(importers) == 0 {
 		t.Errorf("nothing imports %s; if `darak ui` moved, move %q with it", uiPkg, allowed)
+	}
+}
+
+func TestTheCommandLineIsNotTheServer(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("..", "..", "cmd", "darak-cli", "*.go"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("found %v, %v", files, err)
+	}
+	for _, p := range files {
+		f, err := parser.ParseFile(token.NewFileSet(), p, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range f.Imports {
+			if strings.Contains(v.Path.Value, "lesomnus/darak/") {
+				t.Errorf("%s imports %s", p, v.Path.Value)
+			}
+		}
 	}
 }
