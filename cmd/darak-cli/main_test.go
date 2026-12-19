@@ -258,13 +258,24 @@ func TestNotSignedIn(t *testing.T) {
 			t.Errorf("%s: something was kept", answer)
 		}
 	}
-	// A key with nowhere to be kept is ended.
+	// A key with nowhere to be kept is ended. There is a place until somebody has
+	// said yes, and then a file where its folder would be.
 	n, s := newNas(t), newShell(t)
-	if err := os.WriteFile(filepath.Dir(s.env.keep), nil, 0o600); err != nil {
-		t.Fatal(err)
+	polled := false
+	n.refuse = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/device/poll" {
+			polled = true
+			if err := os.WriteFile(filepath.Dir(s.env.keep), nil, 0o600); err != nil {
+				t.Error(err)
+			}
+		}
+		return false
 	}
-	if err := s.run("login", n.URL); err == nil || n.keys["rt_new"] {
+	if err := s.run("login", n.URL); err == nil || !polled || n.keys["rt_new"] {
 		t.Errorf("= %v, and the key is good: %v", err, n.keys["rt_new"])
+	}
+	if !slices.Contains(n.asked, "DELETE /api/keys/this") {
+		t.Errorf("asked %q", n.asked)
 	}
 }
 
@@ -272,8 +283,11 @@ func TestNotSignedIn(t *testing.T) {
 func TestAKeyGoesWhereItIsFor(t *testing.T) {
 	n, s := newNas(t), newShell(t)
 	for _, v := range []string{"http://nas.example.com", "ftp://nas.example.com", "https://"} {
-		if err := s.run("login", v); err == nil {
-			t.Errorf("signed in at %q", v)
+		// Refused for what it is, before anything is sent: one that went there and
+		// found nobody is an error too.
+		var u errUsage
+		if err := s.run("login", v); !errors.As(err, &u) {
+			t.Errorf("login %q = %v", v, err)
 		}
 	}
 	if v, err := serverOf("nas.example.com/teams?x"); err != nil || v != "https://nas.example.com" {

@@ -136,11 +136,8 @@ func get(ctx context.Context, e *env, c *client, args []string) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	n, err := io.Copy(f, res.Body)
-	if err == nil && res.ContentLength >= 0 && n != res.ContentLength {
-		err = io.ErrUnexpectedEOF
-	}
-	if err != nil {
+	// One that ends before it said it would is an error of the body's.
+	if _, err := io.Copy(f, res.Body); err != nil {
 		f.Close()
 		return fmt.Errorf("%s: 받다가 끊겼습니다: %w", rest[0], err)
 	}
