@@ -96,6 +96,69 @@ func TestResolveIdentityReturnsNobodyForAnUnknownIdentity(t *testing.T) {
 	}
 }
 
+// The deployment changed its issuer. Everybody is pinned under the one before
+// and carries an address that is already theirs, which is what a reassigned one
+// looks like -- so it is who the new issuer says they were that brings them over,
+// and nobody else.
+func TestResolveIdentityBringsOverWhoeverWasPinnedBefore(t *testing.T) {
+	const before = "https://before"
+	was := func(subjects ...string) (out []identity.Pin) {
+		for _, v := range subjects {
+			out = append(out, identity.Pin{Issuer: before, Subject: v})
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		subject, email string
+		was            []identity.Pin
+		want           string
+	}{
+		"the person it was":                      {"new-alice", "alice@example.com", was("old-alice"), "alice"},
+		"and their address changed":              {"new-alice", "kim@example.com", was("old-alice"), "alice"},
+		"somebody holding their address now":     {"new-carol", "alice@example.com", was("old-carol"), ""},
+		"nobody says who they were":              {"new-alice", "alice@example.com", nil, ""},
+		"two people before, one now":             {"new-alice", "alice@example.com", was("old-alice", "old-bob"), ""},
+		"one of two accounts there is known":     {"new-alice", "alice@example.com", was("old-alice", "old-spare"), "alice"},
+		"never signed in before, as ever was":    {"new-dave", "dave@example.com", was("old-dave"), "dave"},
+		"the account is another person's by now": {"new-mallory", "bob@example.com", was("old-bob"), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := ssoServer(t)
+			s.cfg.TrustEmail = true
+			s.cfg.Gate = gate(map[string]bool{"alice": true, "bob": true, "dave": true})
+			for _, v := range []string{"alice", "bob"} {
+				if _, err := s.cfg.Identities.Approve(v, before, "old-"+v, []string{v + "@example.com"}, "admin", time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.cfg.Identities.Link(identity.Pin{Issuer: before, Subject: "old-bob"}, "https://idp", "new-bob", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+
+			id := ident(tc.subject, tc.email)
+			id.Was = tc.was
+			got, err := s.resolveIdentity(context.Background(), id)
+			if err != nil || got != tc.want {
+				t.Fatalf("resolveIdentity = %q, %v; want %q", got, err, tc.want)
+			}
+			account, ok := s.cfg.Identities.BySubject("https://idp", tc.subject)
+			if ok != (tc.want != "") || account != tc.want {
+				t.Errorf("the new subject answers for %q, %v", account, ok)
+			}
+			if tc.want == "" {
+				return
+			}
+
+			// From the next sign-in on it is the new subject alone, so the flag
+			// comes out and nobody notices.
+			again, err := s.resolveIdentity(context.Background(), ident(tc.subject, tc.email))
+			if err != nil || again != tc.want {
+				t.Errorf("the next sign-in = %q, %v; want %q", again, err, tc.want)
+			}
+		})
+	}
+}
+
 // Recording a request must grant nothing. The two stores are separate types
 // with no shared lookup path precisely so this cannot become access by way of a
 // missing condition.

@@ -140,8 +140,9 @@ status codes, and the several places where what the code does is not what the
 method name suggests.
 
 An SSO sign-in resolves to an account by, in order: the directory subject if it
-has been seen before; an address an operator has approved (which pins the
-subject); otherwise the request is queued for an operator — darak makes no
+has been seen before; who the issuer says they were at the one before it, while
+a deployment is changing issuers (`-oidc-previous-issuer`); an address an
+operator has approved (which pins the subject); otherwise the request is queued for an operator — darak makes no
 accounts. `-sso-trust-email` inserts one more step before the queue — an
 EXISTING account whose name a trusted-domain address derives is bound on the spot, no approval — so a roster a
 directory already lists does not need an operator to rubber-stamp each member's

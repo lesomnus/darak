@@ -192,3 +192,137 @@ func TestFileStoreRefusesAMalformedFile(t *testing.T) {
 		t.Fatal("a malformed store loaded as empty, silently revoking every approval")
 	}
 }
+
+const (
+	oldIssuer = "https://old.example/v2.0"
+	newIssuer = "https://new.example"
+)
+
+// The deployment changes its issuer: the account is found by who its person was
+// at the old one, and answers to both names from then on -- the old one so that
+// changing back is a change of configuration and nothing else.
+func TestLinkKeepsWhoTheyWereAndAddsWhoTheyAre(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "identities.json")
+	s, err := NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Approve("alice", oldIssuer, "old-alice", []string{"alice@example.com"}, "admin", now); err != nil {
+		t.Fatal(err)
+	}
+
+	account, err := s.Link(Pin{Issuer: oldIssuer, Subject: "old-alice"}, newIssuer, "new-alice", now)
+	if err != nil || account != "alice" {
+		t.Fatalf("Link = %q, %v; want alice", account, err)
+	}
+	// Twice is once: every later sign-in says the same.
+	if _, err := s.Link(Pin{Issuer: oldIssuer, Subject: "old-alice"}, newIssuer, "new-alice", now); err != nil {
+		t.Fatalf("linking again: %v", err)
+	}
+
+	// As another replica, or after a restart, reads it.
+	again, err := NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for issuer, subject := range map[string]string{oldIssuer: "old-alice", newIssuer: "new-alice"} {
+		if got, ok := again.BySubject(issuer, subject); !ok || got != "alice" {
+			t.Errorf("BySubject(%q) = %q, %v; want alice", issuer, got, ok)
+		}
+	}
+	m, _ := again.Get("alice")
+	if m.Issuer != oldIssuer || m.Subject != "old-alice" {
+		t.Errorf("the first pin was replaced: %q %q", m.Issuer, m.Subject)
+	}
+	if len(m.Others) != 1 {
+		t.Fatalf("others = %v; want the new issuer once", m.Others)
+	}
+
+	// A darak from before this field drops it on its next write, which has to
+	// leave a file that still signs people in through the old issuer.
+	if err := again.Forget("alice"); err != nil {
+		t.Fatal(err)
+	}
+	for issuer, subject := range map[string]string{oldIssuer: "old-alice", newIssuer: "new-alice"} {
+		if got, ok := again.BySubject(issuer, subject); ok {
+			t.Errorf("a forgotten mapping still answers for %q as %q", issuer, got)
+		}
+	}
+}
+
+func TestLinkRefusesAnybodyItCannotBeSureOf(t *testing.T) {
+	s := NewStore()
+	for account, subject := range map[string]string{"alice": "old-alice", "bob": "old-bob"} {
+		if _, err := s.Approve(account, oldIssuer, subject, nil, "admin", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Link(Pin{Issuer: oldIssuer, Subject: "old-alice"}, newIssuer, "new-alice", now); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, tc := range map[string]struct {
+		was     Pin
+		subject string
+		want    error
+	}{
+		"nobody was pinned as that":            {Pin{Issuer: oldIssuer, Subject: "old-carol"}, "new-carol", ErrNoMapping},
+		"the same name at another issuer":      {Pin{Issuer: "https://elsewhere", Subject: "old-bob"}, "new-bob", ErrNoMapping},
+		"somebody else is already that person": {Pin{Issuer: oldIssuer, Subject: "old-alice"}, "new-mallory", ErrSubjectPinned},
+		"that person is already somebody else": {Pin{Issuer: oldIssuer, Subject: "old-bob"}, "new-alice", ErrTaken},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before, _ := s.Marshal()
+			if _, err := s.Link(tc.was, newIssuer, tc.subject, now); !errors.Is(err, tc.want) {
+				t.Errorf("Link: %v; want %v", err, tc.want)
+			}
+			if after, _ := s.Marshal(); string(after) != string(before) {
+				t.Error("a refused link changed the mappings")
+			}
+		})
+	}
+	if _, err := s.Link(Pin{Issuer: oldIssuer}, newIssuer, "x", now); err == nil {
+		t.Error("linked by an empty subject")
+	}
+	if _, err := s.Link(Pin{Issuer: oldIssuer, Subject: "old-bob"}, newIssuer, "", now); err == nil {
+		t.Error("linked to an empty subject")
+	}
+}
+
+// Pin and Approve meet an account that answers to two names.
+func TestALinkedAccountIsPinnedAtBoth(t *testing.T) {
+	s := NewStore()
+	if _, err := s.Approve("alice", oldIssuer, "old-alice", nil, "admin", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Pin("alice", newIssuer, "new-alice", now); !errors.Is(err, ErrSubjectPinned) {
+		t.Fatalf("Pin under another issuer, by an address alone: %v; want it refused", err)
+	}
+	if _, err := s.Link(Pin{Issuer: oldIssuer, Subject: "old-alice"}, newIssuer, "new-alice", now); err != nil {
+		t.Fatal(err)
+	}
+	for _, subject := range []string{"new-alice", "new-mallory"} {
+		err := s.Pin("alice", newIssuer, subject, now)
+		_, err2 := s.Approve("alice", newIssuer, subject, nil, "admin", now)
+		if want := subject != "new-alice"; errors.Is(err, ErrSubjectPinned) != want || errors.Is(err2, ErrSubjectPinned) != want {
+			t.Errorf("%s: Pin %v, Approve %v", subject, err, err2)
+		}
+	}
+	m, _ := s.Get("alice")
+	if m.Subject != "old-alice" || len(m.Others) != 1 {
+		t.Errorf("approving again changed the pins: %+v", m)
+	}
+}
+
+func TestLoadRefusesPinsThatContradict(t *testing.T) {
+	for name, data := range map[string]string{
+		"one person, two accounts": `[{"account":"alice","issuer":"i","subject":"a","others":[{"issuer":"n","subject":"x"}]},
+			{"account":"bob","issuer":"i","subject":"b","others":[{"issuer":"n","subject":"x"}]}]`,
+		"two people, one account": `[{"account":"alice","issuer":"i","subject":"a","others":[{"issuer":"i","subject":"x"}]}]`,
+		"nobody":                  `[{"account":"alice","issuer":"i","subject":"a","others":[{"issuer":"n","subject":""}]}]`,
+	} {
+		if err := NewStore().Load([]byte(data)); err == nil {
+			t.Errorf("%s: loaded", name)
+		}
+	}
+}

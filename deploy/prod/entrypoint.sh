@@ -163,6 +163,11 @@ if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 	if [[ -n ${DARAK_OIDC_EMAIL_DOMAINS:-} ]]; then
 		args+=(-oidc-email-domains "$DARAK_OIDC_EMAIL_DOMAINS")
 	fi
+	# While changing issuers: who people were pinned as under the one before,
+	# as <provider>=<issuer URL>. See deploy/prod/README.md.
+	if [[ -n ${DARAK_OIDC_PREVIOUS_ISSUER:-} ]]; then
+		args+=(-oidc-previous-issuer "$DARAK_OIDC_PREVIOUS_ISSUER")
+	fi
 	if [[ ${DARAK_SSO_TRUST_EMAIL:-} == "1" ]]; then
 		[[ -n ${DARAK_OIDC_EMAIL_DOMAINS:-} ]] ||
 			die "DARAK_SSO_TRUST_EMAIL=1 needs DARAK_OIDC_EMAIL_DOMAINS — trusting an address to name an account is only safe within domains you control"
