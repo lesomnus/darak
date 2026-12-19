@@ -326,3 +326,25 @@ func TestLoadRefusesPinsThatContradict(t *testing.T) {
 		}
 	}
 }
+
+func TestSubjectAtIsWhoAnAccountIsAtOneIssuer(t *testing.T) {
+	s := NewStore()
+	now := time.Now()
+	if _, err := s.Approve("alice", "https://old", "o-alice", nil, "test", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.SubjectAt("alice", "https://new"); ok {
+		t.Error("an account is somebody at an issuer it never signed in through")
+	}
+	if _, err := s.Link(Pin{Issuer: "https://old", Subject: "o-alice"}, "https://new", "n-alice", now); err != nil {
+		t.Fatal(err)
+	}
+	for issuer, want := range map[string]string{"https://old": "o-alice", "https://new": "n-alice"} {
+		if got, ok := s.SubjectAt("alice", issuer); !ok || got != want {
+			t.Errorf("at %s = %q, %v", issuer, got, ok)
+		}
+	}
+	if _, ok := s.SubjectAt("nobody", "https://old"); ok {
+		t.Error("nobody is somebody")
+	}
+}

@@ -113,6 +113,8 @@ export interface Branding {
    * button does.
    */
   sso: boolean
+  /** Whether people make their own keys here, for scripts. */
+  keys: boolean
 }
 
 /**
@@ -186,12 +188,45 @@ export interface IdentityJournalEntry {
  */
 export class ApiError extends Error {
   readonly status: number
+  /** What went wrong, where the server names it: for a page with words of its own. */
+  readonly code: string
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code = '') {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
+}
+
+/** One of somebody's keys, as the server lists it. It has nothing of the secret. */
+export interface AccessKey {
+  id: string
+  name: string
+  read: boolean
+  write: boolean
+  created: string
+  /** Absent for one that does not end. */
+  expires?: string
+  /** Absent for one never used. */
+  used?: string
+  /** No longer works, and is still in the list. */
+  ended: boolean
+}
+
+export interface AccessKeys {
+  /** False for an account that never signed in with the company account. */
+  linked: boolean
+  keys: AccessKey[]
+}
+
+/** A key waiting for its person to say yes, at `approve`. */
+export interface AskedKey {
+  id: string
+  approve: string
+  /** What that page shows them, so that they can see it is this one. */
+  code: string
+  expires: string
 }
 
 // --- operator surface (internal/admin) ---

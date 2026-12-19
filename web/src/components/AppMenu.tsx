@@ -27,6 +27,7 @@ export function AppMenu({
   onNavigate,
   onShares,
   onPassword,
+  onKeys,
   onSignOut,
 }: {
   user: string
@@ -48,6 +49,8 @@ export function AppMenu({
   onNavigate: (path: string) => void
   onShares: () => void
   onPassword: () => void
+  /** Absent where keys are not made here. */
+  onKeys?: () => void
   onSignOut: () => void
 }) {
   const setOpen = onOpenChange
@@ -140,6 +143,16 @@ export function AppMenu({
                   onPassword()
                 }}
               />
+              {onKeys && (
+                <CardItem
+                  icon="terminal"
+                  label="내 토큰"
+                  onClick={() => {
+                    setOpen(false)
+                    onKeys()
+                  }}
+                />
+              )}
               <CardItem
                 icon="settings"
                 label="설정"

@@ -134,6 +134,8 @@ func (s *Server) handleBranding(w http.ResponseWriter, r *http.Request) {
 		// down would look like the flag never took effect, and the button itself
 		// explains the outage far better than its absence does.
 		"sso": s.cfg.SSO != nil,
+		// And whether there is a page about one's own keys, for the menu.
+		"keys": s.cfg.Keyring != nil,
 	})
 }
 

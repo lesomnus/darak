@@ -1,7 +1,9 @@
 import {
   ApiError,
+  type AccessKeys,
   type ActivityReport,
   type AdminWhoami,
+  type AskedKey,
   type Branding,
   type DiskReport,
   type DriftReport,
@@ -82,13 +84,17 @@ function explain(status: number, fallback: string): string {
 /** The message a failed response carries, or the status explained. */
 function errorOf(status: number, body: string): ApiError {
   let detail = `요청이 실패했습니다 (${status})`
+  let code = ''
   try {
-    const parsed = JSON.parse(body) as { error?: string }
+    const parsed = JSON.parse(body) as { error?: string; code?: string }
     if (parsed.error) detail = parsed.error
+    if (parsed.code) code = parsed.code
   } catch {
     // Not JSON; the status is all there is.
   }
-  return new ApiError(status, explain(status, detail))
+  // With a code, the caller has words for it and the server's sentence is the
+  // fallback: what a status means for a file is not what it means here.
+  return new ApiError(status, code ? detail : explain(status, detail), code)
 }
 
 /**
@@ -276,6 +282,36 @@ export const api = {
 
   revokeShare: (token: string) =>
     request<void>('/api/shares/' + encodeURIComponent(token), { method: 'DELETE' }),
+
+  // --- one's own keys, for scripts ---
+  keys: () => request<AccessKeys>('/api/keys'),
+
+  askKey: (name: string, write: boolean, days: number) =>
+    request<AskedKey>('/api/keys', { method: 'POST', body: { name, write, days } }),
+
+  /**
+   * Waits for the yes, for as long as the server holds one request, and answers
+   * the key — once, so whoever calls this must have somewhere to show it.
+   */
+  awaitKey: (id: string, signal: AbortSignal) =>
+    request<{ key?: string; waiting?: boolean }>('/api/keys/asked/' + encodeURIComponent(id), {
+      method: 'POST',
+      signal,
+    }),
+
+  dropKey: (id: string) =>
+    request<void>('/api/keys/asked/' + encodeURIComponent(id), { method: 'DELETE' }),
+
+  endKey: (id: string) =>
+    request<void>('/api/keys/' + encodeURIComponent(id), { method: 'DELETE' }),
+
+  adminKeys: (user: string) =>
+    request<AccessKeys>(`/api/admin/users/${encodeURIComponent(user)}/keys`),
+
+  adminEndKey: (user: string, id: string) =>
+    request<void>(`/api/admin/users/${encodeURIComponent(user)}/keys/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   // --- operator surface ---
   //

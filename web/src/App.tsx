@@ -13,6 +13,7 @@ import { Browser } from './components/Browser'
 import { Workspace } from './components/Workspace'
 import { ShareDialog } from './components/ShareDialog'
 import { ChangePassword } from './components/ChangePassword'
+import { KeysDialog } from './components/KeysDialog'
 import { SharesDialog } from './components/SharesDialog'
 import { Admin } from './components/Admin'
 
@@ -35,6 +36,7 @@ export function App() {
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null)
   const [showShares, setShowShares] = useState(false)
   const [changingPassword, setChangingPassword] = useState(false)
+  const [showKeys, setShowKeys] = useState(false)
   // An anonymous visitor asked to sign in. Kept separate from the session so
   // cancelling returns them to the public folders they were browsing rather
   // than to a locked-out screen.
@@ -194,6 +196,7 @@ export function App() {
         onNavigate={navigate}
         onShares={() => setShowShares(true)}
         onPassword={() => setChangingPassword(true)}
+        onKeys={brand.keys ? () => setShowKeys(true) : undefined}
         onSignOut={() => void signOut()}
         anonymous={anonymous}
         onSignIn={() => setWantsLogin(true)}
@@ -228,7 +231,7 @@ export function App() {
         // inside would each 404 -- which is the same answer a non-admin gets
         // for the API, so nothing is disclosed by trying.
         isAdmin || myTeams.length > 0 ? (
-          <Admin me={user} isAdmin={isAdmin} sso={brand.sso} onError={report} />
+          <Admin me={user} isAdmin={isAdmin} sso={brand.sso} keys={brand.keys} onError={report} />
         ) : (
           <Start
             user={user}
@@ -265,6 +268,7 @@ export function App() {
         <ShareDialog path={sharePath} onClose={() => setSharePath(null)} onError={report} />
       )}
       {showShares && <SharesDialog onClose={() => setShowShares(false)} />}
+      {showKeys && <KeysDialog onClose={() => setShowKeys(false)} />}
       {changingPassword && (
         <ChangePassword onClose={() => setChangingPassword(false)} onError={report} />
       )}

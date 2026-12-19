@@ -143,6 +143,8 @@ The file routes also take a person's key, `Authorization: Bearer rt_…`, where
 `-token-roster` names an identity service ([lesomnus/roster](https://github.com/lesomnus/roster))
 that issues them. darak makes and keeps none: a key is served as its owner, does
 no more than it was given there, and opens the file routes and nothing else.
+With `-token-roster-account` the web has a page for one's own keys; a new one
+takes its person's yes at that service, since it acts as them.
 
 An SSO sign-in resolves to an account by, in order: the directory subject if it
 has been seen before; who the issuer says they were at the one before it, while

@@ -96,6 +96,8 @@ func realMain() error {
 		tokenKeyFile   = flag.String("token-roster-key-file", "", "file holding this server's own key at -token-roster")
 		tokenTenant    = flag.String("token-roster-tenant", "", "whose people these are at -token-roster, by alias")
 		tokenGroup     = flag.String("token-roster-group", "", "the group there that holds /darak.FileService/Read and /Write, by alias; somebody who signs in with the company account is put in it, so that they can make a key. Empty leaves that to whoever runs the service")
+		tokenApp       = flag.String("token-roster-app", "", "what this server is called at -token-roster, by alias. With -token-roster-account, people make, see and end their keys from the web here")
+		tokenAccount   = flag.String("token-roster-account", "", "the account app of -token-roster, as a browser reaches it, e.g. https://account.example.com: where a person says yes to a key being made. Its `account.terminal` has to be on")
 		identitiesFile = flag.String("identities", "/var/lib/darak/identities.json", "where approved identity mappings are kept; must NOT be on the data volume")
 		pendingFile    = flag.String("identity-requests", "/var/lib/darak/identity-requests.json", "where unapproved sign-in requests are queued")
 		journalFile    = flag.String("identity-journal", "/var/lib/darak/identity-journal.jsonl", "append-only record of every mapping change; empty disables it")
@@ -337,7 +339,10 @@ func realMain() error {
 
 	// Left nil as an interface and not as a nil *token.Checker in one, which
 	// would read as configured.
-	var tokens server.Tokens
+	var (
+		tokens  server.Tokens
+		keyring server.Keyring
+	)
 	if *tokenRoster != "" {
 		if ssoProvider == nil {
 			return errors.New("-token-roster requires -oidc-issuer: signing in is what links a key's owner to an account")
@@ -346,11 +351,19 @@ func realMain() error {
 		if err != nil {
 			return fmt.Errorf("-token-roster-key-file: %w", err)
 		}
-		if tokens, err = token.New(token.Config{
+		checker, err := token.New(token.Config{
 			Roster: *tokenRoster, Key: key, Tenant: *tokenTenant, Group: *tokenGroup,
-		}); err != nil {
+			App: *tokenApp, Account: *tokenAccount,
+		})
+		if err != nil {
 			return err
 		}
+		tokens = checker
+		if *tokenAccount != "" {
+			keyring = checker
+		}
+	} else if *tokenAccount != "" || *tokenApp != "" {
+		return errors.New("-token-roster-app and -token-roster-account require -token-roster")
 	}
 
 	fs := &vfs.FS{Pool: pool}
@@ -383,6 +396,7 @@ func realMain() error {
 		FS:               fs,
 		Activity:         acts,
 		Tokens:           tokens,
+		Keyring:          keyring,
 		Shares:           shares,
 		Admin:            adm,
 		UI:               web,

@@ -152,6 +152,12 @@ func (s *Server) handleAdminUserRead(w http.ResponseWriter, r *http.Request) {
 	switch op {
 	case "initial-password":
 		s.handleAdminInitialPassword(w, r, name)
+	case "keys":
+		if s.cfg.Keyring == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.listKeys(w, r, name)
 	default:
 		http.NotFound(w, r)
 	}

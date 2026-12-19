@@ -33,6 +33,7 @@ type keys struct {
 	known    map[string]token.Caller
 	err      error
 	enrolled chan string
+	enrolErr error
 }
 
 func (k *keys) Check(_ context.Context, key string) (token.Caller, error) {
@@ -53,7 +54,7 @@ func (k *keys) Enrol(ctx context.Context, person string) error {
 		person = err.Error()
 	}
 	k.enrolled <- person
-	return nil
+	return k.enrolErr
 }
 
 // countingGate is gateOf, counted, and able to be down.

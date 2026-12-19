@@ -119,6 +119,25 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 - 신원 서비스가 멈추면 키만 안 된다. 세션·비밀번호 로그인·SMB 는 그대로다.
 - 활동 기록에는 사람과 함께 **어느 키였는지**(비밀이 아닌 이름)가 남는다.
 
+#### 내 키 — `/api/keys`
+
+`-token-roster-account` 가 있을 때만 있고(`GET /api/branding` 의 `keys`), 없으면 404 다. **전부 세션을 요구한다.** 키로 키를 만들거나 끊을 수 없다.
+
+| | |
+|---|---|
+| `GET /api/keys` | `{"linked", "keys": [{"id","name","read","write","created","expires"?,"used"?,"ended"}]}`. `linked` 가 거짓이면 회사 계정으로 로그인한 적이 없는 계정이다 |
+| `POST /api/keys` | `{"name","write","days"}` → **201** `{"id","approve","code","expires"}`. 아직 키는 없다. 본인이 `approve` 에서 승인해야 만들어진다 |
+| `POST /api/keys/asked/<id>` | 승인을 기다린다. 25 초 안에 답이 없으면 **202**, 다시 부른다. 승인되면 **200** `{"key"}` — **한 번뿐이다** |
+| `DELETE /api/keys/asked/<id>` | 그만둔다 |
+| `DELETE /api/keys/<id>` | 끊는다. 이 서버에서는 바로 막힌다 |
+| `GET`·`DELETE /api/admin/users/<사용자>/keys[/<id>]` | 관리자가 남의 키를 보고 끊는다 |
+
+실패는 `{"error","code"}` 로 답한다. `code`: `unlinked` · `name` · `days` · `taken` · `waiting` · `unavailable` · `denied` · `lapsed` · `somebody-else` · `refused` · `none`.
+
+- **승인한 사람이 요청한 사람이 아니면 키를 주지 않고 끊는다**(`somebody-else`). 승인 주소는 링크라서 남에게 보낼 수 있고, 그대로 주면 남의 키를 받게 된다.
+- **만들어졌지만 아무도 받아 가지 않은 키도 끊는다.** 창을 닫은 뒤에 승인하면 그렇게 된다.
+- 이름은 그 사람의 모든 앱을 통틀어 하나다. 다른 앱의 키와 겹치면 승인한 뒤에야 `refused` 로 알 수 있다.
+
 ---
 
 ## 3. 인증

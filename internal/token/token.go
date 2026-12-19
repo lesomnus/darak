@@ -7,8 +7,8 @@
 // that arrived and keeps nothing: there is no token table here to leak, to back
 // up, or to forget when somebody leaves.
 //
-// It is the only package that knows that service. The server sees Caller and
-// two errors, so what answers could be something else, and a deployment without
+// It is the only package that knows that service. The server sees Caller, Key
+// and a few errors, so what answers could be something else, and a deployment without
 // it is one where this is simply not configured.
 //
 // What it does NOT answer is which account a person is, or whether that account
@@ -20,7 +20,6 @@ package token
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +29,7 @@ import (
 	"time"
 
 	"github.com/lesomnus/roster/bearer"
+	"github.com/lesomnus/roster/terminal"
 )
 
 // What a key may be given here. They are written as methods because that is how
@@ -69,6 +69,11 @@ type Config struct {
 	Key string
 	// Tenant is whose people these are, by alias.
 	Tenant string
+	// App is what we are called there, by alias, and Account is the address of
+	// its account app, where a person says yes to a key being made. Both or
+	// neither: with them a person makes, sees and ends their keys from here (see
+	// Ask), and without them they do at the service itself.
+	App, Account string
 	// Group is the group of ours there that holds Read and Write, by alias.
 	// Somebody can only give a key what they hold, so a person is put in it when
 	// they sign in (see Enrol). Empty leaves that to whoever runs the service.
@@ -83,6 +88,7 @@ type Checker struct {
 	cfg     Config
 	callers *bearer.Callers
 	http    *http.Client
+	account terminal.Account
 }
 
 // New validates the configuration. It asks nothing, so the server starts while
@@ -99,7 +105,21 @@ func New(cfg Config) (*Checker, error) {
 	// A redirect would be followed with our key on it.
 	h.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	cfg.Roster = strings.TrimSuffix(cfg.Roster, "/")
-	return &Checker{cfg: cfg, callers: callers, http: h}, nil
+	if (cfg.App == "") != (cfg.Account == "") {
+		return nil, errors.New("token: the app's name at the service and the address of its account app go together")
+	}
+	if cfg.Account != "" && !isWeb(cfg.Account) {
+		return nil, fmt.Errorf("token: %q is not the address of an account app, such as https://account.example.com", cfg.Account)
+	}
+	// What its poll carries away is a key, so it follows no redirect either.
+	asking := *h
+	if asking.Timeout == 0 {
+		asking.Timeout = askTimeout
+	}
+	return &Checker{
+		cfg: cfg, callers: callers, http: h,
+		account: terminal.Account{At: strings.TrimSuffix(cfg.Account, "/"), Http: &asking},
+	}, nil
 }
 
 // Check answers about a key. What it says is up to half a minute old: that is
@@ -123,8 +143,8 @@ func (c *Checker) Check(ctx context.Context, key string) (Caller, error) {
 	}, nil
 }
 
-// enrolTimeout bounds one asking. Nobody waits for it; see Enrol.
-const enrolTimeout = 10 * time.Second
+// askTimeout bounds one asking of the service.
+const askTimeout = 10 * time.Second
 
 // Enrol lets a person make keys for this server, by putting them in our group
 // at the service. Being in it already is the ordinary case and is not an error.
@@ -135,22 +155,45 @@ func (c *Checker) Enrol(ctx context.Context, person string) error {
 	if c.cfg.Group == "" {
 		return nil
 	}
-	id, err := hex.DecodeString(strings.ReplaceAll(person, "-", ""))
-	if err != nil || len(id) != 16 {
+	id, err := parseID(person)
+	if err != nil {
 		return fmt.Errorf("token: %q does not name a person", person)
 	}
-
-	type ref map[string]any
-	body, err := json.Marshal(ref{
+	err = c.call(ctx, "/roster.GroupMembershipService/Add", ref{
 		"holder": ref{"id": id},
-		"group":  ref{"slug": ref{"alias": c.cfg.Group, "tenant": ref{"alias": c.cfg.Tenant}}},
-	})
+		"group":  c.named(c.cfg.Group),
+	}, nil)
+	if no, ok := errors.AsType[*refusal](err); ok && no.code == "already_exists" {
+		return nil
+	}
+	return err
+}
+
+// ref is a message of the service's, as protojson writes it.
+type ref map[string]any
+
+// named is a row of our tenant's, by its alias there.
+func (c *Checker) named(alias string) ref {
+	return ref{"slug": ref{"alias": alias, "tenant": ref{"alias": c.cfg.Tenant}}}
+}
+
+// refusal is the service saying no to something we asked as ourselves.
+type refusal struct{ method, status, code, message string }
+
+func (r *refusal) Error() string {
+	return fmt.Sprintf("token: %s was refused: %s %s", r.method, r.status, r.message)
+}
+
+// call asks the service for one thing as this server, in our tenant. Not
+// reaching it is ErrUnavailable and a no is a *refusal.
+func (c *Checker) call(ctx context.Context, method string, in, out any) error {
+	body, err := json.Marshal(in)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, enrolTimeout)
+	ctx, cancel := context.WithTimeout(ctx, askTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.Roster+"/roster.GroupMembershipService/Add", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.Roster+method, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -163,7 +206,17 @@ func (c *Checker) Enrol(ctx context.Context, person string) error {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
 	if res.StatusCode == http.StatusOK {
+		if out == nil {
+			return nil
+		}
+		if err := json.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("%w: %s: %v", ErrUnavailable, method, err)
+		}
 		return nil
 	}
 
@@ -171,10 +224,6 @@ func (c *Checker) Enrol(ctx context.Context, person string) error {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	}
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	_ = json.Unmarshal(raw, &no)
-	if no.Code == "already_exists" {
-		return nil
-	}
-	return fmt.Errorf("token: %s refused to put somebody in %q: %s %s", c.cfg.Roster, c.cfg.Group, res.Status, no.Message)
+	return &refusal{method: method, status: res.Status, code: no.Code, message: no.Message}
 }
