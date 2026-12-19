@@ -156,7 +156,11 @@ DARAK_TOKEN_ROSTER_APP=nas                            # 그쪽에서 이 서버�
 DARAK_TOKEN_ROSTER_ACCOUNT=https://account.example.com   # 그쪽의 계정 앱. account.terminal 이 켜져 있어야 합니다
 ```
 
-뒤의 둘을 주면 웹에 **내 토큰** 메뉴가 생깁니다. 이름·권한·기한을 고르고 계정 앱에서 본인이 승인하면 키가 한 번 보입니다. 이 서버가 계정 앱의 공개 주소에 닿아야 합니다. 주지 않으면 사람이 계정 앱에서 직접 만듭니다.
+`DARAK_TOKEN_AUDIENCE=https://nas.example.com/api` 를 더하면 **사내 앱이 로그인한 사람의 권한으로** 파일을 씁니다. 값은 발급자에서 이 API 를 부르는 이름이고 **URL 형식**이어야 합니다 — `urn:…` 은 발급자가 서로 구분하지 못해, 다른 API 를 허락받은 앱에게도 이 API 의 토큰을 줍니다. 앱 쪽에서 할 일은 [`docs/apps.md`](../../docs/apps.md).
+
+키가 있으면 `/dav/` 로 WebDAV 도 됩니다(rclone 등, [`docs/webdav.md`](../../docs/webdav.md)). 프록시가 `PROPFIND`·`MKCOL`·`MOVE` 를 막지 않아야 합니다.
+
+`DARAK_TOKEN_ROSTER_APP`·`DARAK_TOKEN_ROSTER_ACCOUNT` 를 주면 웹에 **내 토큰** 메뉴가 생깁니다. 이름·권한·기한을 고르고 계정 앱에서 본인이 승인하면 키가 한 번 보입니다. 이 서버가 계정 앱의 공개 주소에 닿아야 합니다. 주지 않으면 사람이 계정 앱에서 직접 만듭니다.
 
 그쪽에서 한 번 해 둘 것:
 

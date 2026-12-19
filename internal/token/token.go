@@ -55,8 +55,10 @@ type Caller struct {
 	// with — and so what internal/identity has pinned.
 	Person string
 	// Key names the key and is nothing of its secret: what a log may hold, and
-	// what its owner sees in their list.
-	Key string
+	// what its owner sees in their list. App is the app instead, where it was not
+	// a key but what an app was let do for somebody signed in to it. One of the
+	// two.
+	Key, App string
 	// What the key may do, which is never more than its person may.
 	Read, Write bool
 }
@@ -74,6 +76,11 @@ type Config struct {
 	// neither: with them a person makes, sees and ends their keys from here (see
 	// Ask), and without them they do at the service itself.
 	App, Account string
+	// Issuer and Audience let in what an app was given for somebody signed in to
+	// it: an access token of the issuer's, for Audience, which is what the issuer
+	// calls this server's API and is no app's name. Without them only keys are.
+	Issuer   Issuer
+	Audience string
 	// Group is the group of ours there that holds Read and Write, by alias.
 	// Somebody can only give a key what they hold, so a person is put in it when
 	// they sign in (see Enrol). Empty leaves that to whoever runs the service.
@@ -105,6 +112,16 @@ func New(cfg Config) (*Checker, error) {
 	// A redirect would be followed with our key on it.
 	h.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	cfg.Roster = strings.TrimSuffix(cfg.Roster, "/")
+	if (cfg.Issuer == nil) != (cfg.Audience == "") {
+		return nil, errors.New("token: an audience needs the issuer that makes tokens for it, and the other way round")
+	}
+	// An app is let ask for an audience by its registration at the issuer, and
+	// Hydra compares the two as URLs: scheme, host and path. `urn:a:nas` and
+	// `urn:a:mail` have neither a host nor a path, so an app allowed one is given
+	// either, and the registration decides nothing.
+	if cfg.Audience != "" && !isWeb(cfg.Audience) {
+		return nil, fmt.Errorf("token: the audience %q has to be a URL, such as https://nas.example.com/api: the issuer cannot tell one urn: from another, and would give a token for this one to any app that was allowed some other", cfg.Audience)
+	}
 	if (cfg.App == "") != (cfg.Account == "") {
 		return nil, errors.New("token: the app's name at the service and the address of its account app go together")
 	}
@@ -122,18 +139,18 @@ func New(cfg Config) (*Checker, error) {
 	}, nil
 }
 
-// Check answers about a key. What it says is up to half a minute old: that is
-// how late a key ended over there stops working here.
-func (c *Checker) Check(ctx context.Context, key string) (Caller, error) {
-	who, err := c.callers.Key(ctx, key)
-	switch {
-	case err == nil:
-	case errors.Is(err, bearer.ErrRefused):
-		return Caller{}, fmt.Errorf("%w: %v", ErrRefused, err)
-	case errors.Is(err, bearer.ErrUnreachable):
-		return Caller{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
-	default:
-		return Caller{}, err // the request ended; nobody is waiting for an answer
+// Check answers about a key, or about an app's token. What it says is up to half
+// a minute old: that is how late a key ended over there stops working here.
+//
+// Anything that is neither is refused and goes no further. It is as likely as not
+// somebody's password, typed where a key goes.
+func (c *Checker) Check(ctx context.Context, raw string) (Caller, error) {
+	if c.cfg.Issuer != nil && strings.HasPrefix(raw, "ey") && strings.Count(raw, ".") == 2 {
+		return c.access(ctx, raw)
+	}
+	who, err := c.callers.Key(ctx, raw)
+	if err != nil {
+		return Caller{}, asked(err)
 	}
 	return Caller{
 		Person: who.Holder,
@@ -141,6 +158,17 @@ func (c *Checker) Check(ctx context.Context, key string) (Caller, error) {
 		Read:   who.May(Read),
 		Write:  who.May(Write),
 	}, nil
+}
+
+// asked is the service's no, or its not being there, in this package's words.
+func asked(err error) error {
+	switch {
+	case errors.Is(err, bearer.ErrRefused):
+		return fmt.Errorf("%w: %v", ErrRefused, err)
+	case errors.Is(err, bearer.ErrUnreachable):
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return err // the request ended; nobody is waiting for an answer
 }
 
 // askTimeout bounds one asking of the service.

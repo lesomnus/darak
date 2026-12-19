@@ -25,6 +25,8 @@ type issuer struct {
 	*httptest.Server
 	claims map[string]any
 	asked  url.Values // the last authorization request
+	sign   func(t *testing.T, claims map[string]any) string
+	keys   http.HandlerFunc // answers for the keys, where a test says
 }
 
 func newIssuer(t *testing.T) *issuer {
@@ -38,7 +40,14 @@ func newIssuer(t *testing.T) *issuer {
 		t.Fatal(err)
 	}
 
-	i := &issuer{}
+	i := &issuer{sign: func(t *testing.T, claims map[string]any) string {
+		t.Helper()
+		raw, err := jwt.Signed(signer).Claims(claims).Serialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}}
 	answer := func(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(v)
@@ -51,6 +60,10 @@ func newIssuer(t *testing.T) *issuer {
 		})
 	})
 	mux.HandleFunc("GET /keys", func(w http.ResponseWriter, r *http.Request) {
+		if i.keys != nil {
+			i.keys(w, r)
+			return
+		}
 		answer(w, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: key.Public(), KeyID: "k", Algorithm: "RS256", Use: "sig"}}})
 	})
 	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
@@ -61,11 +74,7 @@ func newIssuer(t *testing.T) *issuer {
 		for k, v := range i.claims {
 			claims[k] = v
 		}
-		raw, err := jwt.Signed(signer).Claims(claims).Serialize()
-		if err != nil {
-			t.Error(err)
-		}
-		answer(w, map[string]any{"access_token": "x", "token_type": "Bearer", "id_token": raw})
+		answer(w, map[string]any{"access_token": "x", "token_type": "Bearer", "id_token": i.sign(t, claims)})
 	})
 	i.Server = httptest.NewServer(mux)
 	t.Cleanup(i.Close)

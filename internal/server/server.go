@@ -95,6 +95,10 @@ type Config struct {
 	// for them, and signing in is what linked that to an account.
 	Tokens Tokens
 
+	// Terminal is where a command line signs its person in, so that it has to be
+	// told this server's address and nothing else. Empty with no Keyring.
+	Terminal Terminal
+
 	// Keyring is where somebody makes, sees and ends those keys from here. Nil
 	// leaves that to the service's own page, and these routes are 404. It needs
 	// Tokens, which is how the key it carries back is known to be its asker's.
@@ -251,6 +255,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/mode/", s.authed(s.handleChmod))
 	mux.HandleFunc("GET /api/search/", s.keyed(reading, s.handleSearch))
 
+	// The same files for tools that speak WebDAV (dav.go). Its own way in: a key,
+	// and neither a session nor a visitor.
+	mux.HandleFunc("/dav", s.handleDav)
+	mux.HandleFunc("/dav/", s.handleDav)
+
 	mux.HandleFunc("POST /api/shares", s.authed(s.handleShareCreate))
 	mux.HandleFunc("GET /api/shares", s.authed(s.handleShareList))
 	mux.HandleFunc("DELETE /api/shares/", s.authed(s.handleShareRevoke))
@@ -261,6 +270,8 @@ func (s *Server) Handler() http.Handler {
 	// make another would outlive being ended.
 	mux.HandleFunc("GET /api/keys", s.authed(s.keyringOnly(s.handleKeys)))
 	mux.HandleFunc("POST /api/keys", s.authed(s.keyringOnly(s.handleKeyAsk)))
+	// A key may end itself, and only itself: how a command line signs out.
+	mux.HandleFunc("DELETE /api/keys/this", s.keyed(being, s.handleKeyEndItself))
 	mux.HandleFunc("DELETE /api/keys/", s.authed(s.keyringOnly(s.handleKeyEnd)))
 	mux.HandleFunc("POST /api/keys/asked/", s.authed(s.keyringOnly(s.handleKeyAsked)))
 	mux.HandleFunc("DELETE /api/keys/asked/", s.authed(s.keyringOnly(s.handleKeyDrop)))
@@ -431,6 +442,9 @@ func (s *Server) handleWhoami(w http.ResponseWriter, r *http.Request) {
 		// For a script to find out before it starts, rather than at the first file
 		// it tries to write.
 		out["key"] = map[string]bool{"read": c.Read, "write": c.Write}
+		if c.App != "" {
+			out["app"] = c.App
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -956,6 +970,9 @@ func writeFSError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict,
 			"다른 팀과 공유 중인 폴더(또는 그것을 담은 폴더)는 옮기거나 지울 수 없습니다. "+
 				"공유를 끝내려면 관리자에게 요청하세요.")
+		return
+	case errors.Is(err, vfs.ErrNoDomain):
+		writeError(w, http.StatusForbidden, "not inside somebody's folder or a team's")
 		return
 	case errors.Is(err, vfs.ErrCrossDomain):
 		writeError(w, http.StatusConflict,

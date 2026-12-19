@@ -187,6 +187,7 @@ if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 			-token-roster-group "${DARAK_TOKEN_ROSTER_GROUP:-}"
 			-token-roster-app "${DARAK_TOKEN_ROSTER_APP:-}"
 			-token-roster-account "${DARAK_TOKEN_ROSTER_ACCOUNT:-}"
+			-token-audience "${DARAK_TOKEN_AUDIENCE:-}"
 		)
 	fi
 

@@ -110,7 +110,7 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 
 | 코드 | 언제 |
 |---|---|
-| **401** | 없는 키, 끝난 키, 다른 앱의 키, **빈 키**. `WWW-Authenticate: Bearer … error="invalid_token"` |
+| **401** | 없는 키, 끝난 키, 다른 앱의 키, **빈 키**, 이 API 를 위한 것이 아닌 토큰. `WWW-Authenticate: Bearer … error="invalid_token"` |
 | **403** | 키의 주인에게 연결된 계정이 없다(웹에 회사 계정으로 한 번 로그인하면 연결된다) · 계정이 정지됐다 · 키에 쓰기가 없다(`error="insufficient_scope"`) |
 | **503** | 키나 계정을 **확인할 수 없다.** 키가 틀린 것이 아니다 — 새로 만들지 말고 잠시 뒤에 다시 한다 |
 
@@ -119,9 +119,17 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 - 신원 서비스가 멈추면 키만 안 된다. 세션·비밀번호 로그인·SMB 는 그대로다.
 - 활동 기록에는 사람과 함께 **어느 키였는지**(비밀이 아닌 이름)가 남는다.
 
+#### 사내 앱의 액세스 토큰
+
+`-token-audience` 가 있으면, 사람이 로그인해 있는 앱이 발급자에게서 받은 **액세스 토큰**도 같은 자리에 쓴다. 열리는 라우트와 거절하는 코드는 키와 같고, 읽기와 쓰기는 scope `darak:read`·`darak:write` 가 정한다. `GET /api/whoami` 는 `"app": "<client_id>"` 를 더해 답한다. 앱 쪽에서 할 일은 [`apps.md`](apps.md).
+
+#### WebDAV
+
+같은 파일이 `/dav/` 에 WebDAV 로도 있다. [`webdav.md`](webdav.md).
+
 #### 내 키 — `/api/keys`
 
-`-token-roster-account` 가 있을 때만 있고(`GET /api/branding` 의 `keys`), 없으면 404 다. **전부 세션을 요구한다.** 키로 키를 만들거나 끊을 수 없다.
+`-token-roster-account` 가 있을 때만 있고(`GET /api/branding` 의 `keys`), 없으면 404 다. 터미널이 로그인할 곳은 같은 답의 `terminal: {"app","account"}` 에 있다. **전부 세션을 요구한다.** 키로 키를 만들거나 끊을 수 없다.
 
 | | |
 |---|---|
@@ -130,6 +138,7 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 | `POST /api/keys/asked/<id>` | 승인을 기다린다. 25 초 안에 답이 없으면 **202**, 다시 부른다. 승인되면 **200** `{"key"}` — **한 번뿐이다** |
 | `DELETE /api/keys/asked/<id>` | 그만둔다 |
 | `DELETE /api/keys/<id>` | 끊는다. 이 서버에서는 바로 막힌다 |
+| `DELETE /api/keys/this` | **키로** 부르는 유일한 것. 그 키 자신을 끊는다. 터미널의 로그아웃이다 |
 | `GET`·`DELETE /api/admin/users/<사용자>/keys[/<id>]` | 관리자가 남의 키를 보고 끊는다 |
 
 실패는 `{"error","code"}` 로 답한다. `code`: `unlinked` · `name` · `days` · `taken` · `waiting` · `unavailable` · `denied` · `lapsed` · `somebody-else` · `refused` · `none`.
