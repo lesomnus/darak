@@ -72,9 +72,46 @@ type Mapping struct {
 	Issuer  string `json:"issuer,omitempty"`
 	Subject string `json:"subject,omitempty"`
 
+	// Others are the same person at issuers this deployment came to trust
+	// later, at most one for each (see Link).
+	//
+	// Beside the first one rather than instead of it: a token is only ever
+	// accepted from the configured issuer, so a pin made under another one opens
+	// nothing, and keeping it is what makes changing the issuer back a change of
+	// configuration and not of everybody's mapping.
+	Others []Pin `json:"others,omitempty"`
+
 	ApprovedBy string    `json:"approved_by,omitempty"`
 	ApprovedAt time.Time `json:"approved_at,omitzero"`
 	UpdatedAt  time.Time `json:"updated_at,omitzero"`
+}
+
+// Pin is one directory object: the issuer that names it, and its name there.
+type Pin struct {
+	Issuer  string    `json:"issuer"`
+	Subject string    `json:"subject"`
+	At      time.Time `json:"at,omitzero"`
+}
+
+// at is who this account is at an issuer, or "" where it was never pinned there.
+func (m *Mapping) at(issuer string) string {
+	if m.Subject != "" && m.Issuer == issuer {
+		return m.Subject
+	}
+	for _, p := range m.Others {
+		if p.Issuer == issuer {
+			return p.Subject
+		}
+	}
+	return ""
+}
+
+// clone is a copy nobody else holds.
+func (m *Mapping) clone() Mapping {
+	c := *m
+	c.Emails = append([]string(nil), m.Emails...)
+	c.Others = append([]Pin(nil), m.Others...)
+	return c
 }
 
 // Store holds the approved mappings.
@@ -203,10 +240,24 @@ func (s *Store) loadLocked(data []byte) error {
 			emails = append(emails, e)
 		}
 		m.Emails = emails
+		pins := m.Others
 		if m.Subject != "" {
-			k := subjectKey(m.Issuer, m.Subject)
+			pins = append([]Pin{{Issuer: m.Issuer, Subject: m.Subject}}, pins...)
+		}
+		for _, p := range m.Others {
+			if p.Issuer == "" || p.Subject == "" {
+				return fmt.Errorf("identity: %q has a pin that names nobody", m.Account)
+			}
+		}
+		issuers := map[string]bool{}
+		for _, p := range pins {
+			if issuers[p.Issuer] {
+				return fmt.Errorf("identity: %q is pinned twice at %q", m.Account, p.Issuer)
+			}
+			issuers[p.Issuer] = true
+			k := subjectKey(p.Issuer, p.Subject)
 			if other, dup := s.bySubject[k]; dup {
-				return fmt.Errorf("identity: subject %q is mapped to both %q and %q", m.Subject, other, m.Account)
+				return fmt.Errorf("identity: subject %q is mapped to both %q and %q", p.Subject, other, m.Account)
 			}
 			s.bySubject[k] = m.Account
 		}
@@ -264,9 +315,7 @@ func (s *Store) commit(mutate func() (bool, error)) error {
 func (s *Store) list() []Mapping {
 	out := make([]Mapping, 0, len(s.byAccount))
 	for _, m := range s.byAccount {
-		c := *m
-		c.Emails = append([]string(nil), m.Emails...)
-		out = append(out, c)
+		out = append(out, m.clone())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Account < out[j].Account })
 	return out
@@ -324,9 +373,7 @@ func (s *Store) Get(account string) (Mapping, bool) {
 	if !ok {
 		return Mapping{}, false
 	}
-	c := *m
-	c.Emails = append([]string(nil), m.Emails...)
-	return c, true
+	return m.clone(), true
 }
 
 // Pin records the directory object that signed in as this account, the first
@@ -353,7 +400,7 @@ func (s *Store) Pin(account, issuer, subject string, now time.Time) error {
 			return false, fmt.Errorf("%w: %q", ErrNoMapping, account)
 		}
 		if m.Subject != "" {
-			if m.Subject == subject && m.Issuer == issuer {
+			if m.at(issuer) == subject {
 				return false, nil // already pinned to this object; nothing to write
 			}
 			return false, fmt.Errorf("%w: %q", ErrSubjectPinned, account)
@@ -366,6 +413,50 @@ func (s *Store) Pin(account, issuer, subject string, now time.Time) error {
 		s.bySubject[k] = account
 		return true, nil
 	})
+}
+
+// Link records who an account is at a second issuer, by who they are at one it
+// is already pinned at, and returns the account.
+//
+// This is how a deployment changes its issuer. Every account was pinned under
+// the one before, so a first sign-in through the new one matches nothing and
+// carries an address that is already somebody's — which is exactly what a
+// reassigned address looks like, and Pin refuses it as one. An address cannot
+// tell the two apart. What can is the new issuer saying, in the token it signed,
+// which object this person is at the old one: then the two names are one person
+// by the same evidence that pinned the first, and no address is trusted.
+//
+// So nothing is moved by a guess. An account never pinned is not found here and
+// takes the ordinary path; one whose person is somebody else now at the new
+// issuer is refused, as Pin refuses it.
+func (s *Store) Link(was Pin, issuer, subject string, now time.Time) (string, error) {
+	if was.Subject == "" || issuer == "" || subject == "" {
+		return "", errors.New("identity: refusing to link to an empty subject")
+	}
+	account := ""
+	err := s.commit(func() (bool, error) {
+		var ok bool
+		if account, ok = s.bySubject[subjectKey(was.Issuer, was.Subject)]; !ok {
+			return false, ErrNoMapping
+		}
+		m := s.byAccount[account]
+		switch m.at(issuer) {
+		case subject:
+			return false, nil
+		case "":
+		default:
+			return false, fmt.Errorf("%w: %q", ErrSubjectPinned, account)
+		}
+		k := subjectKey(issuer, subject)
+		if other, dup := s.bySubject[k]; dup {
+			return false, fmt.Errorf("%w: subject already answers for %q", ErrTaken, other)
+		}
+		m.Others = append(m.Others, Pin{Issuer: issuer, Subject: subject, At: now})
+		m.UpdatedAt = now
+		s.bySubject[k] = account
+		return true, nil
+	})
+	return account, err
 }
 
 // AttachEmail adds an address to a mapping whose subject already matched.
@@ -438,11 +529,13 @@ func (s *Store) Approve(account, issuer, subject string, emails []string, by str
 			s.byAccount[account] = m
 		}
 		if subject != "" {
-			if m.Subject != "" && (m.Subject != subject || m.Issuer != issuer) {
+			if m.Subject != "" && m.at(issuer) != subject {
 				return false, fmt.Errorf("%w: %q", ErrSubjectPinned, account)
 			}
-			m.Issuer, m.Subject = issuer, subject
-			s.bySubject[subjectKey(issuer, subject)] = account
+			if m.Subject == "" {
+				m.Issuer, m.Subject = issuer, subject
+				s.bySubject[subjectKey(issuer, subject)] = account
+			}
 		}
 		for _, e := range clean {
 			if _, have := s.byEmail[e]; !have {
@@ -455,8 +548,7 @@ func (s *Store) Approve(account, issuer, subject string, emails []string, by str
 		if m.ApprovedBy == "" {
 			m.ApprovedBy, m.ApprovedAt = by, now
 		}
-		out = *m
-		out.Emails = append([]string(nil), m.Emails...)
+		out = m.clone()
 		return true, nil
 	})
 	return out, err
@@ -479,6 +571,9 @@ func (s *Store) Forget(account string) error {
 		}
 		if m.Subject != "" {
 			delete(s.bySubject, subjectKey(m.Issuer, m.Subject))
+		}
+		for _, p := range m.Others {
+			delete(s.bySubject, subjectKey(p.Issuer, p.Subject))
 		}
 		delete(s.byAccount, account)
 		return true, nil

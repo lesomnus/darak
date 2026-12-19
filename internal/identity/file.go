@@ -83,7 +83,7 @@ type JournalEntry struct {
 	// it on its own — pinning a subject at first sign-in is the server's doing,
 	// and reads wrong attributed to whoever last touched the page.
 	By string `json:"by,omitempty"`
-	// Action is approve, forget, pin, attach or discard.
+	// Action is approve, forget, pin, link, attach, trust-email or discard.
 	Action  string   `json:"action"`
 	Account string   `json:"account,omitempty"`
 	Issuer  string   `json:"issuer,omitempty"`

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -265,10 +267,7 @@ func bearerToken(h string) string {
 // "/", so a `rd` carried in from the proxy cannot be turned into an open
 // redirect.
 func localReturn(rd string) string {
-	if rd == "" || !strings.HasPrefix(rd, "/") || strings.HasPrefix(rd, "//") {
-		return "/"
-	}
-	return rd
+	return sso.LocalPath(rd)
 }
 
 // resolveIdentity turns a verified assertion into an account name, or "" when
@@ -309,6 +308,44 @@ func (s *Server) resolveIdentity(ctx context.Context, ident *sso.Identity) (stri
 			slog.Info("recorded a new address for an approved identity", "account", account, "address", e)
 		}
 		return account, nil
+	}
+
+	// 1b. Who they were at the issuer before this one, where this one says so.
+	// It comes before any address because it is the same kind of evidence as 1,
+	// and because an address can only answer it wrongly: everybody brought over
+	// carries one that is already pinned to somebody, which is what step 2
+	// refuses.
+	if len(ident.Was) > 0 {
+		was := map[string]identity.Pin{}
+		for _, p := range ident.Was {
+			if account, ok := s.cfg.Identities.BySubject(p.Issuer, p.Subject); ok {
+				was[account] = p
+			}
+		}
+		if len(was) > 1 {
+			// One person at the new issuer and two accounts here. Which is theirs
+			// is not something a sign-in can pick.
+			slog.Warn("an SSO identity was pinned as more than one account before",
+				"accounts", slices.Sorted(maps.Keys(was)), "subject", ident.Subject)
+			return "", nil
+		}
+		for account, p := range was {
+			if _, err := s.cfg.Identities.Link(p, ident.Issuer, ident.Subject, time.Now()); err != nil {
+				if errors.Is(err, identity.ErrSubjectPinned) || errors.Is(err, identity.ErrTaken) {
+					slog.Warn("sso identity conflicts with a pinned subject",
+						"account", account, "subject", ident.Subject, "err", err)
+					return "", nil
+				}
+				return "", err
+			}
+			s.journal(identity.JournalEntry{
+				Action: "link", Account: account,
+				Issuer: ident.Issuer, Subject: ident.Subject, Emails: ident.Emails,
+			})
+			slog.Info("recognised an SSO identity pinned under the previous issuer",
+				"account", account, "issuer", ident.Issuer, "previous", p.Issuer)
+			return account, nil
+		}
 	}
 
 	// 2. An approved address, which pins the subject for next time.

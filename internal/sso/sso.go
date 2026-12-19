@@ -30,6 +30,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -94,6 +95,10 @@ type Config struct {
 	// accept. Addresses outside it are dropped before anything is looked up.
 	Domains []string
 
+	// Previous is the issuer this deployment signed people in with before this
+	// one, where this one can say who somebody was there. Nil is the usual case.
+	Previous *Previous
+
 	// Scopes are requested in addition to openid, profile and email.
 	Scopes []string
 
@@ -102,6 +107,36 @@ type Config struct {
 
 	// Retry bounds how often discovery is re-attempted after a failure.
 	Retry time.Duration
+}
+
+// Previous names an issuer people were pinned under before.
+//
+// Pins are by issuer, so a deployment that changes its issuer knows nobody. An
+// issuer that federates to the one before — it sends people there to prove who
+// they are, and keeps who each was — can say so in its token: the `identities`
+// claim, each entry `<provider>:<subject>`, for a client registered for the
+// scope of that name. That is the old pin, spoken by the new issuer, and it is
+// matched whole (identity.Store.Link). The subject is the same one only if the
+// new issuer uses the SAME client registration at the old one as this
+// deployment did: Entra's `sub` is a different value for each application.
+type Previous struct {
+	// Provider is what the configured issuer calls the previous one.
+	Provider string
+	// Issuer is what its pins were recorded under, letter for letter.
+	Issuer string
+}
+
+// scopeIdentities is the scope, and the claim, that carries them.
+const scopeIdentities = "identities"
+
+// ParsePrevious reads `<provider>=<issuer>`.
+func ParsePrevious(v string) (*Previous, error) {
+	provider, issuer, ok := strings.Cut(v, "=")
+	u, err := url.Parse(issuer)
+	if !ok || provider == "" || strings.Contains(provider, ":") || err != nil || !u.IsAbs() || u.Host == "" {
+		return nil, fmt.Errorf("sso: previous issuer %q: want <provider>=<issuer URL>, where <provider> is what the issuer calls it", v)
+	}
+	return &Previous{Provider: provider, Issuer: issuer}, nil
 }
 
 // multiTenantPaths are the Microsoft endpoints whose issuer identifies no
@@ -143,6 +178,9 @@ func New(cfg Config) (*Provider, error) {
 		if err != nil || !u.IsAbs() {
 			return nil, fmt.Errorf("sso: redirect URL must be absolute, got %q", cfg.RedirectURL)
 		}
+	}
+	if cfg.Previous != nil && cfg.Previous.Issuer == cfg.Issuer {
+		return nil, fmt.Errorf("sso: the previous issuer is the issuer, %q; leave it out once nobody is left to bring over", cfg.Issuer)
 	}
 	if cfg.Tenant == "" {
 		iss := strings.TrimSuffix(cfg.Issuer, "/") + "/"
@@ -202,6 +240,9 @@ func (p *Provider) ready(ctx context.Context) (*oauth2.Config, *oidc.IDTokenVeri
 	}
 
 	scopes := append([]string{oidc.ScopeOpenID, "profile", "email"}, p.cfg.Scopes...)
+	if p.cfg.Previous != nil {
+		scopes = append(scopes, scopeIdentities)
+	}
 	p.oauth = &oauth2.Config{
 		ClientID:     p.cfg.ClientID,
 		ClientSecret: p.cfg.ClientSecret,
@@ -243,6 +284,11 @@ type Identity struct {
 	// Emails are the addresses the token carried, normalised, de-duplicated,
 	// filtered to the accepted domains, most authoritative first.
 	Emails []string
+
+	// Was is who they are at the previous issuer, by this one's word. Empty
+	// unless Config.Previous is set. More than one is possible — somebody with
+	// two accounts there — and is the caller's to make sense of.
+	Was []identity.Pin
 
 	// Claims is the verified token, for provisioning rules to match on — a
 	// department, a group, whatever this organisation gates on.
@@ -323,12 +369,24 @@ func (p *Provider) assertToken(ctx context.Context, verifier *oidc.IDTokenVerifi
 		UPN    string `json:"upn"`
 		Pref   string `json:"preferred_username"`
 		Email  string `json:"email"`
+		// Any, because the claim is a boolean at most providers and a string at
+		// some, and one nobody sends (Entra) must not read as a "no".
+		EmailVerified any `json:"email_verified"`
+		// Raw, because the name is not a standard one: elsewhere it holds
+		// something else, and must not make the token unreadable.
+		Identities json.RawMessage `json:"identities"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		return nil, nil, fmt.Errorf("%w: unreadable claims: %v", ErrRejected, err)
 	}
 	if p.cfg.Tenant != "" && !strings.EqualFold(claims.Tenant, p.cfg.Tenant) {
 		return nil, nil, fmt.Errorf("%w: %q", ErrWrongTenant, claims.Tenant)
+	}
+
+	// An address the provider itself says nobody proved is what somebody typed,
+	// and an address here names an account.
+	if v := claims.EmailVerified; v == false || v == "false" {
+		claims.Email = ""
 	}
 
 	// Order matters. upn and preferred_username name the directory account
@@ -354,8 +412,30 @@ func (p *Provider) assertToken(ctx context.Context, verifier *oidc.IDTokenVerifi
 		Subject: idToken.Subject,
 		Name:    strings.TrimSpace(claims.Name),
 		Emails:  emails,
+		Was:     p.was(claims.Identities),
 		Claims:  all,
 	}, nil
+}
+
+// was reads who somebody is at the previous issuer out of the `identities`
+// claim. The subject is the provider's and may hold anything, so it is whatever
+// follows the first colon.
+func (p *Provider) was(claim json.RawMessage) []identity.Pin {
+	if p.cfg.Previous == nil || len(claim) == 0 {
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(claim, &list); err != nil {
+		return nil
+	}
+	var out []identity.Pin
+	for _, v := range list {
+		provider, subject, ok := strings.Cut(v, ":")
+		if ok && provider == p.cfg.Previous.Provider && subject != "" {
+			out = append(out, identity.Pin{Issuer: p.cfg.Previous.Issuer, Subject: subject})
+		}
+	}
+	return out
 }
 
 // accept normalises the candidate claims and keeps the ones this deployment
@@ -432,9 +512,7 @@ func NewFlows() *Flows { return &Flows{m: map[string]*Flow{}} }
 // make this server an open redirector that arrives with a freshly minted
 // session, which is worth more to an attacker than an ordinary one.
 func (f *Flows) Begin(returnTo string) (string, Flow, error) {
-	if !strings.HasPrefix(returnTo, "/") || strings.HasPrefix(returnTo, "//") {
-		returnTo = "/"
-	}
+	returnTo = LocalPath(returnTo)
 	id, err := token()
 	if err != nil {
 		return "", Flow{}, err
@@ -460,6 +538,19 @@ func (f *Flows) Begin(returnTo string) (string, Flow, error) {
 	f.sweep(time.Now())
 	f.m[id] = &fl
 	return id, fl, nil
+}
+
+// LocalPath is v if it names a place on this server, and "/" if it does not.
+//
+// Not only an absolute URL and `//host` leave it. A browser reads a backslash
+// in a Location as a slash and drops tabs and newlines from it, so `/\host` and
+// `/<tab>/host` are `//host` by the time it goes there.
+func LocalPath(v string) string {
+	if !strings.HasPrefix(v, "/") || strings.HasPrefix(v, "//") ||
+		strings.ContainsFunc(v, func(r rune) bool { return r < ' ' || r == 0x7f || r == '\\' }) {
+		return "/"
+	}
+	return v
 }
 
 // Take consumes a flow. A flow is usable exactly once: the callback either

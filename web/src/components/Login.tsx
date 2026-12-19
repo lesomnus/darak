@@ -17,6 +17,13 @@ export function Login({
   const [busy, setBusy] = useState(false)
   const [broken, setBroken] = useState(false)
   const [notice, setNotice] = useState<SSONotice | null>(null)
+  const [wantsPassword, setWantsPassword] = useState(false)
+
+  // Where there is a company sign-on, the password is the other way in: kept,
+  // because SMB uses the same one and the provider can be down, and folded, so
+  // that it is not what people reach for. An attempt that did not work unfolds
+  // it — that is the moment it is needed.
+  const passwordShown = !brand.sso || wantsPassword || notice !== null
 
   // A sign-on attempt that did not end in a session comes back here with an id
   // to collect its message by. The id is single-use and the text comes from the
@@ -90,40 +97,55 @@ export function Login({
             provider and come back with its own cookies. */}
         {brand.sso && (
           <>
-            <a className="button sso" href="/api/sso/login">
+            {/* With the page they opened, so a link to a folder ends at the
+                folder: the password form stays where it is and needs none. */}
+            <a
+              className="button sso"
+              href={`/api/sso/login?return=${encodeURIComponent(window.location.pathname)}`}
+            >
               회사 계정(SSO)으로 로그인
             </a>
-            <p className="divider">
-              <span>또는</span>
-            </p>
+            {passwordShown ? (
+              <p className="divider">
+                <span>또는</span>
+              </p>
+            ) : (
+              <button type="button" className="ghost" onClick={() => setWantsPassword(true)}>
+                비밀번호로 로그인
+              </button>
+            )}
           </>
         )}
 
-        <label>
-          아이디
-          <input
-            name="user"
-            autoComplete="username"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            required
-            autoFocus
-          />
-        </label>
-        <label>
-          비밀번호
-          <input name="password" type="password" autoComplete="current-password" required />
-        </label>
+        {passwordShown && (
+          <>
+            <label>
+              아이디
+              <input
+                name="user"
+                autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                required
+                autoFocus
+              />
+            </label>
+            <label>
+              비밀번호
+              <input name="password" type="password" autoComplete="current-password" required />
+            </label>
 
-        {error && (
-          <p className="error" role="alert">
-            {error}
-          </p>
+            {error && (
+              <p className="error" role="alert">
+                {error}
+              </p>
+            )}
+            <button type="submit" disabled={busy}>
+              {busy ? '확인 중…' : '로그인'}
+            </button>
+          </>
         )}
-        <button type="submit" disabled={busy}>
-          {busy ? '확인 중…' : '로그인'}
-        </button>
         {onCancel && (
           <button type="button" className="ghost" onClick={onCancel}>
             공개 폴더 계속 둘러보기
@@ -131,7 +153,7 @@ export function Login({
         )}
         {/* The one credential, shared with SMB — worth saying, because it is the
             question people ask first. */}
-        <p className="muted small">탐색기에서 쓰는 비밀번호와 같습니다.</p>
+        {passwordShown && <p className="muted small">탐색기에서 쓰는 비밀번호와 같습니다.</p>}
       </form>
     </section>
   )

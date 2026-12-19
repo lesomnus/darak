@@ -90,6 +90,27 @@ DARAK_OIDC_CLIENT_SECRET_FILE=/run/secrets/oidc_client_secret
 
 발급자 URL에 테넌트 id가 들어 있으면(`.../<tenant-id>/v2.0`) `iss` 검사가 이미 고정합니다. **`/common`, `/organizations`, `/consumers`를 쓴다면 `DARAK_OIDC_TENANT`가 필수이고, 없으면 기동을 거부합니다.** 그 발급자들은 **아무 디렉터리의 토큰이나 정상 검증**하며, 각 테넌트가 자기 사용자에게 붙인 주소를 그대로 주장합니다 — 테넌트 검사가 없으면 주소를 식별자로 쓰는 것 자체가 무의미합니다.
 
+### 발급자 바꾸기
+
+계정은 첫 SSO 로그인 때 `(iss, sub)`로 고정됩니다. 그래서 발급자만 바꾸면 **이미 SSO를 쓰던 사람이 전부 거부됩니다** — 새 발급자의 처음 보는 `sub`가 이미 임자가 있는 주소를 들고 오는 것은, 퇴사자의 주소가 재할당된 것과 똑같이 생겼습니다.
+
+새 발급자가 예전 발급자로 사람을 보내 본인 확인을 하는 구조(예: Entra 앞에 [roster](https://github.com/lesomnus/roster)와 Hydra를 세운 경우)라면, 이 사람이 예전에 누구였는지를 토큰이 말해줄 수 있습니다.
+
+```
+DARAK_OIDC_ISSUER=https://sso.example.com
+DARAK_OIDC_CLIENT_ID=darak
+DARAK_OIDC_REDIRECT_URL=https://darak.example.com/api/sso/callback
+# <새 발급자가 예전 발급자를 부르는 이름>=<고정할 때 쓰인 발급자 URL 그대로>
+DARAK_OIDC_PREVIOUS_ISSUER=entra=https://login.microsoftonline.com/<tenant-id>/v2.0
+```
+
+`identities` scope를 요청하고, 그 클레임의 `entra:<sub>`가 **예전 고정과 글자 그대로 일치하는 계정만** 이어줍니다. 주소는 이 판단에 쓰지 않으므로, 주소만 물려받은 사람은 지금처럼 거부됩니다.
+
+- 발급자에 등록한 클라이언트가 `identities` scope를 가져야 합니다. 없으면 로그인이 `invalid_scope`로 실패합니다.
+- **새 발급자가 예전 발급자에 쓰는 client id가 darak이 쓰던 것과 같아야 합니다.** Entra의 `sub`는 앱마다 다른 값입니다.
+- 예전 고정은 지우지 않고 남겨둡니다. 발급자 설정을 되돌리면 그대로 다시 쓰입니다.
+- SSO를 쓰던 사람이 모두 한 번씩 로그인하면 `DARAK_OIDC_PREVIOUS_ISSUER`를 뺍니다. 그 뒤로는 새 `sub`만으로 로그인됩니다.
+
 ### 시크릿
 
 `DARAK_OIDC_CLIENT_SECRET_FILE`로 경로를 주거나, 값만 있다면 `DARAK_OIDC_CLIENT_SECRET`에 넣으면 entrypoint가 상태 디렉터리에 0600으로 쓰고 변수를 지웁니다.

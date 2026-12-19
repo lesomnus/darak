@@ -88,6 +88,7 @@ func realMain() error {
 		oidcRedirect   = flag.String("oidc-redirect-url", "", "the callback URL registered with the provider, e.g. https://darak.example.com/api/sso/callback")
 		oidcTenant     = flag.String("oidc-tenant", "", "required `tid` claim; mandatory for the multi-tenant Microsoft endpoints, where the issuer names no directory")
 		oidcDomains    = flag.String("oidc-email-domains", "", "comma-separated address domains to accept; empty accepts every address the tenant asserts")
+		oidcPrevious   = flag.String("oidc-previous-issuer", "", "while changing issuers: `<provider>=<issuer URL>`, the issuer people were pinned under before and what -oidc-issuer calls it. Asks for the `identities` scope, and brings an account over only when the new issuer says its person is the one pinned; no address is trusted for it. Leave it out once everybody has signed in")
 		oidcForward    = flag.Bool("sso-forward-auth", false, "trust a reverse proxy (oauth2-proxy behind Traefik ForwardAuth) that authenticates and hands the verified id_token on the Authorization header; darak still verifies it. No client secret or redirect URL is used; -oidc-client-id is the audience the token must carry (the proxy's client id)")
 		ssoTrustEmail  = flag.Bool("sso-trust-email", false, "bind an EXISTING account to an SSO identity on first sign-in without operator approval, when a trusted-domain address derives that account's name. Removes the approval step for members the roster already has; new identities still go through approval. Requires -oidc-email-domains (refused without it)")
 		identitiesFile = flag.String("identities", "/var/lib/darak/identities.json", "where approved identity mappings are kept; must NOT be on the data volume")
@@ -272,6 +273,12 @@ func realMain() error {
 				return err
 			}
 		}
+		var previous *sso.Previous
+		if *oidcPrevious != "" {
+			if previous, err = sso.ParsePrevious(*oidcPrevious); err != nil {
+				return err
+			}
+		}
 		ssoProvider, err = sso.New(sso.Config{
 			Issuer:       *oidcIssuer,
 			ClientID:     *oidcClientID,
@@ -280,6 +287,7 @@ func realMain() error {
 			Tenant:       *oidcTenant,
 			Domains:      splitList(*oidcDomains),
 			ForwardAuth:  *oidcForward,
+			Previous:     previous,
 		})
 		if err != nil {
 			return err
