@@ -95,6 +95,11 @@ type Config struct {
 	// for them, and signing in is what linked that to an account.
 	Tokens Tokens
 
+	// Keyring is where somebody makes, sees and ends those keys from here. Nil
+	// leaves that to the service's own page, and these routes are 404. It needs
+	// Tokens, which is how the key it carries back is known to be its asker's.
+	Keyring Keyring
+
 	// Evict ends a user's helper process now instead of when its credentials
 	// next expire. A helper holds the groups it started with for its whole
 	// life, so a suspension or a revoked membership is not complete on the web
@@ -152,6 +157,7 @@ type Server struct {
 	flows    *sso.Flows
 	notices  *notices
 	gates    *gates
+	asks     *asks
 }
 
 func New(cfg Config) (*Server, error) {
@@ -166,6 +172,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.Tokens != nil && cfg.SSO == nil {
 		return nil, errors.New("server: Tokens needs SSO, which is what links a key's owner to an account")
+	}
+	if cfg.Keyring != nil && cfg.Tokens == nil {
+		return nil, errors.New("server: Keyring needs Tokens, which says whose a key is")
 	}
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = 12 * time.Hour
@@ -186,6 +195,7 @@ func New(cfg Config) (*Server, error) {
 		flows:    sso.NewFlows(),
 		notices:  newNotices(),
 		gates:    newGates(cfg.Gate),
+		asks:     newAsks(),
 	}, nil
 }
 
@@ -247,6 +257,14 @@ func (s *Server) Handler() http.Handler {
 
 	// Every signed-in user may ask whether they are an admin; only an admin may
 	// use anything behind it.
+	// Somebody's own keys. Every one of these wants the person: a key that could
+	// make another would outlive being ended.
+	mux.HandleFunc("GET /api/keys", s.authed(s.keyringOnly(s.handleKeys)))
+	mux.HandleFunc("POST /api/keys", s.authed(s.keyringOnly(s.handleKeyAsk)))
+	mux.HandleFunc("DELETE /api/keys/", s.authed(s.keyringOnly(s.handleKeyEnd)))
+	mux.HandleFunc("POST /api/keys/asked/", s.authed(s.keyringOnly(s.handleKeyAsked)))
+	mux.HandleFunc("DELETE /api/keys/asked/", s.authed(s.keyringOnly(s.handleKeyDrop)))
+
 	mux.HandleFunc("GET /api/admin/whoami", s.authed(s.handleAdminWhoami))
 	mux.HandleFunc("GET /api/admin/users", s.authed(s.adminOnly(s.handleAdminUsers)))
 	mux.HandleFunc("GET /api/admin/disk", s.authed(s.adminOnly(s.handleAdminDisk)))
@@ -254,6 +272,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/admin/activity", s.authed(s.adminOnly(s.handleActivity)))
 	mux.HandleFunc("GET /api/admin/users/", s.authed(s.adminOnly(s.handleAdminUserRead)))
 	mux.HandleFunc("POST /api/admin/users/", s.authed(s.adminOnly(s.handleAdminUserOp)))
+	mux.HandleFunc("DELETE /api/admin/users/", s.authed(s.adminOnly(s.keyringOnly(s.handleAdminKeyEnd))))
 	// The live layer: what it holds, what each pod applied, and the effective
 	// roster. Suspension is in handleAdminUserOp, next to the other things done
 	// to one account.

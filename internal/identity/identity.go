@@ -346,6 +346,20 @@ func (s *Store) BySubject(issuer, subject string) (string, bool) {
 	return account, ok
 }
 
+// SubjectAt is BySubject the other way round: who an account is at an issuer,
+// where it has signed in through it.
+func (s *Store) SubjectAt(account, issuer string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fresh()
+	m, ok := s.byAccount[account]
+	if !ok {
+		return "", false
+	}
+	subject := m.at(issuer)
+	return subject, subject != ""
+}
+
 // ByEmail resolves an asserted address to an account.
 //
 // Only meaningful before a subject is pinned — it is the bootstrap, not the

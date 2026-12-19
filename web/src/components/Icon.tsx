@@ -16,6 +16,7 @@
 import type { ReactNode, SVGProps } from 'react'
 
 export type IconName =
+  | 'terminal'
   | 'folder'
   | 'file'
   | 'image'
@@ -169,6 +170,12 @@ const PATHS: Record<IconName, ReactNode> = {
       <path d="M4 7h16M9.5 7V5.6A1.6 1.6 0 0 1 11.1 4h1.8a1.6 1.6 0 0 1 1.6 1.6V7" />
       <path d="m6.6 7 .8 11.2a2 2 0 0 0 2 1.8h5.2a2 2 0 0 0 2-1.8L17.4 7" />
       <path d="M10.2 11v5.5M13.8 11v5.5" />
+    </>
+  ),
+  terminal: (
+    <>
+      <rect x="3.5" y="5" width="17" height="14" rx="2" />
+      <path d="m7.5 9.5 3 2.5-3 2.5M12.5 15h4" />
     </>
   ),
   link: (

@@ -33,6 +33,7 @@ export function TopBar({
   onNavigate,
   onShares,
   onPassword,
+  onKeys,
   onSignOut,
   anonymous,
   onSignIn,
@@ -53,6 +54,7 @@ export function TopBar({
   onNavigate: (path: string) => void
   onShares: () => void
   onPassword: () => void
+  onKeys?: () => void
   onSignOut: () => void
   /** Browsing without a session: the account menu is replaced by a sign-in. */
   anonymous?: boolean
@@ -96,6 +98,7 @@ export function TopBar({
             onNavigate={onNavigate}
             onShares={onShares}
             onPassword={onPassword}
+            onKeys={onKeys}
             onSignOut={onSignOut}
           />
         )}

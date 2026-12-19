@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
 import { formatDate, formatShareUntil, formatSize } from '../lib/format'
 import { Icon } from './Icon'
+import { UserKeysDialog } from './KeysDialog'
 import { Identities } from './Identities'
 import { LivePanel } from './LivePanel'
 import { LiveProgressCard, useLiveProgress } from './LiveProgress'
@@ -36,6 +37,7 @@ export function Admin({
   me,
   isAdmin,
   sso,
+  keys,
   onError,
 }: {
   me: string
@@ -45,6 +47,8 @@ export function Admin({
   /** Whether a sign-on provider is configured. Without one the identity panel
    *  has nothing to show and its routes answer 404. */
   sso: boolean
+  /** Whether people have keys for scripts here. */
+  keys: boolean
   onError: (message: string) => void
 }) {
   const [inv, setInv] = useState<Inventory | null>(null)
@@ -53,6 +57,7 @@ export function Admin({
   const [teams, setTeams] = useState<TeamsView | null>(null)
   const [busy, setBusy] = useState('')
   const [resetting, setResetting] = useState<string | null>(null)
+  const [keysOf, setKeysOf] = useState<string | null>(null)
 
   const load = useCallback(
     (signal?: AbortSignal) => {
@@ -146,6 +151,7 @@ export function Admin({
                   busy={busy === u.name}
                   onToggle={(enabled) => void setSmb(u.name, enabled)}
                   onReset={() => setResetting(u.name)}
+                  onKeys={keys ? () => setKeysOf(u.name) : undefined}
                   onError={onError}
                 />
               ))}
@@ -163,6 +169,7 @@ export function Admin({
 
       {isAdmin && sso && <Identities users={inv?.users ?? []} onError={onError} />}
 
+      {keysOf && <UserKeysDialog user={keysOf} onClose={() => setKeysOf(null)} />}
       {resetting && (
         <PasswordDialog
           user={resetting}
@@ -180,6 +187,7 @@ function UserRow({
   busy,
   onToggle,
   onReset,
+  onKeys,
   onError,
 }: {
   user: AdminUser
@@ -187,6 +195,8 @@ function UserRow({
   busy: boolean
   onToggle: (enabled: boolean) => void
   onReset: () => void
+  /** Absent where there are no keys to see. */
+  onKeys?: () => void
   onError: (message: string) => void
 }) {
   return (
@@ -225,6 +235,11 @@ function UserRow({
         <button type="button" className="ghost" disabled={busy} onClick={onReset}>
           재설정
         </button>
+        {onKeys && (
+          <button type="button" className="ghost" onClick={onKeys}>
+            토큰
+          </button>
+        )}
       </td>
     </tr>
   )

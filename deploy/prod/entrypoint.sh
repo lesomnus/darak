@@ -185,6 +185,8 @@ if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 			-token-roster-key-file "$DARAK_TOKEN_ROSTER_KEY_FILE"
 			-token-roster-tenant "${DARAK_TOKEN_ROSTER_TENANT:-}"
 			-token-roster-group "${DARAK_TOKEN_ROSTER_GROUP:-}"
+			-token-roster-app "${DARAK_TOKEN_ROSTER_APP:-}"
+			-token-roster-account "${DARAK_TOKEN_ROSTER_ACCOUNT:-}"
 		)
 	fi
 

@@ -152,7 +152,11 @@ DARAK_TOKEN_ROSTER=http://roster:8081                 # server.http. allow_web �
 DARAK_TOKEN_ROSTER_KEY_FILE=/run/secrets/roster-key   # 이 서버가 거기서 쓰는 키
 DARAK_TOKEN_ROSTER_TENANT=acme
 DARAK_TOKEN_ROSTER_GROUP=nas-people                   # 로그인한 사람을 넣을 그룹
+DARAK_TOKEN_ROSTER_APP=nas                            # 그쪽에서 이 서버의 이름
+DARAK_TOKEN_ROSTER_ACCOUNT=https://account.example.com   # 그쪽의 계정 앱. account.terminal 이 켜져 있어야 합니다
 ```
+
+뒤의 둘을 주면 웹에 **내 토큰** 메뉴가 생깁니다. 이름·권한·기한을 고르고 계정 앱에서 본인이 승인하면 키가 한 번 보입니다. 이 서버가 계정 앱의 공개 주소에 닿아야 합니다. 주지 않으면 사람이 계정 앱에서 직접 만듭니다.
 
 그쪽에서 한 번 해 둘 것:
 
