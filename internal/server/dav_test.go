@@ -269,6 +269,9 @@ func TestPropfind(t *testing.T) {
 		}
 	}
 	for p, code := range map[string]int{"homes/alice/none": 404, "homes/alice/shut": 403, "homes/bob": 404} {
+		if code == http.StatusForbidden && os.Geteuid() == 0 {
+			continue // nothing is shut to root, which is who builds the image
+		}
 		if rec := h.dav("PROPFIND", "/dav/"+p, "rt_read", "", "Depth", "1"); rec.Code != code {
 			t.Errorf("%s = %d; want %d", p, rec.Code, code)
 		}
@@ -318,6 +321,9 @@ func TestDavChangesFiles(t *testing.T) {
 		{"PROPPATCH", "a.txt", "", nil, 405},
 		{"POST", "a.txt", "", nil, 405},
 	} {
+		if strings.HasPrefix(tt.p, "shut/") && os.Geteuid() == 0 {
+			continue // as above: there is nobody here it is shut to
+		}
 		rec := h.dav(tt.method, at+tt.p, "rt_all", tt.body, tt.more...)
 		if rec.Code != tt.code {
 			t.Errorf("%s %s %v = %d %s; want %d", tt.method, tt.p, tt.more, rec.Code, rec.Body, tt.code)
