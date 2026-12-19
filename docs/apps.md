@@ -67,7 +67,9 @@ curl -H "Authorization: Bearer $ACCESS_TOKEN" https://nas.example.com/api/files/
 
 ### API 의 이름은 URL 로
 
-`audience` 는 `https://…` 여야 하고, `urn:…` 을 주면 서버가 뜨지 않는다. 발급자(Hydra)는 앱이 요청한 audience 를 등록된 것과 **URL 로 비교한다**: scheme, host, path. `urn:` 에는 host 도 path 도 없어서 모든 `urn:` 이 같아 보이고, 다른 API 하나를 허락받은 앱이 이 API 의 토큰까지 받는다(Hydra v26.2.0 에서 확인).
+`audience` 는 `https://…` 여야 하고, `urn:…` 을 주면 서버가 뜨지 않는다. Hydra 는 앱이 요청한 audience 를 등록된 것과 **URL 로 비교한다**: scheme, host, path. `urn:` 에는 host 도 path 도 없어서 Hydra 에게는 모든 `urn:` 이 같다(v26.2.0).
+
+**사람이 로그인해서 받는 토큰은 그래도 안전하다.** roster 의 로그인 앱이 이름을 글자 그대로 비교해서, 등록되지 않은 audience 를 `invalid_target` 으로 거절한다. URL 로 적는 것은 그 검사 하나에만 기대지 않기 위해서다. 로그인 앱을 거치지 않는 토큰(앱이 자기 자신으로 받는 client credentials)도 URL 이면 Hydra 가 직접 막는다.
 
 ## 개인 키
 
