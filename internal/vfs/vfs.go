@@ -88,7 +88,10 @@ type FS struct {
 	//
 	// Called only after the operation succeeded. A record of something that did
 	// not happen is worse than no record.
-	Record func(user string, action, p, to string)
+	//
+	// The context is the request's, which knows what this package does not: that
+	// it was a key of theirs and not they who asked.
+	Record func(ctx context.Context, user, action, p, to string)
 
 	// Reroute maps the path a person asked for to the path this user's helper
 	// should actually open. Nil means they are the same, which is the case for
@@ -166,9 +169,9 @@ func (f *FS) guardShares(ctx context.Context, p string) error {
 }
 
 // note records a change if recording is enabled.
-func (f *FS) note(user, action, p, to string) {
+func (f *FS) note(ctx context.Context, user, action, p, to string) {
 	if f.Record != nil {
-		f.Record(user, action, p, to)
+		f.Record(ctx, user, action, p, to)
 	}
 }
 
@@ -252,7 +255,7 @@ func (f *FS) Mkdir(ctx context.Context, user, p string, mode uint32) error {
 	if err := f.mkdir(ctx, user, p, mode); err != nil {
 		return err
 	}
-	f.note(user, "mkdir", p, "")
+	f.note(ctx, user, "mkdir", p, "")
 	return nil
 }
 
@@ -311,7 +314,7 @@ func (f *FS) Chmod(ctx context.Context, user, p string, mode uint32) error {
 	if err := errnoOf("chmod", p, resp.Errno); err != nil {
 		return err
 	}
-	f.note(user, "chmod", p, fmt.Sprintf("%04o", mode&0o7777))
+	f.note(ctx, user, "chmod", p, fmt.Sprintf("%04o", mode&0o7777))
 	return nil
 }
 
@@ -350,7 +353,7 @@ func (f *FS) Move(ctx context.Context, user, from, to string) error {
 	if err := errnoOf("rename", from, resp.Errno); err != nil {
 		return err
 	}
-	f.note(user, "rename", from, to)
+	f.note(ctx, user, "rename", from, to)
 	return nil
 }
 
@@ -508,7 +511,7 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 	if err := f.syncDir(ctx, user, dir); err != nil {
 		return err
 	}
-	f.note(user, "write", p, "")
+	f.note(ctx, user, "write", p, "")
 	return nil
 }
 
@@ -599,7 +602,7 @@ func (f *FS) Remove(ctx context.Context, user, p string) error {
 		if err := f.unlink(ctx, user, p); err != nil {
 			return err
 		}
-		f.note(user, "delete", p, "")
+		f.note(ctx, user, "delete", p, "")
 		return nil
 	}
 	trash, err := f.ensureTrash(ctx, user, domain)
@@ -612,7 +615,7 @@ func (f *FS) Remove(ctx context.Context, user, p string) error {
 	// Recorded as a delete, not a rename. It IS a move to the trash, but what
 	// the person did was delete the file, and the record is read by people
 	// asking where their file went.
-	f.note(user, "delete", p, "")
+	f.note(ctx, user, "delete", p, "")
 	return nil
 }
 

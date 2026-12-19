@@ -143,6 +143,33 @@ darak은 계정을 만들지 않습니다. roster에 없는 사람이 SSO로 들
 
 **웹에서는 수정할 수 없고, 그럴 라우트도 없습니다.** 관리 페이지에서 엔드포인트 주소를 바꿀 수 있으면 그 페이지가 곧 자기 자신에게 계정을 발급하는 경로가 됩니다.
 
+### 개인 키 — 비밀번호 없이 스크립트에서
+
+사람이 신원 서비스([lesomnus/roster](https://github.com/lesomnus/roster))에서 만든 키로 파일 API를 쓸 수 있게 합니다. darak은 키를 만들지도 보관하지도 않습니다. SSO 발급자가 그 서비스의 것이어야 합니다 — 로그인이 키의 주인을 계정에 연결합니다.
+
+```
+DARAK_TOKEN_ROSTER=http://roster:8081                 # server.http. allow_web 이 켜져 있어야 합니다
+DARAK_TOKEN_ROSTER_KEY_FILE=/run/secrets/roster-key   # 이 서버가 거기서 쓰는 키
+DARAK_TOKEN_ROSTER_TENANT=acme
+DARAK_TOKEN_ROSTER_GROUP=nas-people                   # 로그인한 사람을 넣을 그룹
+```
+
+그쪽에서 한 번 해 둘 것:
+
+```sh
+roster --as admin app install --tenant acme --administer <관리자> \
+  --allow /payday.TokenService/Introspect,/roster.HolderService/Reaches,/roster.HolderService/Get \
+  --serves '/darak.*/*' nas
+roster --as admin role add @acme/nas-files '{"app":"@acme/nas","methods":["/darak.FileService/Read","/darak.FileService/Write"]}'
+roster --as admin group add @acme/nas-people '{"app":"@acme/nas"}'
+roster --as admin binding add '{"role":"@acme/nas-files","group":"@acme/nas-people"}'
+roster --as admin control key add --narrowed nas      # DARAK_TOKEN_ROSTER_KEY_FILE 에
+```
+
+키는 **본인이 가진 만큼만** 만들 수 있으므로 그룹이 필요합니다. darak은 회사 계정으로 로그인한 사람을 그 그룹에 넣습니다. 파일 권한을 주는 것이 아닙니다 — 키로도 본인이 열 수 있는 것만 열립니다.
+
+서비스가 멈추면 키만 안 되고, 로그인한 세션·비밀번호·SMB는 그대로입니다. 무엇이 열리고 어떤 코드로 답하는지는 [`docs/http-api.md` §2.6](../../docs/http-api.md).
+
 ### 백업
 
 `identities.json`(승인된 매핑)이 상태 볼륨에 있습니다. 잃으면 **모두 비밀번호 로그인으로 강등**될 뿐이고 파일 접근은 영향받지 않습니다 — 다시 승인하면 됩니다. `identity-journal.jsonl`은 누가 언제 어떤 매핑을 붙였는지의 기록이고, roster를 git에서 관리하는 대신 잃은 `git blame`을 대신합니다.

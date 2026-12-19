@@ -478,7 +478,7 @@ func TestTrashCreationIsNotRecorded(t *testing.T) {
 	ctx := context.Background()
 
 	var recorded []string
-	fs.Record = func(user, action, p, to string) {
+	fs.Record = func(_ context.Context, user, action, p, to string) {
 		recorded = append(recorded, action+" "+p)
 	}
 

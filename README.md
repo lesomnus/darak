@@ -139,6 +139,11 @@ than 405. [`docs/http-api.md`](docs/http-api.md) is the spec: exact shapes,
 status codes, and the several places where what the code does is not what the
 method name suggests.
 
+The file routes also take a person's key, `Authorization: Bearer rt_…`, where
+`-token-roster` names an identity service ([lesomnus/roster](https://github.com/lesomnus/roster))
+that issues them. darak makes and keeps none: a key is served as its owner, does
+no more than it was given there, and opens the file routes and nothing else.
+
 An SSO sign-in resolves to an account by, in order: the directory subject if it
 has been seen before; who the issuer says they were at the one before it, while
 a deployment is changing issuers (`-oidc-previous-issuer`); an address an

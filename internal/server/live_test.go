@@ -18,7 +18,7 @@ import (
 
 // liveHarness is adminHarness with the live layer's two directories real: an
 // overlay for darak to write and a status directory for "pods" to report in.
-func liveHarness(t *testing.T) (*harness, *live.Store, string, *[]string) {
+func liveHarness(t *testing.T, opts ...func(*Config)) (*harness, *live.Store, string, *[]string) {
 	t.Helper()
 	h, run := adminHarness(t)
 	store := liveStore(t)
@@ -37,10 +37,14 @@ func liveHarness(t *testing.T) (*harness, *live.Store, string, *[]string) {
 		t.Fatal(err)
 	}
 	run.out["usersync roster --annotated"] = "# effective\ngroups: []\n"
-	s, err := New(Config{
+	cfg := Config{
 		FS: &vfs.FS{Pool: h.doer}, Auth: fakeAuth{ok: true}, Admin: adm,
 		Evict: func(u string) { mu.Lock(); *evicted = append(*evicted, u); mu.Unlock() },
-	})
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	s, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

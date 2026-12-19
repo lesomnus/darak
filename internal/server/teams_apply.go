@@ -135,7 +135,10 @@ func (s *Server) handleSuspend(w http.ResponseWriter, r *http.Request, name stri
 	}
 	if *suspended {
 		s.sessions.DeleteOthers(name, "")
+		s.gates.suspended(name)
 		s.evict(name)
+	} else {
+		s.gates.resumed(name)
 	}
 	slog.Info("live: account suspension changed", "by", userOf(r), "account", name,
 		"suspended", *suspended, "generation", gen)
