@@ -57,6 +57,9 @@ ordinary at the call site. `internal/lint` fails the build if one appears.
 | `internal/lint` | the invariant above |
 | `internal/integration` | real users, real modes, real Samba — in a container |
 
+`cmd/darak-cli` is the same files from a terminal, for a person and not for the
+server: it signs in by a browser and keeps a key of theirs ([`docs/cli.md`](docs/cli.md)).
+
 ## Running
 
 ```sh
