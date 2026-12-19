@@ -117,10 +117,12 @@ func New(cfg Config) (*Checker, error) {
 	}
 	// An app is let ask for an audience by its registration at the issuer, and
 	// Hydra compares the two as URLs: scheme, host and path. `urn:a:nas` and
-	// `urn:a:mail` have neither a host nor a path, so an app allowed one is given
-	// either, and the registration decides nothing.
+	// `urn:a:mail` have neither a host nor a path, so to Hydra an app allowed one
+	// is allowed either. The service's login app compares them as they are written
+	// and refuses the other, for everything a person signs in to; a URL is told
+	// apart by Hydra itself, and so wherever a token comes from.
 	if cfg.Audience != "" && !isWeb(cfg.Audience) {
-		return nil, fmt.Errorf("token: the audience %q has to be a URL, such as https://nas.example.com/api: the issuer cannot tell one urn: from another, and would give a token for this one to any app that was allowed some other", cfg.Audience)
+		return nil, fmt.Errorf("token: the audience %q has to be a URL, such as https://nas.example.com/api: Hydra does not tell one urn: from another by itself, and which app may ask for this one would rest on the login app alone", cfg.Audience)
 	}
 	if (cfg.App == "") != (cfg.Account == "") {
 		return nil, errors.New("token: the app's name at the service and the address of its account app go together")
