@@ -82,6 +82,10 @@ type Event struct {
 	// it is the proxy's as often as not, so it is only set where it means
 	// something.
 	From string `json:"from,omitempty"`
+	// Key names the key a web request came with, where it was not its owner at
+	// the page: "it was not me" is then answered by which script it was. The
+	// name and never the secret — it is what the owner sees in their list.
+	Key string `json:"key,omitempty"`
 }
 
 // Query filters a listing.

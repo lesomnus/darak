@@ -174,6 +174,20 @@ if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 		args+=(-sso-trust-email)
 	fi
 
+	# People's keys, checked at the identity service whose issuer this is. The
+	# key file stays where it is mounted: root reads it, and the helpers, which
+	# run as the users, cannot.
+	if [[ -n ${DARAK_TOKEN_ROSTER:-} ]]; then
+		[[ -r ${DARAK_TOKEN_ROSTER_KEY_FILE:-} ]] ||
+			die "DARAK_TOKEN_ROSTER is set but DARAK_TOKEN_ROSTER_KEY_FILE cannot be read"
+		args+=(
+			-token-roster "$DARAK_TOKEN_ROSTER"
+			-token-roster-key-file "$DARAK_TOKEN_ROSTER_KEY_FILE"
+			-token-roster-tenant "${DARAK_TOKEN_ROSTER_TENANT:-}"
+			-token-roster-group "${DARAK_TOKEN_ROSTER_GROUP:-}"
+		)
+	fi
+
 	# The secret goes in as a FILE, never as an argument and never as an
 	# environment variable. argv is world-readable through /proc, and helpers are
 	# exec'd from the server and inherit its environment.

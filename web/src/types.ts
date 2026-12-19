@@ -343,6 +343,8 @@ export interface ActivityEvent {
   /** 'smb' includes a mounted share — a cifs mount is still SMB underneath. */
   source: 'smb' | 'web'
   from?: string
+  /** The key a web request came with, when it was a script and not the person. */
+  key?: string
 }
 
 export interface ActivityReport {

@@ -9,8 +9,8 @@
 ## 1. 형태
 
 - **JSON over HTTP.** WebDAV 가 아니다. `PROPFIND`·`MKCOL`·`COPY`·`MOVE`·`LOCK` 은 없고, 디렉터리 목록은 그냥 그 경로에 `GET` 하면 JSON 으로 온다.
-- **인증은 세션 쿠키 하나.** `darak_session`, `HttpOnly`, `Path=/`, `SameSite=Lax`, 그리고 배포가 그렇게 설정했으면 `Secure`. 헤더 토큰도, Basic 도, API 키도 없다.
-- **CSRF 토큰은 없다.** 쿠키의 `SameSite=Lax` 가 유일한 방어다. 이 API 를 브라우저 밖에서 부를 계획이라면 알고 있어야 한다.
+- **인증은 세션 쿠키, 그리고 파일 라우트에 한해 개인 키.** 쿠키는 `darak_session`, `HttpOnly`, `Path=/`, `SameSite=Lax`, 그리고 배포가 그렇게 설정했으면 `Secure`. 키는 `Authorization: Bearer rt_…` 다(§2.6). Basic 은 없다.
+- **CSRF 토큰은 없다.** 쿠키의 `SameSite=Lax` 가 유일한 방어다. 브라우저 밖에서 부를 때는 키를 쓴다 — 쿠키가 없으니 해당이 없다.
 - **경로는 절대 경로로 고정.** `/api/…` 를 하드코딩하므로 서브패스 마운트가 안 된다([배포 문서](../deploy/prod/README.md) 참고).
 
 세 가지 접두어가 한 포트에 있다.
@@ -83,11 +83,41 @@ GET     /api/dirs/homes/alice    ->  200  text/html
 |---|---|
 | 쿠키 이름 | `darak_session` |
 | 수명 | `-session-ttl`, 기본 12시간 |
-| 저장 | **프로세스 메모리** — 재시작하면 전부 무효 |
+| 저장 | **서버에 없다.** 쿠키가 서명된 토큰이다. `-cookie-key-file` 을 주면 재시작해도 유효하고, 없으면 프로세스마다 새 키라서 재시작하면 전부 무효 |
 | 재로그인 | 기존 세션을 **무효화하지 않는다.** 새 토큰이 발급되고 옛 토큰도 만료까지 유효 |
 | 레이트 리밋 | **없음.** 로그인 시도 제한·잠금·지연 전부 없다 |
 
 `authed` 가 붙은 라우트의 401 은 두 가지다. 쿠키가 없으면 `not signed in`, 있는데 안 풀리면 `session expired` + 쿠키 삭제 `Set-Cookie`. **후자는 애초에 존재한 적 없는 토큰에도 나온다** — 메시지로 "유효했던 적이 있는지" 를 알 수 없다.
+
+### 2.6 개인 키 — 세션 대신
+
+`-token-roster` 가 있을 때만 있다. 없으면 `Authorization` 헤더는 읽지 않는다.
+
+```
+curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams/design/a.txt
+```
+
+키는 darak 이 만들지 않는다. 사람이 신원 서비스([lesomnus/roster](https://github.com/lesomnus/roster) — roster.yaml 이 아니다)에서 만들고, 거기서 무엇을 할 수 있는지와 언제 끝나는지를 정하고, 거기서 끝낸다. 요청은 **그 키의 주인으로** 실행되고, 파일은 여전히 커널이 정한다.
+
+**키로 열리는 라우트는 이것뿐이다.** 나머지는 쿠키가 같이 있어도 401 이다.
+
+| 키에 필요한 것 | 라우트 |
+|---|---|
+| 읽기 (`/darak.FileService/Read`) | `GET /api/files/` · `GET /api/search/` · `GET /api/whoami` |
+| 쓰기 (`/darak.FileService/Write`) | `PUT`·`DELETE /api/files/` · `POST /api/dirs/` · `POST /api/rename/` · `POST /api/move/` |
+
+`GET /api/whoami` 는 키로 물으면 `"key": {"read": bool, "write": bool}` 를 더해 답한다.
+
+| 코드 | 언제 |
+|---|---|
+| **401** | 없는 키, 끝난 키, 다른 앱의 키, **빈 키**. `WWW-Authenticate: Bearer … error="invalid_token"` |
+| **403** | 키의 주인에게 연결된 계정이 없다(웹에 회사 계정으로 한 번 로그인하면 연결된다) · 계정이 정지됐다 · 키에 쓰기가 없다(`error="insufficient_scope"`) |
+| **503** | 키나 계정을 **확인할 수 없다.** 키가 틀린 것이 아니다 — 새로 만들지 말고 잠시 뒤에 다시 한다 |
+
+- **키가 오면 키만 본다.** 틀린 키가 옆의 세션이나 익명 계정으로 넘어가지 않는다. `Bearer ` 뒤가 빈 것도 키가 온 것이다 — 변수가 빈 스크립트에 공개 폴더 목록을 성공처럼 돌려주지 않는다.
+- **끝낸 키는 늦어도 30 초 안에 멈춘다.** 답을 그만큼 기억한다. 웹에서 계정을 정지하면 바로 막힌다.
+- 신원 서비스가 멈추면 키만 안 된다. 세션·비밀번호 로그인·SMB 는 그대로다.
+- 활동 기록에는 사람과 함께 **어느 키였는지**(비밀이 아닌 이름)가 남는다.
 
 ---
 
@@ -241,7 +271,7 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 | `POST /api/dirs/<path>` | mkdir (재귀 아님) |
 | `GET /api/search/<path>?q=` | 아래를 훑어 이름이 맞는 것을 스트리밍 (§4.5) |
 
-전부 세션만 요구한다. **권한 검사는 이 계층에 없다** — 요청은 그 사용자로 실행되고 커널이 판정한다.
+전부 세션이나 개인 키(§2.6)를 요구한다. **권한 검사는 이 계층에 없다** — 요청은 그 사용자로 실행되고 커널이 판정한다.
 
 ### 4.1 GET — 디렉터리
 
@@ -557,7 +587,6 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 
 ## 8. 이 API 가 하지 않는 것
 
-- **이름 변경/이동이 없다.** 와이어 프로토콜에는 `OpRename` 이 있지만 HTTP 로 노출되지 않는다. 옮기려면 받아서 다시 올리고 지워야 한다.
 - **복사가 없다.**
 - **조건부 쓰기가 없다.** `If-Match` 를 PUT 이 보지 않는다.
 - **일괄 연산이 없다.** 파일 하나에 요청 하나다.

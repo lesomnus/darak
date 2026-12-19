@@ -892,9 +892,9 @@ function Activity({ onError }: { onError: (message: string) => void }) {
                   <td className="muted small nowrap">{formatDate(e.at)}</td>
                   <td>
                     {e.user}
-                    <span className="muted small" title={e.from ? `from ${e.from}` : undefined}>
+                    <span className="muted small" title={e.from ? `from ${e.from}` : e.key ? `key ${e.key}` : undefined}>
                       {' '}
-                      {e.source === 'smb' ? 'SMB' : '웹'}
+                      {e.source === 'smb' ? 'SMB' : e.key ? '웹 · 키' : '웹'}
                     </span>
                   </td>
                   <td>

@@ -176,6 +176,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	setCookie(w, token, s.cfg.SessionTTL, s.cfg.SecureCookies)
 	slog.Info("sso sign-in", "account", account, "issuer", ident.Issuer)
+	s.enrol(r.Context(), account, ident.Subject)
 	http.Redirect(w, r, flow.Return, http.StatusSeeOther)
 }
 
@@ -249,6 +250,7 @@ func (s *Server) handleSSOForward(w http.ResponseWriter, r *http.Request) {
 	}
 	setCookie(w, token, s.cfg.SessionTTL, s.cfg.SecureCookies)
 	slog.Info("sso sign-in (forward-auth)", "account", account, "issuer", ident.Issuer)
+	s.enrol(r.Context(), account, ident.Subject)
 	http.Redirect(w, r, localReturn(r.URL.Query().Get("rd")), http.StatusSeeOther)
 }
 

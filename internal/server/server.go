@@ -23,6 +23,7 @@ import (
 	"github.com/lesomnus/darak/internal/identity"
 	"github.com/lesomnus/darak/internal/share"
 	"github.com/lesomnus/darak/internal/sso"
+	"github.com/lesomnus/darak/internal/token"
 	"github.com/lesomnus/darak/internal/vfs"
 	"github.com/lesomnus/darak/internal/wire"
 	"golang.org/x/sys/unix"
@@ -88,6 +89,12 @@ type Config struct {
 	// main refuses the combination otherwise.
 	TrustEmail bool
 
+	// Tokens lets a person's key for this server stand in for their session on
+	// the file routes. Nil takes none, and an Authorization header is ignored as
+	// it always was. It needs SSO: a key says who somebody is by the issuer's name
+	// for them, and signing in is what linked that to an account.
+	Tokens Tokens
+
 	// Evict ends a user's helper process now instead of when its credentials
 	// next expire. A helper holds the groups it started with for its whole
 	// life, so a suspension or a revoked membership is not complete on the web
@@ -144,6 +151,7 @@ type Server struct {
 	sessions *Sessions
 	flows    *sso.Flows
 	notices  *notices
+	gates    *gates
 }
 
 func New(cfg Config) (*Server, error) {
@@ -155,6 +163,9 @@ func New(cfg Config) (*Server, error) {
 	// with no gate would let an approval outlive the account it points at.
 	if cfg.SSO != nil && (cfg.Identities == nil || cfg.Pending == nil || cfg.Gate == nil) {
 		return nil, errors.New("server: SSO needs Identities, Pending and Gate")
+	}
+	if cfg.Tokens != nil && cfg.SSO == nil {
+		return nil, errors.New("server: Tokens needs SSO, which is what links a key's owner to an account")
 	}
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = 12 * time.Hour
@@ -174,6 +185,7 @@ func New(cfg Config) (*Server, error) {
 		sessions: NewSessions(cfg.SessionTTL, cfg.CookieKey, epochs),
 		flows:    sso.NewFlows(),
 		notices:  newNotices(),
+		gates:    newGates(cfg.Gate),
 	}, nil
 }
 
@@ -187,7 +199,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
 	// whoami answers for the anonymous visitor too, so the UI can tell it is
 	// browsing anonymously and offer a sign-in rather than a locked door.
-	mux.HandleFunc("GET /api/whoami", s.authedOrAnon(s.handleWhoami))
+	mux.HandleFunc("GET /api/whoami", s.keyed(reading, s.handleWhoami))
 	// The public folders an anonymous visitor may browse without signing in.
 	// Reads the roster's `anonymous` levels; 404 without an Admin to read it.
 	mux.HandleFunc("GET /api/public", s.authedOrAnon(s.handlePublicFolders))
@@ -216,17 +228,18 @@ func (s *Server) Handler() http.Handler {
 	// File operations admit the anonymous visitor; the kernel then decides what
 	// that group-less account can actually touch (read anywhere world-readable,
 	// write/create/delete only where world-writable — i.e. the public folders).
-	mux.HandleFunc("GET /api/files/", s.authedOrAnon(s.handleGet))
-	mux.HandleFunc("PUT /api/files/", s.authedOrAnon(s.handlePut))
-	mux.HandleFunc("DELETE /api/files/", s.authedOrAnon(s.handleDelete))
-	mux.HandleFunc("POST /api/dirs/", s.authedOrAnon(s.handleMkdir))
-	mux.HandleFunc("POST /api/rename/", s.authedOrAnon(s.handleRename))
-	mux.HandleFunc("POST /api/move/", s.authedOrAnon(s.handleMove))
+	// They are also the routes a person's key reaches, and all of them.
+	mux.HandleFunc("GET /api/files/", s.keyed(reading, s.handleGet))
+	mux.HandleFunc("PUT /api/files/", s.keyed(writing, s.handlePut))
+	mux.HandleFunc("DELETE /api/files/", s.keyed(writing, s.handleDelete))
+	mux.HandleFunc("POST /api/dirs/", s.keyed(writing, s.handleMkdir))
+	mux.HandleFunc("POST /api/rename/", s.keyed(writing, s.handleRename))
+	mux.HandleFunc("POST /api/move/", s.keyed(writing, s.handleMove))
 	mux.HandleFunc("GET /api/mode/", s.authedOrAnon(s.handleModeInfo))
 	// Changing a mode is an ownership act, not a file op: kept to signed-in users
 	// so an anonymous visitor cannot re-permission a public folder's contents.
 	mux.HandleFunc("POST /api/mode/", s.authed(s.handleChmod))
-	mux.HandleFunc("GET /api/search/", s.authedOrAnon(s.handleSearch))
+	mux.HandleFunc("GET /api/search/", s.keyed(reading, s.handleSearch))
 
 	mux.HandleFunc("POST /api/shares", s.authed(s.handleShareCreate))
 	mux.HandleFunc("GET /api/shares", s.authed(s.handleShareList))
@@ -290,9 +303,10 @@ const userKey ctxKey = 0
 
 // userOf returns the authenticated user for a request.
 //
-// It reads only from the session. The user is never taken from a header, a query
-// parameter or the path: those are supplied by the caller, and every permission
-// decision downstream is made by running as whoever this says.
+// It reads only from the session, or from a key somebody else vouched for
+// (keyed). The user is never NAMED by a header, a query parameter or the path:
+// those are supplied by the caller, and every permission decision downstream is
+// made by running as whoever this says.
 func userOf(r *http.Request) string {
 	u, _ := r.Context().Value(userKey).(string)
 	return u
@@ -300,6 +314,9 @@ func userOf(r *http.Request) string {
 
 func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s.refuseKey(w, r) {
+			return
+		}
 		c, err := r.Cookie(CookieName)
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "not signed in")
@@ -326,6 +343,9 @@ func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 // session or this fixed account — never from a header, query or path.
 func (s *Server) authedOrAnon(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s.refuseKey(w, r) {
+			return
+		}
 		if c, err := r.Cookie(CookieName); err == nil {
 			if user, ok := s.sessions.Lookup(c.Value); ok {
 				next(w, r.WithContext(contextWithUser(r.Context(), user)))
@@ -387,7 +407,13 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWhoami(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"user": userOf(r), "anonymous": s.isAnon(r)})
+	out := map[string]any{"user": userOf(r), "anonymous": s.isAnon(r)}
+	if c, ok := r.Context().Value(callerKey).(token.Caller); ok {
+		// For a script to find out before it starts, rather than at the first file
+		// it tries to write.
+		out["key"] = map[string]bool{"read": c.Read, "write": c.Write}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // --- files ---

@@ -34,6 +34,7 @@ import (
 	"github.com/lesomnus/darak/internal/server"
 	"github.com/lesomnus/darak/internal/share"
 	"github.com/lesomnus/darak/internal/sso"
+	"github.com/lesomnus/darak/internal/token"
 	"github.com/lesomnus/darak/internal/uiproc"
 	"github.com/lesomnus/darak/internal/vfs"
 )
@@ -91,6 +92,10 @@ func realMain() error {
 		oidcPrevious   = flag.String("oidc-previous-issuer", "", "while changing issuers: `<provider>=<issuer URL>`, the issuer people were pinned under before and what -oidc-issuer calls it. Asks for the `identities` scope, and brings an account over only when the new issuer says its person is the one pinned; no address is trusted for it. Leave it out once everybody has signed in")
 		oidcForward    = flag.Bool("sso-forward-auth", false, "trust a reverse proxy (oauth2-proxy behind Traefik ForwardAuth) that authenticates and hands the verified id_token on the Authorization header; darak still verifies it. No client secret or redirect URL is used; -oidc-client-id is the audience the token must carry (the proxy's client id)")
 		ssoTrustEmail  = flag.Bool("sso-trust-email", false, "bind an EXISTING account to an SSO identity on first sign-in without operator approval, when a trusted-domain address derives that account's name. Removes the approval step for members the roster already has; new identities still go through approval. Requires -oidc-email-domains (refused without it)")
+		tokenRoster    = flag.String("token-roster", "", "the identity service's data plane over HTTP (lesomnus/roster, server.http — not roster.yaml), whose keys people may use on the file routes instead of a password. Needs -oidc-issuer to be that service's issuer. Empty takes no keys")
+		tokenKeyFile   = flag.String("token-roster-key-file", "", "file holding this server's own key at -token-roster")
+		tokenTenant    = flag.String("token-roster-tenant", "", "whose people these are at -token-roster, by alias")
+		tokenGroup     = flag.String("token-roster-group", "", "the group there that holds /darak.FileService/Read and /Write, by alias; somebody who signs in with the company account is put in it, so that they can make a key. Empty leaves that to whoever runs the service")
 		identitiesFile = flag.String("identities", "/var/lib/darak/identities.json", "where approved identity mappings are kept; must NOT be on the data volume")
 		pendingFile    = flag.String("identity-requests", "/var/lib/darak/identity-requests.json", "where unapproved sign-in requests are queued")
 		journalFile    = flag.String("identity-journal", "/var/lib/darak/identity-journal.jsonl", "append-only record of every mapping change; empty disables it")
@@ -330,6 +335,24 @@ func realMain() error {
 		}
 	}
 
+	// Left nil as an interface and not as a nil *token.Checker in one, which
+	// would read as configured.
+	var tokens server.Tokens
+	if *tokenRoster != "" {
+		if ssoProvider == nil {
+			return errors.New("-token-roster requires -oidc-issuer: signing in is what links a key's owner to an account")
+		}
+		key, err := sso.ReadSecret(*tokenKeyFile)
+		if err != nil {
+			return fmt.Errorf("-token-roster-key-file: %w", err)
+		}
+		if tokens, err = token.New(token.Config{
+			Roster: *tokenRoster, Key: key, Tenant: *tokenTenant, Group: *tokenGroup,
+		}); err != nil {
+			return err
+		}
+	}
+
 	fs := &vfs.FS{Pool: pool}
 	if adm != nil {
 		// A reader group is a read-only mount of the team's folder inside the
@@ -342,10 +365,11 @@ func realMain() error {
 		fs.Shares = adm.ShareRoots
 	}
 	if acts != nil {
-		fs.Record = func(user, action, p, to string) {
+		fs.Record = func(ctx context.Context, user, action, p, to string) {
 			e := activity.Event{
 				User: user, Action: activity.Action(action),
 				Path: p, To: to, Source: activity.SourceWeb,
+				Key: server.KeyOf(ctx),
 			}
 			// A failure to write the note must not fail the operation that
 			// already succeeded -- so it is logged, loudly, and dropped.
@@ -358,6 +382,7 @@ func realMain() error {
 	srv, err := server.New(server.Config{
 		FS:               fs,
 		Activity:         acts,
+		Tokens:           tokens,
 		Shares:           shares,
 		Admin:            adm,
 		UI:               web,
