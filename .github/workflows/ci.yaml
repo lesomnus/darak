@@ -53,14 +53,48 @@ jobs:
           npm test
           npm run build
 
+  # Two jobs, `image` and `push`, because permissions are given to a job and
+  # not to a step: whatever runs in the job can reach its token, whether or not
+  # the step that needed it runs. `image` runs the tests -- a pull request's,
+  # which is code nobody has merged, and a Renovate branch is one -- so it may
+  # read and nothing else. `push` builds the image again on `main` and is the
+  # only job here that can write to the registry or sign as this workflow.
   image:
     runs-on: ubuntu-latest
     needs: web
 
-    # GITHUB_TOKEN needs `packages: write` to push to GHCR, and nothing else.
     permissions:
       contents: read
-      packages: write
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+
+      # The cache is named per target, and only the targets that have something
+      # to cache get one.
+      - name: Test
+        uses: docker/bake-action@v7
+        with:
+          source: .
+          files: docker-bake.hcl
+          targets: test,integration
+          set: |
+            test.cache-from=type=gha,scope=test
+            test.cache-to=type=gha,scope=test,mode=max
+            integration.cache-from=type=gha,scope=integration
+            integration.cache-to=type=gha,scope=integration,mode=max
+
+  # Only from main. The registry holds what is deployable, and a branch that
+  # has not been merged is not that.
+  push:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    needs: image
+
+    permissions:
+      contents: read
+      packages: write # to push to ghcr.io/lesomnus/darak, and the SBOM beside it
+      id-token: write # to sign the SBOM, keyless, as this workflow on this ref
 
     # The digest of what was just pushed. It is what bake reported, not what the
     # tag resolves to now -- asking the registry again would answer "whatever
@@ -78,35 +112,17 @@ jobs:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
 
-      # The cache is named per target, and only the targets that have something
-      # to cache get one. `app` is the image assembly -- apt plus three COPYs of
-      # binaries the other targets already compiled -- so a cache there would be
-      # a round trip for layers that are about to be pushed anyway.
-      - name: Test
-        uses: docker/bake-action@v7
-        with:
-          source: .
-          files: docker-bake.hcl
-          targets: test,integration
-          set: |
-            test.cache-from=type=gha,scope=test
-            test.cache-to=type=gha,scope=test,mode=max
-            integration.cache-from=type=gha,scope=integration
-            integration.cache-to=type=gha,scope=integration,mode=max
-
-      # Only from main. The registry holds what is deployable, and a branch
-      # that has not been merged is not that.
-      - name: Log in to GHCR
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-        uses: docker/login-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # `app` is apt plus three COPYs of binaries the stages before it compile.
+      # The Go build stage is the one `test` already cached; the image's own
+      # layers are about to be pushed, so they get no cache of their own.
       - name: Push
         id: push
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: docker/bake-action@v7
         with:
           source: .
@@ -114,10 +130,9 @@ jobs:
           targets: app
           push: true
           set: |
-            app.cache-from=type=gha,scope=app
+            app.cache-from=type=gha,scope=test
 
       - name: Summary
-        if: steps.push.outcome == 'success'
         run: |
           {
             echo "| | |"
@@ -126,3 +141,19 @@ jobs:
             echo "| digest | \`${{ fromJSON(steps.push.outputs.metadata)['app']['containerimage.digest'] }}\` |"
             echo "| revision | \`${{ github.sha }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # After `Summary`, so that a Sigstore outage failing this step still
+      # leaves the digest said.
+      #
+      # The scan of the pushed image finds the Debian packages and the Go
+      # modules of darak, darak-helper and usersync (the binaries carry their
+      # module lists). It cannot find the interface's npm packages: Vite bundles
+      # them into a few files under /usr/share/darak/ui, so `web`'s lockfile is
+      # scanned beside it -- its runtime packages, not the build's tools. The
+      # binaries carry no license files; the module proxy has them.
+      - name: SBOM
+        uses: lesomnus/sbom-attach@08dc096ad211b6ea69f0c98fc315f091db58947e # v1.0.0
+        with:
+          metadata: ${{ steps.push.outputs.metadata }}
+          source: web
+          go-remote-licenses: "true"
