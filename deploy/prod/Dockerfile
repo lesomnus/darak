@@ -141,7 +141,7 @@ RUN ( [ -f /etc/apt/sources.list.d/debian.sources ] \
 		|| sed -i 's/ main$/ main contrib/' /etc/apt/sources.list ) \
 	&& apt-get update -qq \
 	&& DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-		samba samba-common-bin winbind acl attr ca-certificates tzdata curl zfsutils-linux \
+		samba samba-common-bin winbind acl attr ca-certificates tzdata zfsutils-linux \
 	&& rm -rf /var/lib/apt/lists/* \
 	# Debian's samba package ships an /etc/samba/smb.conf with [homes],
 	# [printers] and [print$] already in it. The entrypoint seeds its own global
@@ -164,7 +164,7 @@ RUN chmod 0755 /usr/local/bin/darak /usr/local/bin/darak-helper \
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-	CMD curl -fsS -o /dev/null -k "${DARAK_HEALTH_URL:-http://localhost:8080/}"
+	CMD ["/usr/local/bin/darak", "healthcheck"]
 
 # Unprivileged by default, so that running the image with nothing said serves
 # the interface and nothing else (`darak ui`). The API server needs root to

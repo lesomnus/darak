@@ -41,8 +41,13 @@ import (
 
 func main() {
 	run := realMain
-	if len(os.Args) > 1 && os.Args[1] == "ui" {
-		run = func() error { return runUI(os.Args[2:]) }
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "ui":
+			run = func() error { return runUI(os.Args[2:]) }
+		case "healthcheck":
+			run = func() error { return healthcheck(os.Getenv("DARAK_HEALTH_URL")) }
+		}
 	}
 	if err := run(); err != nil {
 		slog.Error("darak", "err", err)
