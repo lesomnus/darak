@@ -29,3 +29,14 @@ func TestHealthcheck(t *testing.T) {
 		}
 	}
 }
+
+func TestHealthcheckIncompleteResponse(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		_, _ = w.Write([]byte("short"))
+	}))
+	defer s.Close()
+	if err := healthcheck(s.URL); err == nil {
+		t.Fatal("incomplete HTTP response passed the health check")
+	}
+}
