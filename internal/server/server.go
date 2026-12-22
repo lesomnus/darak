@@ -57,37 +57,20 @@ type Config struct {
 	// route a 404 and the login page draw no button — the password path is the
 	// one that is always there.
 	SSO *sso.Provider
-	// SSOForwardAuth switches the sign-in entry from darak's own code flow to a
-	// trusted reverse proxy: the button leads to /api/sso/forward, where the
-	// proxy has already authenticated the person and left the verified id_token
-	// on the Authorization header. darak still verifies that token (SSO.Assert);
-	// the proxy decides WHO, darak decides whether the token is genuine and
-	// whether the account may sign in. The code-flow routes stop being used.
-	SSOForwardAuth bool
-	// Identities translates what the provider asserts into an account name, and
-	// Pending holds the identities waiting for an operator to decide about.
-	// Both are required when SSO is set, and neither grants anything: what an
-	// account may do is still decided by the filesystem, and whether it may sign
-	// in at all is decided by Gate.
-	Identities *identity.Store
-	Pending    *identity.Queue
-	// Journal records every change to the mapping. Optional; without it the
-	// approvals still work and the history is simply not kept.
+	// Ledger says whose an account is where the roster declares it
+	// (`sso_subject`). Required when SSO is set: a sign-in to such an account
+	// has to be that person as well as come through an address naming it.
+	Ledger Ledger
+	// Logins keeps who last signed in to each account with the company account,
+	// which is what a key — which says only whose it is — is matched to an
+	// account by. Required when SSO is set. It decides nothing.
+	Logins *identity.Logins
+	// Journal records who started signing in to which account. Optional.
 	Journal *identity.Journal
 	// Gate answers whether an account may open a session. Required when SSO is
 	// set: the provider says who somebody is and knows nothing about whether
 	// this server still has an account for them.
 	Gate AccountGate
-
-	// TrustEmail, when true, binds an existing account to an SSO identity on the
-	// first sign-in WITHOUT an operator approval, whenever a trusted-domain
-	// address the token carries derives that account's name and the account
-	// exists. It removes the rubber-stamp step for members the roster already
-	// has, leaving only genuinely new identities for approval. It
-	// is only sound with a domain allow-list (the provider filters addresses to
-	// it), so a deployment that sets this MUST also set the accepted domains;
-	// main refuses the combination otherwise.
-	TrustEmail bool
 
 	// Tokens lets a person's key for this server stand in for their session on
 	// the file routes. Nil takes none, and an Authorization header is ignored as
@@ -168,11 +151,11 @@ func New(cfg Config) (*Server, error) {
 	if cfg.FS == nil || cfg.Auth == nil {
 		return nil, errors.New("server: FS and Auth are required")
 	}
-	// Half a sign-on configuration is worse than none: a provider with no way to
-	// resolve what it asserts would authenticate people into nothing, and one
-	// with no gate would let an approval outlive the account it points at.
-	if cfg.SSO != nil && (cfg.Identities == nil || cfg.Pending == nil || cfg.Gate == nil) {
-		return nil, errors.New("server: SSO needs Identities, Pending and Gate")
+	// Half a sign-on configuration is worse than none: with no ledger a roster
+	// that names an account's person would go unread, with no record a key
+	// could not be matched, and with no gate a sign-in would outlive the account.
+	if cfg.SSO != nil && (cfg.Ledger == nil || cfg.Logins == nil || cfg.Gate == nil) {
+		return nil, errors.New("server: SSO needs Ledger, Logins and Gate")
 	}
 	if cfg.Tokens != nil && cfg.SSO == nil {
 		return nil, errors.New("server: Tokens needs SSO, which is what links a key's owner to an account")
@@ -231,7 +214,6 @@ func (s *Server) Handler() http.Handler {
 	// like a build without it.
 	mux.HandleFunc("GET /api/sso/login", s.handleSSOLogin)
 	mux.HandleFunc("GET /api/sso/callback", s.handleSSOCallback)
-	mux.HandleFunc("GET /api/sso/forward", s.handleSSOForward)
 	mux.HandleFunc("GET /api/sso/notice", s.handleSSONotice)
 
 	// Not behind authed(): the login page carries the mark too, and it is drawn
@@ -294,8 +276,6 @@ func (s *Server) Handler() http.Handler {
 	// which is the boundary internal/admin/ops.go draws.
 	mux.HandleFunc("GET /api/admin/identities", s.authed(s.adminOnly(s.ssoOnly(s.handleIdentityList))))
 	mux.HandleFunc("GET /api/admin/identities/journal", s.authed(s.adminOnly(s.ssoOnly(s.handleIdentityJournal))))
-	mux.HandleFunc("POST /api/admin/identities", s.authed(s.adminOnly(s.ssoOnly(s.handleIdentityApprove))))
-	mux.HandleFunc("DELETE /api/admin/identities/pending", s.authed(s.adminOnly(s.ssoOnly(s.handleIdentityDiscard))))
 	mux.HandleFunc("DELETE /api/admin/identities/", s.authed(s.adminOnly(s.ssoOnly(s.handleIdentityForget))))
 
 	// Team ownership is a separate axis from the admin group: an owner may

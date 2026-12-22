@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -14,14 +15,36 @@ import (
 	"github.com/lesomnus/darak/internal/sso"
 )
 
-// ssoServer builds just enough Server to exercise the resolution order. The
-// file paths, the pool and the authenticator play no part in it: what an SSO
-// sign-in decides is a NAME, and everything downstream of that is the same code
-// a password sign-in reaches.
-func ssoServer(t *testing.T) *Server {
+// ledgerOf is a roster that declares whose some accounts are, and can fail.
+type ledgerOf struct {
+	mu       sync.Mutex
+	subjects map[string]string
+	err      error
+}
+
+func (l *ledgerOf) Subject(_ context.Context, account string) (string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.err != nil {
+		return "", l.err
+	}
+	return l.subjects[account], nil
+}
+
+// ssoServer builds just enough Server to exercise which account a sign-in is.
+// The file paths, the pool and the authenticator play no part in it: what an
+// SSO sign-in decides is a NAME, and everything downstream of that is the same
+// code a password sign-in reaches. accounts are the ones the system knows, and
+// declared what the roster says of whose some are.
+func ssoServer(t *testing.T, accounts map[string]bool, declared map[string]string) *Server {
 	t.Helper()
 	return &Server{
-		cfg:      Config{Identities: identity.NewStore(), Pending: identity.NewQueue()},
+		cfg: Config{
+			Gate:    gate(accounts),
+			Ledger:  &ledgerOf{subjects: declared},
+			Logins:  identity.NewLogins(),
+			Journal: nil,
+		},
 		sessions: NewSessions(time.Hour, nil, nil),
 		flows:    sso.NewFlows(),
 		notices:  newNotices(),
@@ -29,157 +52,115 @@ func ssoServer(t *testing.T) *Server {
 }
 
 func ident(subject string, emails ...string) *sso.Identity {
-	return &sso.Identity{Issuer: "https://idp", Subject: subject, Name: "Somebody", Emails: emails}
+	return &sso.Identity{Issuer: "https://idp", Subject: subject, Emails: emails}
 }
 
-// An approved address is trusted exactly once — to learn which directory object
-// it belongs to. After that the object is what authenticates.
-func TestResolveIdentityPinsOnFirstUse(t *testing.T) {
-	s := ssoServer(t)
-	if _, err := s.cfg.Identities.Approve("alice", "", "", []string{"alice@example.com"}, "admin", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := s.resolveIdentity(context.Background(), ident("object-1", "alice@example.com"))
-	if err != nil || got != "alice" {
-		t.Fatalf("resolveIdentity = %q, %v; want alice", got, err)
-	}
-	if account, ok := s.cfg.Identities.BySubject("https://idp", "object-1"); !ok || account != "alice" {
-		t.Errorf("the subject was not pinned: %q, %v", account, ok)
-	}
-}
-
-// The case an address-only scheme cannot survive: somebody leaves, their
-// address is reassigned a year later, and the new holder signs in. A new object
-// against a pinned one resolves to nobody, and is reported.
-func TestResolveIdentityRefusesAReassignedAddress(t *testing.T) {
-	s := ssoServer(t)
-	if _, err := s.cfg.Identities.Approve("alice", "https://idp", "object-1",
-		[]string{"alice@example.com"}, "admin", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := s.resolveIdentity(context.Background(), ident("object-2", "alice@example.com"))
+func resolve(t *testing.T, s *Server, id *sso.Identity) resolution {
+	t.Helper()
+	res, err := s.resolveIdentity(t.Context(), id)
 	if err != nil {
-		t.Fatalf("resolveIdentity: %v", err)
-	}
-	if got != "" {
-		t.Fatalf("resolveIdentity = %q; want nobody", got)
-	}
-}
-
-// Once the subject is pinned, the address is decoration: a rename or a domain
-// change must not lock somebody out.
-func TestResolveIdentityFindsAPinnedSubjectWithAnUnknownAddress(t *testing.T) {
-	s := ssoServer(t)
-	if _, err := s.cfg.Identities.Approve("alice", "https://idp", "object-1",
-		[]string{"old@example.com"}, "admin", time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	return res
+}
 
-	got, err := s.resolveIdentity(context.Background(), ident("object-1", "new@example.com"))
-	if err != nil || got != "alice" {
-		t.Fatalf("resolveIdentity = %q, %v; want alice", got, err)
+// The name in the address is the account, when the system knows one by it.
+func TestResolveIdentityByName(t *testing.T) {
+	s := ssoServer(t, map[string]bool{"alice": true, "first.last": true}, nil)
+	if res := resolve(t, s, ident("s-a", "alice@example.com")); res != (resolution{account: "alice"}) {
+		t.Errorf("alice: %+v", res)
 	}
-	// The new address is attached rather than queued: the subject already proved
-	// who they are, so an approval for it would be a chore, not a decision.
-	if account, ok := s.cfg.Identities.ByEmail("new@example.com"); !ok || account != "alice" {
-		t.Errorf("the new address was not recorded: %q, %v", account, ok)
+	if res := resolve(t, s, ident("s-f", "first.last@example.com")); res.account != "first.last" {
+		t.Errorf("first.last: %+v", res)
+	}
+	// Anybody with the address: the roster says nothing of whose alice is.
+	if res := resolve(t, s, ident("s-somebody-else", "alice@example.com")); res.account != "alice" {
+		t.Errorf("another subject with alice's address: %+v", res)
 	}
 }
 
-func TestResolveIdentityReturnsNobodyForAnUnknownIdentity(t *testing.T) {
-	s := ssoServer(t)
-	got, err := s.resolveIdentity(context.Background(), ident("object-9", "stranger@example.com"))
-	if err != nil || got != "" {
-		t.Fatalf("resolveIdentity = %q, %v; want nobody", got, err)
-	}
-}
-
-// The deployment changed its issuer. Everybody is pinned under the one before
-// and carries an address that is already theirs, which is what a reassigned one
-// looks like -- so it is who the new issuer says they were that brings them over,
-// and nobody else.
-func TestResolveIdentityBringsOverWhoeverWasPinnedBefore(t *testing.T) {
-	const before = "https://before"
-	was := func(subjects ...string) (out []identity.Pin) {
-		for _, v := range subjects {
-			out = append(out, identity.Pin{Issuer: before, Subject: v})
-		}
-		return out
-	}
-	for name, tc := range map[string]struct {
-		subject, email string
-		was            []identity.Pin
-		want           string
-	}{
-		"the person it was":                      {"new-alice", "alice@example.com", was("old-alice"), "alice"},
-		"and their address changed":              {"new-alice", "kim@example.com", was("old-alice"), "alice"},
-		"somebody holding their address now":     {"new-carol", "alice@example.com", was("old-carol"), ""},
-		"nobody says who they were":              {"new-alice", "alice@example.com", nil, ""},
-		"two people before, one now":             {"new-alice", "alice@example.com", was("old-alice", "old-bob"), ""},
-		"one of two accounts there is known":     {"new-alice", "alice@example.com", was("old-alice", "old-spare"), "alice"},
-		"never signed in before, as ever was":    {"new-dave", "dave@example.com", was("old-dave"), "dave"},
-		"the account is another person's by now": {"new-mallory", "bob@example.com", was("old-bob"), ""},
+// Nobody is made an account, and nobody is queued.
+func TestResolveIdentityWithNoAccountIsNobody(t *testing.T) {
+	s := ssoServer(t, map[string]bool{"alice": true}, nil)
+	for _, id := range []*sso.Identity{
+		ident("s", "stranger@example.com"),
+		ident("s", "a+tag@example.com"),
 	} {
-		t.Run(name, func(t *testing.T) {
-			s := ssoServer(t)
-			s.cfg.TrustEmail = true
-			s.cfg.Gate = gate(map[string]bool{"alice": true, "bob": true, "dave": true})
-			for _, v := range []string{"alice", "bob"} {
-				if _, err := s.cfg.Identities.Approve(v, before, "old-"+v, []string{v + "@example.com"}, "admin", time.Now()); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if _, err := s.cfg.Identities.Link(identity.Pin{Issuer: before, Subject: "old-bob"}, "https://idp", "new-bob", time.Now()); err != nil {
-				t.Fatal(err)
-			}
-
-			id := ident(tc.subject, tc.email)
-			id.Was = tc.was
-			got, err := s.resolveIdentity(context.Background(), id)
-			if err != nil || got != tc.want {
-				t.Fatalf("resolveIdentity = %q, %v; want %q", got, err, tc.want)
-			}
-			account, ok := s.cfg.Identities.BySubject("https://idp", tc.subject)
-			if ok != (tc.want != "") || account != tc.want {
-				t.Errorf("the new subject answers for %q, %v", account, ok)
-			}
-			if tc.want == "" {
-				return
-			}
-
-			// From the next sign-in on it is the new subject alone, so the flag
-			// comes out and nobody notices.
-			again, err := s.resolveIdentity(context.Background(), ident(tc.subject, tc.email))
-			if err != nil || again != tc.want {
-				t.Errorf("the next sign-in = %q, %v; want %q", again, err, tc.want)
-			}
-		})
+		if res := resolve(t, s, id); res.account != "" || !res.nobody {
+			t.Errorf("%v: %+v", id.Emails, res)
+		}
 	}
 }
 
-// Recording a request must grant nothing. The two stores are separate types
-// with no shared lookup path precisely so this cannot become access by way of a
-// missing condition.
-func TestQueuedRequestGrantsNothing(t *testing.T) {
-	s := ssoServer(t)
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/api/sso/callback", nil)
+// Where the roster declares whose an account is, both have to be right: the
+// subject, and an address naming the account.
+func TestResolveIdentityNeedsTheNameAndTheDeclaredSubject(t *testing.T) {
+	s := ssoServer(t, map[string]bool{"alice": true, "bob": true}, map[string]string{"alice": "s-alice"})
+	if res := resolve(t, s, ident("s-alice", "alice@example.com")); res != (resolution{account: "alice", declared: true}) {
+		t.Errorf("the declared person, by her address: %+v", res)
+	}
+	if res := resolve(t, s, ident("s-new-hire", "alice@example.com")); res.account != "" || res.nobody {
+		t.Errorf("somebody else with alice's address: %+v", res)
+	}
+	// The subject alone opens nothing: no address names alice.
+	if res := resolve(t, s, ident("s-alice", "alice.old@example.com")); res.account != "" || !res.nobody {
+		t.Errorf("the declared person with an address that names no account: %+v", res)
+	}
+	// A declaration ties an account to a person, not a person to an account.
+	if res := resolve(t, s, ident("s-alice", "bob@example.com")); res != (resolution{account: "bob"}) {
+		t.Errorf("alice's subject with bob's address: %+v", res)
+	}
+}
 
-	s.queueIdentity(w, r, ident("object-9", "stranger@example.com"))
+// Two addresses naming two accounts are not chosen between.
+func TestResolveIdentityRefusesTwoAccounts(t *testing.T) {
+	s := ssoServer(t, map[string]bool{"alice": true, "bob": true}, nil)
+	if res := resolve(t, s, ident("s", "alice@example.com", "bob@example.com")); res.account != "" || res.nobody {
+		t.Errorf("%+v", res)
+	}
+	// One account named twice is one account.
+	if res := resolve(t, s, ident("s", "alice@example.com", "Alice@example.com", "nobody@example.com")); res.account != "alice" {
+		t.Errorf("%+v", res)
+	}
+}
 
-	if s.cfg.Pending.Len() != 1 {
-		t.Fatalf("pending = %d; want the request recorded", s.cfg.Pending.Len())
+// A roster that cannot be read is not a roster that declares nothing.
+func TestResolveIdentityFailsWhenTheRosterCannotBeRead(t *testing.T) {
+	s := ssoServer(t, map[string]bool{"alice": true}, nil)
+	s.cfg.Ledger = &ledgerOf{err: errors.New("roster does not load")}
+	if res, err := s.resolveIdentity(t.Context(), ident("s", "alice@example.com")); err == nil {
+		t.Errorf("resolved %+v with no roster", res)
 	}
-	if _, ok := s.cfg.Identities.ByEmail("stranger@example.com"); ok {
-		t.Error("a queued request answered as an approved mapping")
+}
+
+// A different subject signing in to an account is journalled as such: it is
+// also what a reassigned address looks like.
+func TestATakeoverIsJournalled(t *testing.T) {
+	s := ssoServer(t, map[string]bool{"alice": true}, nil)
+	j, err := identity.NewJournal(t.TempDir() + "/journal.jsonl")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := w.Result().Cookies(); len(got) != 0 {
-		t.Errorf("a session cookie was issued for an unapproved identity: %v", got)
+	s.cfg.Journal = j
+	sign := func(subject string) {
+		t.Helper()
+		id := ident(subject, "alice@example.com")
+		res := resolve(t, s, id)
+		rec, err := s.cfg.Logins.Record(res.account, id.Issuer, id.Subject, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.recorded(res, id, rec)
 	}
-	if code := w.Result().StatusCode; code != http.StatusSeeOther {
-		t.Errorf("status = %d; want a redirect to the notice", code)
+	sign("s-old")
+	sign("s-old")
+	sign("s-new")
+	got, err := j.Tail(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Subject != "s-new" || got[0].Was != "s-old" || got[1].Subject != "s-old" || got[1].Was != "" {
+		t.Errorf("journal = %+v", got)
 	}
 }
 
@@ -187,10 +168,10 @@ func TestQueuedRequestGrantsNothing(t *testing.T) {
 // text an attacker can choose and have this server render on the page that asks
 // for a password.
 func TestNoticeIsSingleUse(t *testing.T) {
-	s := ssoServer(t)
+	s := ssoServer(t, nil, nil)
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/sso/callback", nil)
-	s.notice(w, r, notice{Kind: "pending", Message: "대기 중", Address: "a@example.com"})
+	s.notice(w, r, notice{Kind: "unknown", Message: "계정이 없습니다", Address: "a@example.com"})
 
 	loc, err := w.Result().Location()
 	if err != nil {
@@ -211,7 +192,7 @@ func TestNoticeIsSingleUse(t *testing.T) {
 		return body
 	}
 
-	if got := read(); got["kind"] != "pending" || got["address"] != "a@example.com" {
+	if got := read(); got["kind"] != "unknown" || got["address"] != "a@example.com" {
 		t.Fatalf("first read = %v", got)
 	}
 	if got := read(); got["kind"] != "" {
@@ -222,7 +203,7 @@ func TestNoticeIsSingleUse(t *testing.T) {
 // A deployment without a provider must look like a build without one.
 func TestSSORoutesAre404WithoutAProvider(t *testing.T) {
 	h := newHarness(t, fakeAuth{ok: true})
-	for _, path := range []string{"/api/sso/login", "/api/sso/callback", "/api/admin/identities"} {
+	for _, path := range []string{"/api/sso/login", "/api/sso/callback", "/api/sso/forward", "/api/admin/identities"} {
 		w := httptest.NewRecorder()
 		h.srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
 		if w.Code != http.StatusNotFound && w.Code != http.StatusUnauthorized {
@@ -230,10 +211,6 @@ func TestSSORoutesAre404WithoutAProvider(t *testing.T) {
 		}
 	}
 }
-
-// --- auto-provisioning ---
-
-// --- trust-email (auto-bind an existing account from a trusted address) ---
 
 // accountFromEmail takes the local part only when it is already a valid account
 // name, lowercased; anything else derives nothing.
@@ -254,72 +231,6 @@ func TestAccountFromEmail(t *testing.T) {
 		if got != tt.want || ok != tt.ok {
 			t.Errorf("accountFromEmail(%q) = %q,%v; want %q,%v", tt.in, got, ok, tt.want, tt.ok)
 		}
-	}
-}
-
-// Flag on: a trusted address whose local part names an existing account binds it
-// on the spot, pinning the subject, with no approval queue.
-func TestTrustEmailBindsExistingAccount(t *testing.T) {
-	s := ssoServer(t)
-	s.cfg.TrustEmail = true
-	s.cfg.Gate = gate(map[string]bool{"alice": true})
-
-	got, err := s.resolveIdentity(context.Background(), ident("object-1", "alice@example.com"))
-	if err != nil || got != "alice" {
-		t.Fatalf("resolveIdentity = %q, %v; want alice", got, err)
-	}
-	if account, ok := s.cfg.Identities.BySubject("https://idp", "object-1"); !ok || account != "alice" {
-		t.Errorf("the subject was not pinned: %q, %v", account, ok)
-	}
-}
-
-// Flag off (default): the same identity gets no shortcut — with nothing else to
-// resolve it, it falls through to nobody, exactly as before.
-func TestTrustEmailOffKeepsApproval(t *testing.T) {
-	s := ssoServer(t)
-	s.cfg.Gate = gate(map[string]bool{"alice": true}) // account exists, flag is off
-
-	got, err := s.resolveIdentity(context.Background(), ident("object-1", "alice@example.com"))
-	if err != nil || got != "" {
-		t.Fatalf("resolveIdentity = %q, %v; want nobody (approval still required)", got, err)
-	}
-	if _, ok := s.cfg.Identities.BySubject("https://idp", "object-1"); ok {
-		t.Error("nothing should have been pinned with the flag off")
-	}
-}
-
-// Flag on but the derived account does not exist: no binding, falls through
-// (here to nobody, since provisioning is not configured) so a genuinely new
-// person still goes the normal route.
-func TestTrustEmailUnknownAccountFallsThrough(t *testing.T) {
-	s := ssoServer(t)
-	s.cfg.TrustEmail = true
-	s.cfg.Gate = gate(map[string]bool{"alice": true})
-
-	got, err := s.resolveIdentity(context.Background(), ident("object-9", "stranger@example.com"))
-	if err != nil || got != "" {
-		t.Fatalf("resolveIdentity = %q, %v; want nobody", got, err)
-	}
-}
-
-// Flag on, but the account the address names is already pinned to a DIFFERENT
-// subject: the reassigned-address case. Refused, nothing bound.
-func TestTrustEmailRefusesAReassignedAddress(t *testing.T) {
-	s := ssoServer(t)
-	s.cfg.TrustEmail = true
-	s.cfg.Gate = gate(map[string]bool{"alice": true})
-	// alice is bound to object-1 with no email on the mapping — so step 2 does
-	// not catch it and the trust-email step is the one that must refuse.
-	if _, err := s.cfg.Identities.Approve("alice", "https://idp", "object-1", nil, "admin", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := s.resolveIdentity(context.Background(), ident("object-2", "alice@example.com"))
-	if err != nil {
-		t.Fatalf("resolveIdentity: %v", err)
-	}
-	if got != "" {
-		t.Fatalf("resolveIdentity = %q; want nobody — the address was reassigned", got)
 	}
 }
 
@@ -369,7 +280,7 @@ func (g *gateOf) MaySignIn(_ context.Context, user string) (auth.Verdict, error)
 // A callback with no flow cookie, a stale one, or a forged state must not be
 // distinguishable from each other, and none of them may produce a session.
 func TestCallbackWithoutAFlowIssuesNoSession(t *testing.T) {
-	s := ssoServer(t)
+	s := ssoServer(t, nil, nil)
 	s.cfg.SSO = &sso.Provider{}
 
 	for name, cookie := range map[string]string{

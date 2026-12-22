@@ -389,3 +389,20 @@ func TestThereIsNoPageAboutKeysWithoutAKeyring(t *testing.T) {
 		t.Errorf("branding = %s", rec.Body)
 	}
 }
+
+// An account's keys are its person's, and where the roster names somebody else
+// than whoever last signed in, there is nobody's to show or end.
+func TestKeysOfAnAccountTheRosterGivesToSomebodyElse(t *testing.T) {
+	h, _, _, s := ringHarness(t)
+	alice := h.login("alice")
+	if code, _, body := h.said("GET", "/api/keys", "", alice); code != http.StatusOK || body["linked"] != true {
+		t.Fatalf("before = %d %v", code, body)
+	}
+	s.cfg.Ledger = &ledgerOf{subjects: map[string]string{"alice": "p-somebody-else"}}
+	if code, _, body := h.said("GET", "/api/keys", "", alice); code != http.StatusOK || body["linked"] != false {
+		t.Errorf("after = %d %v", code, body)
+	}
+	if code, c, _ := h.said("DELETE", "/api/keys/k-all", "", alice); code != http.StatusNotFound || c != "none" {
+		t.Errorf("ending her old key = %d %s", code, c)
+	}
+}

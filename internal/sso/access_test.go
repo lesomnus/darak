@@ -31,7 +31,7 @@ func (i *issuer) access(t *testing.T, change map[string]any) string {
 
 func (i *issuer) provider(t *testing.T) *Provider {
 	t.Helper()
-	p, err := New(Config{Issuer: i.URL, ClientID: "client", RedirectURL: "https://darak.example.com/api/sso/callback"})
+	p, err := New(Config{Issuer: i.URL, ClientID: "client", RedirectURL: "https://darak.example.com/api/sso/callback", Domains: []string{"example.com"}})
 	if err != nil {
 		t.Fatal(err)
 	}

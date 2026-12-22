@@ -10,13 +10,14 @@ func config() Config {
 		Issuer:      "https://login.microsoftonline.com/tenant-id/v2.0",
 		ClientID:    "client",
 		RedirectURL: "https://darak.example.com/api/sso/callback",
+		Domains:     []string{"example.com"},
 	}
 }
 
 // The check that makes an address mean anything. A /common issuer verifies
 // tokens from every directory in the world, each asserting whatever address its
 // own tenant put in it.
-func TestNewRefusesAMultiTenantIssuerWithNoTenant(t *testing.T) {
+func TestNewRefusesAMultiTenantIssuer(t *testing.T) {
 	for _, iss := range []string{
 		"https://login.microsoftonline.com/common/v2.0",
 		"https://login.microsoftonline.com/organizations/v2.0",
@@ -25,21 +26,35 @@ func TestNewRefusesAMultiTenantIssuerWithNoTenant(t *testing.T) {
 		cfg := config()
 		cfg.Issuer = iss
 		if _, err := New(cfg); err == nil {
-			t.Errorf("New(%q) succeeded with no tenant pinned", iss)
-		}
-
-		cfg.Tenant = "tenant-id"
-		if _, err := New(cfg); err != nil {
-			t.Errorf("New(%q) with a tenant: %v", iss, err)
+			t.Errorf("New(%q) succeeded", iss)
 		}
 	}
 }
 
-// A single-tenant issuer already pins the directory — the issuer check does it —
-// so requiring the claim there would be a second copy of the same fact.
-func TestNewAcceptsASingleTenantIssuerWithoutTenant(t *testing.T) {
+// A single-tenant issuer pins the directory: the issuer check does it.
+func TestNewAcceptsASingleTenantIssuer(t *testing.T) {
 	if _, err := New(config()); err != nil {
 		t.Fatalf("New: %v", err)
+	}
+}
+
+// An address names the account it signs in to, so one from a domain nobody
+// here controls must not be read — and with no list, every domain would be.
+func TestNewRefusesNoDomains(t *testing.T) {
+	for _, d := range [][]string{nil, {}, {"", " ", "@"}} {
+		cfg := config()
+		cfg.Domains = d
+		if _, err := New(cfg); err == nil {
+			t.Errorf("New with domains %q succeeded", d)
+		}
+	}
+}
+
+func TestNewRefusesNoRedirect(t *testing.T) {
+	cfg := config()
+	cfg.RedirectURL = ""
+	if _, err := New(cfg); err == nil {
+		t.Fatal("New with no redirect URL succeeded")
 	}
 }
 

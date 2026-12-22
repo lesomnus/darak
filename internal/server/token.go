@@ -99,12 +99,27 @@ func (s *Server) admit(need access, unknown string, next http.HandlerFunc) func(
 			return
 		}
 
-		// Their person signs in through the issuer whose `sub` this is, which is
-		// what their account was pinned to when they first did.
-		account, ok := s.cfg.Identities.BySubject(s.cfg.SSO.Issuer(), who.Person)
+		// Their person signs in through the issuer whose `sub` this is, and the
+		// account is the one they last signed in to with it. Where the roster
+		// declares whose that account is, it has to be them as well: a record
+		// from before the declaration does not outlive it.
+		account, ok := s.cfg.Logins.BySubject(s.cfg.SSO.Issuer(), who.Person)
 		if !ok {
 			slog.Info("a key of somebody with no account here", "person", who.Person, "key", who.Key, "app", who.App)
 			writeError(w, http.StatusForbidden, "no account here is linked to this key's owner yet; sign in to the web once with the company account")
+			return
+		}
+		declared, err := s.cfg.Ledger.Subject(r.Context(), account)
+		if err != nil {
+			if r.Context().Err() == nil {
+				slog.Warn("could not read whose an account is, for a key", "account", account, "err", err)
+			}
+			writeError(w, http.StatusServiceUnavailable, "the account cannot be checked right now; try again shortly")
+			return
+		}
+		if declared != "" && declared != who.Person {
+			slog.Warn("a key of somebody the roster does not name for the account", "account", account, "person", who.Person, "key", who.Key, "app", who.App)
+			writeError(w, http.StatusForbidden, "this key's owner is not who this account belongs to")
 			return
 		}
 		verdict, err := s.gates.ask(r.Context(), account)

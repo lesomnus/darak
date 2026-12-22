@@ -5,67 +5,37 @@ import (
 	"testing"
 )
 
-// Two file-backed stores over one path stand in for two replicas. An approval on
-// one must authenticate a sign-in on the other, and two approvals made against
+// Two file-backed stores over one path stand in for two replicas. A sign-in on
+// one must be what a key on the other is matched by, and two sign-ins on
 // different replicas must both survive rather than one clobbering the other.
-func TestMappingReplicasAgree(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "identities.json")
-	a, err := NewFileStore(path)
+func TestLoginReplicasAgree(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sso-logins.json")
+	a, _, err := OpenLogins(path, "", idp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := NewFileStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := a.Approve("alice", "https://idp", "obj-a", []string{"alice@example.com"}, "admin", now); err != nil {
-		t.Fatal(err)
-	}
-	// The sign-in path on replica B must see it.
-	if got, ok := b.BySubject("https://idp", "obj-a"); !ok || got != "alice" {
-		t.Fatalf("replica B does not see alice's approval: %q, %v", got, ok)
-	}
-
-	// A concurrent approval on B, made from B's own (now-refreshed) view, must not
-	// erase alice.
-	if _, err := b.Approve("bob", "https://idp", "obj-b", []string{"bob@example.com"}, "admin", now); err != nil {
-		t.Fatal(err)
-	}
-	c, err := NewFileStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := c.BySubject("https://idp", "obj-a"); !ok {
-		t.Error("alice was lost when bob was approved on another replica")
-	}
-	if _, ok := c.BySubject("https://idp", "obj-b"); !ok {
-		t.Error("bob's approval did not persist")
-	}
-}
-
-func TestQueueReplicasAgree(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "pending.json")
-	a, err := NewFileQueue(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := NewFileQueue(path)
+	b, _, err := OpenLogins(path, "", idp)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := a.Record(req("obj-a", "a@example.com"), now); err != nil {
+	if _, err := a.Record("alice", idp, "s-alice", now); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Record(req("obj-b", "b@example.com"), now); err != nil {
+	if got, ok := b.BySubject(idp, "s-alice"); !ok || got != "alice" {
+		t.Fatalf("replica B does not see alice's sign-in: %q, %v", got, ok)
+	}
+	if _, err := b.Record("bob", idp, "s-bob", now); err != nil {
 		t.Fatal(err)
 	}
-	// Both requests survive; neither replica's write erased the other's.
-	if _, ok := b.Get("https://idp", "obj-a"); !ok {
-		t.Error("request from replica A was lost")
+	c, _, err := OpenLogins(path, "", idp)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := a.Get("https://idp", "obj-b"); !ok {
-		t.Error("request from replica B was lost")
+	if _, ok := c.BySubject(idp, "s-alice"); !ok {
+		t.Error("alice was lost when bob signed in on another replica")
+	}
+	if _, ok := c.BySubject(idp, "s-bob"); !ok {
+		t.Error("bob's sign-in did not persist")
 	}
 }

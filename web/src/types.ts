@@ -124,59 +124,56 @@ export interface Branding {
  * and not something a link can choose.
  */
 export interface SSONotice {
-  /** '' when there is nothing to say; 'pending' or 'error'. */
+  /** '' when there is nothing to say; 'unknown' (no account here) or 'error'. */
   kind: string
   message?: string
   /** The address the provider asserted, so the person can quote it. */
   address?: string
 }
 
-/** One approved binding of a directory identity to an account. */
-export interface IdentityMapping {
+/** Who last signed in to an account with the company account. */
+export interface IdentityLogin {
   account: string
-  emails: string[]
-  issuer?: string
-  /** The provider's immutable handle, recorded at first sign-in. */
-  subject?: string
-  approved_by?: string
-  approved_at?: string
-  updated_at?: string
-}
-
-/** An identity that signed in and has no mapping yet. It grants nothing. */
-export interface IdentityRequest {
   issuer: string
+  /** The provider's `sub` for the person. */
   subject: string
-  emails: string[]
-  name?: string
-  first_seen: string
-  last_seen: string
-  count: number
+  /** When this person first signed in to the account. */
+  since: string
+  last: string
 }
 
-/** A mapping the roster does not agree with. Reported, never enforced. */
-export interface IdentityProblem {
+/**
+ * One account, as the roster says and as people have signed in to it. An
+ * account is listed when the roster names its person or somebody has signed in.
+ */
+export interface IdentityRow {
   account: string
-  /** 'unknown', 'disabled' or 'reserved'. */
-  code: string
+  /** The roster's status, or '' when the roster does not know the account. */
+  status: string
+  /** The roster's sso_subject: whose this account is. */
+  declared?: string
+  login?: IdentityLogin
 }
 
 export interface IdentityView {
-  mappings: IdentityMapping[]
-  pending: IdentityRequest[]
-  problems: IdentityProblem[]
-  warning?: string
+  issuer: string
+  accounts: IdentityRow[]
 }
 
 export interface IdentityJournalEntry {
   at: string
-  /** Empty when the server did it itself, which is what pinning is. */
+  /** Empty when the server did it itself, which is what a sign-in is. */
   by?: string
+  /** sign-in, import or forget; older entries say approve, pin, link and so on. */
   action: string
   account?: string
   issuer?: string
   subject?: string
   emails?: string[]
+  /** The subject the account answered to before a sign-in by another. */
+  was?: string
+  /** The roster names this subject for the account. */
+  declared?: boolean
 }
 
 /**

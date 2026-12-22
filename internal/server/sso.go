@@ -25,40 +25,34 @@ const flowCookie = "darak_sso"
 // Single sign-on, and what it is allowed to decide.
 //
 // The provider says who somebody is. It does not say whether they have an
-// account here, and it is never asked: this handler resolves the assertion to a
-// name through internal/identity and then puts that name through the same gate
+// account here, and it is never asked: the roster is. This handler finds the
+// account the roster gives the assertion and then puts it through the same gate
 // the password path goes through. `status: disabled` in roster.yaml still closes
 // SMB, the password login and this, in one line — which is the property ADR-2
-// refused to give up, and the reason SSO is acceptable now in a shape it was
-// not before.
+// refused to give up.
 //
-// Resolution order, and why:
+// Which account, and why (lesomnus/darak#59):
 //
-//  1. The provider's subject. Immutable, so once it is pinned it is what
-//     authenticates. An address that has been reassigned to a new hire resolves
-//     to nothing here, rather than to whoever used to hold it.
-//  2. An approved address, which also pins the subject for next time. This is
-//     the only window in which an address is trusted on its own, and it is one
-//     sign-in wide.
-//  3. Nothing — the identity is recorded for an operator to decide about, and
-//     the person is told to use their password in the meantime.
+//  1. The name. The local part of a verified address, in a domain this
+//     deployment accepts, names an account the system knows. Addresses that
+//     name two different accounts are refused rather than chosen between.
+//  2. The person, where the roster says. An account whose roster entry declares
+//     `sso_subject` is signed in to only by that subject — and still only
+//     through an address that names it. Both, not either.
+//  3. Nothing: there is no account here for this person, and they are told to
+//     ask for one. Nothing is queued; accounts are made in the roster.
+//
+// An account the roster names by address only is open to whoever the provider
+// says holds that address. If the company gives a departed person's address to
+// somebody new, the newcomer reaches the old account for as long as the roster
+// keeps it active. That is accepted and written down rather than prevented:
+// offboarding is `status: disabled`, and an address that is handed on gets a new
+// account name or an `sso_subject`. A different subject signing in to an account
+// is logged and journalled as what it looks like.
 
 func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.SSO == nil {
 		http.NotFound(w, r)
-		return
-	}
-
-	// In forward-auth mode there is no code flow to begin: the button lands
-	// here (the UI only knows this one URL), and the sign-in actually happens at
-	// the proxy-guarded /api/sso/forward. Send the browser there, carrying the
-	// return target as `rd` so the person comes back where they started.
-	if s.cfg.SSOForwardAuth {
-		to := "/api/sso/forward"
-		if ret := r.URL.Query().Get("return"); ret != "" {
-			to += "?rd=" + url.QueryEscape(ret)
-		}
-		http.Redirect(w, r, to, http.StatusFound)
 		return
 	}
 
@@ -130,9 +124,6 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, sso.ErrUnavailable):
 		s.ssoFailure(w, r, "지금 SSO 제공자에 연결할 수 없습니다. 비밀번호로 로그인해 주세요.", err)
 		return
-	case errors.Is(err, sso.ErrWrongTenant):
-		s.ssoFailure(w, r, "이 조직의 계정이 아닙니다.", err)
-		return
 	case errors.Is(err, sso.ErrNoAddress):
 		s.ssoFailure(w, r, "이 계정에는 이 서버가 인정하는 주소가 없습니다. 관리자에게 문의해 주세요.", err)
 		return
@@ -141,20 +132,31 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	account, err := s.resolveIdentity(r.Context(), ident)
+	res, err := s.resolveIdentity(r.Context(), ident)
 	if err != nil {
-		s.ssoFailure(w, r, "로그인을 처리하지 못했습니다. 관리자에게 문의해 주세요.", err)
+		s.ssoFailure(w, r, "지금 계정을 확인할 수 없습니다. 잠시 후 다시 시도하거나 비밀번호로 로그인해 주세요.", err)
 		return
 	}
-	if account == "" {
-		s.queueIdentity(w, r, ident)
+	if res.account == "" {
+		if res.nobody {
+			slog.Info("sso sign-in by somebody with no account here", "subject", ident.Subject, "addresses", ident.Emails)
+			s.notice(w, r, notice{
+				Kind:    "unknown",
+				Message: "이 회사 계정에 맞는 계정이 이 서버에 없습니다. 관리자에게 요청해 주세요.",
+				Address: ident.Emails[0],
+			})
+			return
+		}
+		// Which of the reasons applies is a fact about an account, and the
+		// browser asking has not shown it owns that account.
+		slog.Warn("sso sign-in refused", "reason", res.why, "subject", ident.Subject, "addresses", ident.Emails)
+		s.ssoFailure(w, r, "이 계정으로는 지금 로그인할 수 없습니다. 관리자에게 문의해 주세요.", errors.New(res.why))
 		return
 	}
 
-	// The same gate the password path passes through, asked on every sign-in
-	// rather than once at approval: an approval is not a standing permission,
-	// and twelve hours is a long time to be wrong about somebody's account.
-	verdict, err := s.cfg.Gate.MaySignIn(r.Context(), account)
+	// The same gate the password path passes through, asked on every sign-in:
+	// twelve hours is a long time to be wrong about somebody's account.
+	verdict, err := s.cfg.Gate.MaySignIn(r.Context(), res.account)
 	if err != nil {
 		s.ssoFailure(w, r, "지금 계정 상태를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.", err)
 		return
@@ -164,299 +166,113 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		// "no such account" and "suspended" applies is a fact about an account,
 		// and the browser asking is not yet known to own it.
 		slog.Warn("sso sign-in refused by the account gate",
-			"account", account, "reason", verdict.Reason, "subject", ident.Subject)
+			"account", res.account, "reason", verdict.Reason, "subject", ident.Subject)
 		s.ssoFailure(w, r, "이 계정으로는 지금 로그인할 수 없습니다. 관리자에게 문의해 주세요.", errors.New(verdict.Reason))
 		return
 	}
 
-	token, err := s.sessions.Create(account)
-	if err != nil {
-		s.ssoFailure(w, r, "세션을 시작하지 못했습니다.", err)
-		return
-	}
-	setCookie(w, token, s.cfg.SessionTTL, s.cfg.SecureCookies)
-	slog.Info("sso sign-in", "account", account, "issuer", ident.Issuer)
-	s.enrol(r.Context(), account, ident.Subject)
-	http.Redirect(w, r, flow.Return, http.StatusSeeOther)
-}
-
-// handleSSOForward signs somebody in from an id_token that a trusted reverse
-// proxy (oauth2-proxy, via Traefik's ForwardAuth) verified and copied onto the
-// Authorization header. There is no code flow here and no flow cookie: the
-// proxy ran the flow. darak still verifies the token against the tenant, so a
-// request that reaches this server directly with a made-up header gets a
-// rejection, not a session — the proxy is trusted for WHO, not for the token
-// being genuine. Everything after the identity is the code flow's path exactly:
-// resolve, gate, session.
-func (s *Server) handleSSOForward(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.SSO == nil || !s.cfg.SSOForwardAuth {
-		http.NotFound(w, r)
-		return
-	}
-
-	raw := bearerToken(r.Header.Get("Authorization"))
-	if raw == "" {
-		// This route is meant to sit behind the SSO middleware, which never lets
-		// an unauthenticated request through. Arriving with no token is a
-		// deployment mistake, not a person to hand a password hint to.
-		s.ssoFailure(w, r, "로그인 정보가 전달되지 않았습니다. 관리자에게 문의해 주세요.", errors.New("forward-auth: no bearer token on request"))
-		return
-	}
-
-	ident, err := s.cfg.SSO.Assert(r.Context(), raw)
-	switch {
-	case errors.Is(err, sso.ErrUnavailable):
-		s.ssoFailure(w, r, "지금 SSO 제공자에 연결할 수 없습니다. 비밀번호로 로그인해 주세요.", err)
-		return
-	case errors.Is(err, sso.ErrWrongTenant):
-		s.ssoFailure(w, r, "이 조직의 계정이 아닙니다.", err)
-		return
-	case errors.Is(err, sso.ErrNoAddress):
-		s.ssoFailure(w, r, "이 계정에는 이 서버가 인정하는 주소가 없습니다. 관리자에게 문의해 주세요.", err)
-		return
-	case err != nil:
-		s.ssoFailure(w, r, "로그인을 확인하지 못했습니다.", err)
-		return
-	}
-
-	account, err := s.resolveIdentity(r.Context(), ident)
+	// Recorded before the session starts, and a failure to record fails the
+	// sign-in: the record is what a key of this person's is matched by, and a
+	// stale one would let the key of whoever signed in before reach this account.
+	rec, err := s.cfg.Logins.Record(res.account, ident.Issuer, ident.Subject, time.Now())
 	if err != nil {
 		s.ssoFailure(w, r, "로그인을 처리하지 못했습니다. 관리자에게 문의해 주세요.", err)
 		return
 	}
-	if account == "" {
-		s.queueIdentity(w, r, ident)
-		return
-	}
+	s.recorded(res, ident, rec)
 
-	// The same gate the password and code-flow paths pass through, on every
-	// sign-in: an approval is not a standing permission.
-	verdict, err := s.cfg.Gate.MaySignIn(r.Context(), account)
-	if err != nil {
-		s.ssoFailure(w, r, "지금 계정 상태를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.", err)
-		return
-	}
-	if !verdict.Allowed {
-		slog.Warn("sso sign-in refused by the account gate",
-			"account", account, "reason", verdict.Reason, "subject", ident.Subject)
-		s.ssoFailure(w, r, "이 계정으로는 지금 로그인할 수 없습니다. 관리자에게 문의해 주세요.", errors.New(verdict.Reason))
-		return
-	}
-
-	token, err := s.sessions.Create(account)
+	token, err := s.sessions.Create(res.account)
 	if err != nil {
 		s.ssoFailure(w, r, "세션을 시작하지 못했습니다.", err)
 		return
 	}
 	setCookie(w, token, s.cfg.SessionTTL, s.cfg.SecureCookies)
-	slog.Info("sso sign-in (forward-auth)", "account", account, "issuer", ident.Issuer)
-	s.enrol(r.Context(), account, ident.Subject)
-	http.Redirect(w, r, localReturn(r.URL.Query().Get("rd")), http.StatusSeeOther)
+	slog.Info("sso sign-in", "account", res.account, "issuer", ident.Issuer, "declared", res.declared)
+	s.enrol(r.Context(), res.account, ident.Subject)
+	http.Redirect(w, r, flow.Return, http.StatusSeeOther)
 }
 
-// bearerToken pulls the token out of an `Authorization: Bearer <token>` header,
-// returning "" for anything that is not one.
-func bearerToken(h string) string {
-	const p = "Bearer "
-	if len(h) > len(p) && strings.EqualFold(h[:len(p)], p) {
-		return strings.TrimSpace(h[len(p):])
-	}
-	return ""
+// resolution is which account a sign-in is, or why it is none.
+type resolution struct {
+	account string
+	// declared is true when the roster names this person for the account, so
+	// the sign-in matched on the subject as well as the name.
+	declared bool
+	// nobody is true when no address names an account here at all.
+	nobody bool
+	// why is the reason there is no account, for the log.
+	why string
 }
 
-// localReturn keeps a post-sign-in redirect on this site. Anything that is not
-// a plain absolute path (a scheme, a host, a protocol-relative //host) becomes
-// "/", so a `rd` carried in from the proxy cannot be turned into an open
-// redirect.
-func localReturn(rd string) string {
-	return sso.LocalPath(rd)
-}
-
-// resolveIdentity turns a verified assertion into an account name, or "" when
-// nothing here answers for it.
+// resolveIdentity finds the account a verified assertion signs in to.
 //
-// An error means the mapping could not be updated — the answer is known but
-// could not be recorded — which is deliberately not treated as "no account".
-// Signing somebody in while failing to pin their subject would leave the
-// address trusted on its own indefinitely, which is the one state this design
-// tries not to be in.
-func (s *Server) resolveIdentity(ctx context.Context, ident *sso.Identity) (string, error) {
-	// 1. The subject, if it has been seen before.
-	if account, ok := s.cfg.Identities.BySubject(ident.Issuer, ident.Subject); ok {
-		// They arrived with an address this mapping does not list yet — an alias,
-		// or a new address after a rename. The subject already proved who they
-		// are, so this is recorded rather than queued: an approval an operator
-		// could only rubber-stamp is not a decision, it is a chore.
-		for _, e := range ident.Emails {
-			if owner, known := s.cfg.Identities.ByEmail(e); known {
-				if owner != account {
-					// Their subject says one account and an address they carry is
-					// approved for another. Nothing is changed — the subject wins,
-					// as it does everywhere else — but somebody should look at it.
-					slog.Warn("an SSO identity carries an address approved for another account",
-						"account", account, "address", e, "other", owner)
-				}
-				continue
-			}
-			if err := s.cfg.Identities.AttachEmail(account, e, time.Now()); err != nil {
-				slog.Warn("could not record a new address for an approved identity",
-					"account", account, "err", err)
-				continue
-			}
-			s.journal(identity.JournalEntry{
-				Action: "attach", Account: account,
-				Issuer: ident.Issuer, Subject: ident.Subject, Emails: []string{e},
-			})
-			slog.Info("recorded a new address for an approved identity", "account", account, "address", e)
-		}
-		return account, nil
-	}
-
-	// 1b. Who they were at the issuer before this one, where this one says so.
-	// It comes before any address because it is the same kind of evidence as 1,
-	// and because an address can only answer it wrongly: everybody brought over
-	// carries one that is already pinned to somebody, which is what step 2
-	// refuses.
-	if len(ident.Was) > 0 {
-		was := map[string]identity.Pin{}
-		for _, p := range ident.Was {
-			if account, ok := s.cfg.Identities.BySubject(p.Issuer, p.Subject); ok {
-				was[account] = p
-			}
-		}
-		if len(was) > 1 {
-			// One person at the new issuer and two accounts here. Which is theirs
-			// is not something a sign-in can pick.
-			slog.Warn("an SSO identity was pinned as more than one account before",
-				"accounts", slices.Sorted(maps.Keys(was)), "subject", ident.Subject)
-			return "", nil
-		}
-		for account, p := range was {
-			if _, err := s.cfg.Identities.Link(p, ident.Issuer, ident.Subject, time.Now()); err != nil {
-				if errors.Is(err, identity.ErrSubjectPinned) || errors.Is(err, identity.ErrTaken) {
-					slog.Warn("sso identity conflicts with a pinned subject",
-						"account", account, "subject", ident.Subject, "err", err)
-					return "", nil
-				}
-				return "", err
-			}
-			s.journal(identity.JournalEntry{
-				Action: "link", Account: account,
-				Issuer: ident.Issuer, Subject: ident.Subject, Emails: ident.Emails,
-			})
-			slog.Info("recognised an SSO identity pinned under the previous issuer",
-				"account", account, "issuer", ident.Issuer, "previous", p.Issuer)
-			return account, nil
-		}
-	}
-
-	// 2. An approved address, which pins the subject for next time.
+// An error means the question could not be answered — the roster could not be
+// read — which is deliberately not "no account": the person is told to try
+// again, not that they have none.
+func (s *Server) resolveIdentity(ctx context.Context, ident *sso.Identity) (resolution, error) {
+	// 1. The name. Every accepted address is asked, so that two of them naming
+	// two accounts is seen rather than settled by which claim came first.
+	var named []string
 	for _, e := range ident.Emails {
-		account, ok := s.cfg.Identities.ByEmail(e)
-		if !ok {
+		account, ok := accountFromEmail(e)
+		if !ok || slices.Contains(named, account) || !s.cfg.Gate.Exists(ctx, account) {
 			continue
 		}
-		if err := s.cfg.Identities.Pin(account, ident.Issuer, ident.Subject, time.Now()); err != nil {
-			if errors.Is(err, identity.ErrSubjectPinned) || errors.Is(err, identity.ErrTaken) {
-				// Somebody else's directory object is presenting an address that
-				// answers for this account. That is what pinning exists to catch:
-				// most likely the address was reassigned after the original holder
-				// left. It is refused and reported, never resolved.
-				slog.Warn("sso identity conflicts with a pinned subject",
-					"account", account, "address", e, "subject", ident.Subject)
-				return "", nil
-			}
-			return "", err
-		}
-		s.journal(identity.JournalEntry{
-			Action: "pin", Account: account,
-			Issuer: ident.Issuer, Subject: ident.Subject, Emails: []string{e},
-		})
-		slog.Info("pinned an SSO identity on first sign-in",
-			"account", account, "address", e, "issuer", ident.Issuer)
-		return account, nil
+		named = append(named, account)
 	}
-
-	// 2b. Trust-email: an existing account whose NAME a trusted address derives,
-	// bound on the spot without an approval. Opt-in (TrustEmail), because it
-	// trades the operator's rubber-stamp for trust in the address — which is safe
-	// only because the provider has already filtered ident.Emails to the accepted
-	// domains (and startup refuses this mode without a domain allow-list), the
-	// account must actually exist, and the subject pins on first use, closing the
-	// window a reassigned address could otherwise ride in on. A departed member's
-	// address handed to someone new still cannot get in once status: disabled is
-	// set, which is the offboarding step that predates this.
-	if s.cfg.TrustEmail {
-		for _, e := range ident.Emails {
-			account, ok := accountFromEmail(e)
-			if !ok || !s.cfg.Gate.Exists(ctx, account) {
-				continue
-			}
-			// Bind with the same call an approval makes — it creates the mapping
-			// for a member who had none, records only the address that named the
-			// account, and REFUSES if that account already answers to a different
-			// subject or address (the reassignment case), so the store keeps the
-			// last word here exactly as it does for an approved bind.
-			if _, err := s.cfg.Identities.Approve(account, ident.Issuer, ident.Subject, []string{e}, "trust-email", time.Now()); err != nil {
-				if errors.Is(err, identity.ErrSubjectPinned) || errors.Is(err, identity.ErrTaken) {
-					slog.Warn("sso trust-email conflicts with an existing binding",
-						"account", account, "address", e, "subject", ident.Subject)
-					return "", nil
-				}
-				return "", err
-			}
-			s.journal(identity.JournalEntry{
-				Action: "trust-email", Account: account,
-				Issuer: ident.Issuer, Subject: ident.Subject, Emails: []string{e},
-			})
-			slog.Info("bound an SSO identity by trusted email on first sign-in",
-				"account", account, "address", e, "issuer", ident.Issuer)
-			return account, nil
-		}
+	switch len(named) {
+	case 0:
+		return resolution{nobody: true, why: "no address names an account here"}, nil
+	case 1:
+	default:
+		return resolution{why: "the addresses name more than one account: " + strings.Join(named, ", ")}, nil
 	}
+	account := named[0]
 
-	// 3. Nobody yet. darak does not make accounts — they are declared in the
-	// roster, by a person — so this ends in the queue.
-	return "", nil
+	// 2. The person, where the roster says who that is.
+	declared, err := s.cfg.Ledger.Subject(ctx, account)
+	if err != nil {
+		return resolution{}, err
+	}
+	if declared != "" && declared != ident.Subject {
+		return resolution{why: "the roster declares somebody else for " + account}, nil
+	}
+	return resolution{account: account, declared: declared != ""}, nil
 }
 
-// queueIdentity records an unmapped identity and tells the person what happens
-// next.
-//
-// Nothing is created and nothing is granted — this is a request, and it is kept
-// in a store that has no lookup path into the sign-in decision at all.
-func (s *Server) queueIdentity(w http.ResponseWriter, r *http.Request, ident *sso.Identity) {
-	req := identity.Request{
-		Issuer:  ident.Issuer,
-		Subject: ident.Subject,
-		Emails:  ident.Emails,
-		Name:    ident.Name,
+// recorded logs and journals a sign-in that changed who an account answers to.
+// A repeat sign-in by the same person says nothing.
+func (s *Server) recorded(res resolution, ident *sso.Identity, rec identity.Recorded) {
+	if !rec.New {
+		return
 	}
-	if err := s.cfg.Pending.Record(req, time.Now()); err != nil {
-		slog.Warn("could not record an SSO access request", "subject", ident.Subject, "err", err)
-	} else {
-		slog.Info("sso access requested", "subject", ident.Subject, "addresses", ident.Emails)
+	e := identity.JournalEntry{
+		Action: "sign-in", Account: res.account, Issuer: ident.Issuer, Subject: ident.Subject,
+		Emails: ident.Emails, Was: rec.Was, Declared: res.declared,
 	}
-
-	addr := ""
-	if len(ident.Emails) > 0 {
-		addr = ident.Emails[0]
+	switch {
+	case rec.Was != "":
+		// Somebody else signed in to this account before. With the roster naming
+		// the person this is a correction made in review; without it, it is also
+		// exactly what a reassigned address looks like.
+		slog.Warn("a different person signed in to an account with the company account",
+			"account", res.account, "subject", ident.Subject, "previous", rec.Was, "declared", res.declared)
+	default:
+		slog.Info("somebody signed in to an account with the company account for the first time",
+			"account", res.account, "subject", ident.Subject, "declared", res.declared)
 	}
-	s.notice(w, r, notice{
-		Kind:    "pending",
-		Message: "접근 요청이 기록되었습니다. 관리자가 승인하면 SSO로 로그인할 수 있습니다.",
-		Address: addr,
-	})
+	if rec.From != "" {
+		slog.Warn("a person signed in to another account than before",
+			"account", res.account, "before", rec.From, "subject", ident.Subject)
+	}
+	s.journal(e)
 }
 
-// SweepSSO drops abandoned sign-ins, spent notices and expired access requests.
+// SweepSSO drops abandoned sign-ins and spent notices.
 //
-// All three are self-limiting already — a flow and a notice are single-use and
-// checked against their expiry when taken, and the queue sweeps on write — so
-// this is about not holding memory for a system that has gone quiet. The queue
-// is the one with a reason beyond that: it is the only store an unauthenticated
-// caller can grow, and nothing else would ever prune a request that stopped
-// being retried.
+// Both are self-limiting already — single-use and checked against their expiry
+// when taken — so this is about not holding memory for a system that has gone
+// quiet.
 func (s *Server) SweepSSO() {
 	if s.cfg.SSO == nil {
 		return
@@ -465,9 +281,6 @@ func (s *Server) SweepSSO() {
 	s.notices.mu.Lock()
 	s.notices.sweep(time.Now())
 	s.notices.mu.Unlock()
-	if err := s.cfg.Pending.Sweep(); err != nil {
-		slog.Warn("could not persist the access request queue", "err", err)
-	}
 }
 
 // --- telling the person what happened ---
@@ -479,6 +292,8 @@ func (s *Server) SweepSSO() {
 // that asks for a password — which is a phishing surface for the sake of saving
 // a map.
 type notice struct {
+	// Kind is "error", or "unknown" when there is no account here for the
+	// person — not an error, and they can still use a password if they have one.
 	Kind    string `json:"kind"`
 	Message string `json:"message"`
 	Address string `json:"address,omitempty"`
@@ -594,113 +409,72 @@ func (s *Server) handleIdentityJournal(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
 
-// handleIdentityList reports the approved mappings, together with the roster
-// disagreements. See identity.Store.Check for why those are reported rather
-// than enforced.
+// IdentityRow is one account in the operator's view of sign-ins: what the
+// roster declares, and who last signed in to it with the company account.
+type IdentityRow struct {
+	Account string `json:"account"`
+	// Status is the roster's, or "" when the roster does not know the account.
+	Status string `json:"status"`
+	// Declared is the roster's sso_subject for the account, or "".
+	Declared string `json:"declared,omitempty"`
+	// Login is the last sign-in, or nil when nobody has signed in with the
+	// company account (or the record was forgotten).
+	Login *identity.Login `json:"login,omitempty"`
+}
+
+// handleIdentityList reports, for each account the roster names a person for or
+// somebody has signed in to, the two side by side. An account with a declared
+// subject and a sign-in by another is shown, not hidden: the sign-in was
+// refused, and the record is from before the declaration.
 func (s *Server) handleIdentityList(w http.ResponseWriter, r *http.Request) {
-	out := map[string]any{
-		"mappings": s.cfg.Identities.List(),
-		"pending":  s.cfg.Pending.List(),
-		"problems": []identity.Problem{},
-	}
-	if d, err := s.cfg.Admin.Declaration(r.Context()); err == nil {
-		status := map[string]string{}
-		for _, u := range d.Users {
-			status[u.Name] = u.Status
-		}
-		out["problems"] = s.cfg.Identities.Check(status)
-	} else {
-		out["warning"] = "roster를 읽을 수 없어 매핑을 대조하지 못했습니다: " + err.Error()
-	}
-	writeJSON(w, http.StatusOK, out)
-}
-
-// handleIdentityApprove binds a queued request to an account.
-//
-// POST /api/admin/identities  {"account":"...","issuer":"...","subject":"..."}
-func (s *Server) handleIdentityApprove(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Account string `json:"account"`
-		Issuer  string `json:"issuer"`
-		Subject string `json:"subject"`
-	}
-	if !decodeBody(w, r, &body) {
-		return
-	}
-	// Only an account the roster knows. Without this the queue would be a way to
-	// aim a mapping at any name Samba happens to have, including a service
-	// account.
-	if err := s.cfg.Admin.Managed(r.Context(), body.Account); err != nil {
-		writeError(w, http.StatusBadRequest, "관리 대상 계정이 아닙니다: "+body.Account)
-		return
-	}
-	req, ok := s.cfg.Pending.Get(body.Issuer, body.Subject)
-	if !ok {
-		writeError(w, http.StatusNotFound, "그 요청은 이미 없습니다")
-		return
-	}
-
-	m, err := s.cfg.Identities.Approve(
-		body.Account, req.Issuer, req.Subject, req.Emails, userOf(r), time.Now())
+	d, err := s.cfg.Admin.Declaration(r.Context())
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, identity.ErrSubjectPinned) || errors.Is(err, identity.ErrTaken) {
-			status = http.StatusConflict
+		writeError(w, http.StatusServiceUnavailable, "roster를 읽을 수 없습니다: "+err.Error())
+		return
+	}
+	rows := map[string]*IdentityRow{}
+	status := map[string]string{}
+	for _, u := range d.Users {
+		status[u.Name] = u.Status
+		if u.SSOSubject != "" {
+			rows[u.Name] = &IdentityRow{Account: u.Name, Status: u.Status, Declared: u.SSOSubject}
 		}
-		writeError(w, status, err.Error())
-		return
 	}
-	if err := s.cfg.Pending.Discard(req.Issuer, req.Subject); err != nil {
-		slog.Warn("approved an identity but could not clear the request", "err", err)
+	for _, l := range s.cfg.Logins.List() {
+		row, ok := rows[l.Account]
+		if !ok {
+			row = &IdentityRow{Account: l.Account, Status: status[l.Account]}
+			rows[l.Account] = row
+		}
+		row.Login = &l
 	}
-	s.journal(identity.JournalEntry{
-		By: userOf(r), Action: "approve", Account: body.Account,
-		Issuer: req.Issuer, Subject: req.Subject, Emails: req.Emails,
-	})
-	slog.Info("sso identity approved", "by", userOf(r), "account", body.Account, "subject", req.Subject)
-	writeJSON(w, http.StatusOK, m)
+	out := make([]IdentityRow, 0, len(rows))
+	for _, account := range slices.Sorted(maps.Keys(rows)) {
+		out = append(out, *rows[account])
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"issuer": s.cfg.SSO.Issuer(), "accounts": out})
 }
 
-// handleIdentityDiscard drops a queued request without approving it.
-//
-// DELETE /api/admin/identities/pending?issuer=&subject=
-func (s *Server) handleIdentityDiscard(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	if err := s.cfg.Pending.Discard(q.Get("issuer"), q.Get("subject")); err != nil {
-		writeError(w, http.StatusNotFound, "그 요청은 이미 없습니다")
-		return
-	}
-	s.journal(identity.JournalEntry{
-		By: userOf(r), Action: "discard", Issuer: q.Get("issuer"), Subject: q.Get("subject"),
-	})
-	w.WriteHeader(http.StatusNoContent)
-}
-
-// handleIdentityForget removes a mapping.
+// handleIdentityForget drops the record of who last signed in to an account,
+// so that no key reaches it until somebody signs in to it again.
 //
 // DELETE /api/admin/identities/<account>
 //
-// This is for a mapping that is wrong, not for a person who has left: removing
-// it closes no session and stops no SMB access. Offboarding is `status:
+// It closes no session and stops no SMB access. Offboarding is `status:
 // disabled` in the roster, which closes everything at once.
 func (s *Server) handleIdentityForget(w http.ResponseWriter, r *http.Request) {
 	account := requestPath(r, "/api/admin/identities/")
-	if err := s.cfg.Identities.Forget(account); err != nil {
-		writeError(w, http.StatusNotFound, "그런 매핑이 없습니다")
+	if err := s.cfg.Logins.Forget(account); err != nil {
+		writeError(w, http.StatusNotFound, "그 계정에는 로그인 기록이 없습니다")
 		return
 	}
 	s.journal(identity.JournalEntry{By: userOf(r), Action: "forget", Account: account})
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// journal records a change to who may sign in as whom.
-//
-// Keeping the mapping out of git costs the answer `git blame` used to give —
-// who bound this address to this account, and when — because a file the
-// application rewrites simply loses its previous contents. Every line of it is
-// a statement about who may sign in as whom, so the history has to exist
-// somewhere. A failure to write it is logged and dropped: an audit trail that
-// can refuse an approval is an audit trail that can take the feature down.
+// journal records a change to who an account answers to. A failure to write it
+// is logged and dropped: an audit trail that can refuse a sign-in is an audit
+// trail that can take the feature down.
 func (s *Server) journal(e identity.JournalEntry) {
 	if s.cfg.Journal == nil {
 		return
@@ -715,14 +489,23 @@ func (s *Server) journal(e identity.JournalEntry) {
 type AccountGate interface {
 	MaySignIn(ctx context.Context, user string) (auth.Verdict, error)
 	// Exists reports whether the name is an account the system knows at all,
-	// even a suspended one. Trust-email (resolveIdentity) uses it to bind a
-	// trusted address only to a real account, never to invent one. It already
-	// rejects a name that could not be an account, so a derived candidate can be
-	// handed to it directly.
+	// even a suspended one. resolveIdentity uses it so that an address names
+	// only a real account, never invents one. It already rejects a name that
+	// could not be an account, so a derived candidate can be handed to it
+	// directly.
 	Exists(ctx context.Context, user string) bool
 }
 
-// accountFromEmail derives the account name a trusted address stands for: the
+// Ledger says whose an account is, where the roster declares it. It is
+// satisfied by *admin.Ledger.
+type Ledger interface {
+	// Subject is the `sub` the roster declares for the account, or "" when it
+	// declares none. An error means the roster could not be read, and whatever
+	// asked has to refuse.
+	Subject(ctx context.Context, account string) (string, error)
+}
+
+// accountFromEmail derives the account name an accepted address stands for: the
 // local part (before '@'), lowercased, but ONLY when that is already a valid
 // account name. A local part that is not one — a plus-tag, a dot-atom no roster
 // would use — yields nothing rather than being mangled into a name that might

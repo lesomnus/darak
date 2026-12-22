@@ -15,8 +15,6 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-
-	"github.com/lesomnus/darak/internal/identity"
 )
 
 // issuer is an OpenID provider that signs whatever a test tells it to, so what
@@ -85,6 +83,9 @@ func newIssuer(t *testing.T) *issuer {
 func (i *issuer) signIn(t *testing.T, cfg Config) (*Identity, error) {
 	t.Helper()
 	cfg.Issuer, cfg.ClientID, cfg.RedirectURL = i.URL, "client", "https://darak.example.com/api/sso/callback"
+	if cfg.Domains == nil {
+		cfg.Domains = []string{"example.com"}
+	}
 	p, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -105,48 +106,17 @@ func (i *issuer) signIn(t *testing.T, cfg Config) (*Identity, error) {
 	return p.Exchange(t.Context(), "code", flow)
 }
 
-// What a token says of who somebody was at the issuer before, and only when
-// this deployment says there was one.
-func TestATokenSaysWhoSomebodyWasAtTheIssuerBefore(t *testing.T) {
-	const entra = "https://login.example/tenant/v2.0"
-	previous := &Previous{Provider: "entra", Issuer: entra}
-	for name, tc := range map[string]struct {
-		previous *Previous
-		claim    any
-		want     []identity.Pin
-	}{
-		"the one before":                  {previous, []string{"entra:old-alice"}, []identity.Pin{{Issuer: entra, Subject: "old-alice"}}},
-		"among others":                    {previous, []string{"entra:old-alice", "github:1066"}, []identity.Pin{{Issuer: entra, Subject: "old-alice"}}},
-		"a subject with a colon in it":    {previous, []string{"entra:a:b"}, []identity.Pin{{Issuer: entra, Subject: "a:b"}}},
-		"two there":                       {previous, []string{"entra:a", "entra:b"}, []identity.Pin{{Issuer: entra, Subject: "a"}, {Issuer: entra, Subject: "b"}}},
-		"none":                            {previous, []string{}, nil},
-		"nothing said":                    {previous, nil, nil},
-		"a provider whose name begins so": {previous, []string{"entra-guests:old-alice", "entra:", "entra", ":x"}, nil},
-		"a claim that is something else":  {previous, []map[string]any{{"provider": "entra"}}, nil},
-		"no issuer before":                {nil, []string{"entra:old-alice"}, nil},
-	} {
-		t.Run(name, func(t *testing.T) {
-			i := newIssuer(t)
-			i.claims = map[string]any{"email": "alice@example.com", "email_verified": true}
-			if tc.claim != nil {
-				i.claims["identities"] = tc.claim
-			}
-			got, err := i.signIn(t, Config{Previous: tc.previous})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(got.Was, tc.want) {
-				t.Errorf("Was = %v; want %v", got.Was, tc.want)
-			}
-			if got.Subject != "new-alice" || got.Issuer != i.URL {
-				t.Errorf("identity = %q at %q", got.Subject, got.Issuer)
-			}
-			// An issuer refuses a whole sign-in for a scope the client is not
-			// registered for, so it is asked for only where it is needed.
-			if asked := slices.Contains(strings.Fields(i.asked.Get("scope")), "identities"); asked != (tc.previous != nil) {
-				t.Errorf("scope = %q", i.asked.Get("scope"))
-			}
-		})
+// Nothing beyond openid, profile and email is asked for: who somebody was at
+// another issuer is nothing to this server any more (lesomnus/darak#59).
+func TestOnlyTheStandardScopesAreAsked(t *testing.T) {
+	i := newIssuer(t)
+	i.claims = map[string]any{"email": "alice@example.com", "identities": []string{"entra:old"}}
+	got, err := i.signIn(t, Config{})
+	if err != nil || got.Subject != "new-alice" || !slices.Equal(got.Emails, []string{"alice@example.com"}) {
+		t.Fatalf("signIn = %+v, %v", got, err)
+	}
+	if scope := strings.Fields(i.asked.Get("scope")); !slices.Equal(scope, []string{"openid", "profile", "email"}) {
+		t.Errorf("asked for %v", scope)
 	}
 }
 
@@ -174,23 +144,6 @@ func TestAnAddressTheProviderSaysIsUnprovedIsNotRead(t *testing.T) {
 				t.Errorf("err = %v; want ErrNoAddress", err)
 			}
 		})
-	}
-}
-
-func TestParsePrevious(t *testing.T) {
-	p, err := ParsePrevious("entra=https://login.example/tenant/v2.0?a=b")
-	if err != nil || p.Provider != "entra" || p.Issuer != "https://login.example/tenant/v2.0?a=b" {
-		t.Errorf("ParsePrevious = %+v, %v", p, err)
-	}
-	for _, v := range []string{"", "entra", "entra=", "=https://login.example", "entra=login.example", "a:b=https://login.example"} {
-		if _, err := ParsePrevious(v); err == nil {
-			t.Errorf("ParsePrevious(%q) succeeded", v)
-		}
-	}
-	cfg := config()
-	cfg.Previous = &Previous{Provider: "entra", Issuer: cfg.Issuer}
-	if _, err := New(cfg); err == nil {
-		t.Error("an issuer was taken for the one before itself")
 	}
 }
 

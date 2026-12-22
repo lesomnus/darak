@@ -76,18 +76,18 @@ export function Login({
         <h1>{brand.name}</h1>
         <p className="muted">회사 계정으로 로그인하세요.</p>
 
-        {/* What the sign-on attempt ended in. A pending request is not an
+        {/* What the sign-on attempt ended in. Having no account here is not an
             error — the person did nothing wrong and there is something they can
             do right now, which is the last line of it. */}
         {notice ? (
-          <div className={notice.kind === 'pending' ? 'notice' : 'error'} role="alert">
+          <div className={notice.kind === 'unknown' ? 'notice' : 'error'} role="alert">
             <p>{notice.message}</p>
             {notice.address && (
               <p className="small">
                 인식된 주소: <code>{notice.address}</code>
               </p>
             )}
-            {notice.kind === 'pending' && (
+            {notice.kind === 'unknown' && (
               <p className="small">계정이 있다면 지금도 아이디와 비밀번호로 로그인할 수 있습니다.</p>
             )}
           </div>

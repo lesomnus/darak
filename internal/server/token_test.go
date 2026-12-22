@@ -80,13 +80,13 @@ func (g *countingGate) MaySignIn(ctx context.Context, user string) (auth.Verdict
 // their keys; and bob, who holds a key and has not.
 func withKeys(t *testing.T) (func(*Config), *keys, *countingGate) {
 	t.Helper()
-	provider, err := sso.New(sso.Config{Issuer: keyIssuer, ClientID: "darak", RedirectURL: "https://darak.example/api/sso/callback"})
+	provider, err := sso.New(sso.Config{Issuer: keyIssuer, ClientID: "darak", RedirectURL: "https://darak.example/api/sso/callback", Domains: []string{"example.com"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids := identity.NewStore()
+	ids := identity.NewLogins()
 	for _, v := range []string{"alice", "carol"} {
-		if _, err := ids.Approve(v, keyIssuer, "p-"+v, nil, "test", time.Now()); err != nil {
+		if _, err := ids.Record(v, keyIssuer, "p-"+v, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -99,7 +99,8 @@ func withKeys(t *testing.T) (func(*Config), *keys, *countingGate) {
 	}}
 	g := &countingGate{gateOf: gate(map[string]bool{"alice": true, "bob": true, "carol": true})}
 	return func(cfg *Config) {
-		cfg.SSO, cfg.Identities, cfg.Pending, cfg.Gate, cfg.Tokens = provider, ids, identity.NewQueue(), g, k
+		cfg.SSO, cfg.Logins, cfg.Gate, cfg.Tokens = provider, ids, g, k
+		cfg.Ledger = &ledgerOf{subjects: map[string]string{"carol": "p-carol"}}
 	}, k, g
 }
 
@@ -453,7 +454,7 @@ func (f gateFunc) Exists(context.Context, string) bool                          
 // Signing in is when somebody is let make keys, by the name the issuer gave.
 func TestSigningInEnrols(t *testing.T) {
 	k := &keys{enrolled: make(chan string, 1)}
-	s := ssoServer(t)
+	s := ssoServer(t, nil, nil)
 	s.cfg.Tokens = k
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // the response went out; the asking does not end with it
@@ -470,12 +471,49 @@ func TestSigningInEnrols(t *testing.T) {
 	s.cfg.Tokens = nil
 	s.enrol(t.Context(), "alice", "p-alice")
 
-	// Both ways in call it.
+	// The way in calls it.
 	src, err := os.ReadFile(filepath.Join(".", "sso.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(src), "s.enrol(r.Context(), account, ident.Subject)"); n != 2 {
-		t.Errorf("enrolled at %d of the two sign-ins", n)
+	if n := strings.Count(string(src), "s.enrol(r.Context(), res.account, ident.Subject)"); n != 1 {
+		t.Errorf("enrolled at %d places", n)
 	}
+}
+
+// Where the roster declares whose an account is, a key reaches it only if it is
+// that person's — whoever last signed in to it. A record from before the
+// declaration does not outlive it, and a roster that cannot be read lets
+// nothing through.
+func TestAKeyNeedsTheRostersPersonToo(t *testing.T) {
+	keyed, _, _ := withKeys(t)
+	ledger := &ledgerOf{subjects: map[string]string{"carol": "p-carol"}}
+	h := newHarness(t, fakeAuth{ok: true})
+	cfg := Config{FS: &vfs.FS{Pool: h.doer}, Auth: fakeAuth{ok: true}}
+	keyed(&cfg)
+	cfg.Ledger = ledger
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.srv = s.Handler()
+	who := func(key string, want int) {
+		t.Helper()
+		if rec := h.with("GET", "/api/whoami", "Bearer "+key, "", nil); rec.Code != want {
+			t.Errorf("%s = %d %s; want %d", key, rec.Code, rec.Body, want)
+		}
+	}
+	who("rt_carol", http.StatusOK) // declared, and it is her
+	who("rt_all", http.StatusOK)   // alice: declared nothing
+
+	ledger.mu.Lock()
+	ledger.subjects["alice"] = "p-the-new-alice"
+	ledger.mu.Unlock()
+	who("rt_all", http.StatusForbidden)
+	who("rt_carol", http.StatusOK)
+
+	ledger.mu.Lock()
+	ledger.err = errors.New("roster does not load")
+	ledger.mu.Unlock()
+	who("rt_carol", http.StatusServiceUnavailable)
 }

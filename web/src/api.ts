@@ -10,7 +10,6 @@ import {
   type Grant,
   type LiveState,
   type IdentityJournalEntry,
-  type IdentityMapping,
   type IdentityView,
   type Inventory,
   type Listing,
@@ -390,20 +389,8 @@ export const api = {
   adminIdentities: (signal?: AbortSignal) =>
     request<IdentityView>('/api/admin/identities', { signal }),
 
-
   adminIdentityJournal: (signal?: AbortSignal) =>
     request<{ entries: IdentityJournalEntry[] }>('/api/admin/identities/journal', { signal }),
-
-  approveIdentity: (account: string, issuer: string, subject: string) =>
-    request<IdentityMapping>('/api/admin/identities', {
-      method: 'POST',
-      body: { account, issuer, subject },
-    }),
-
-  discardIdentityRequest: (issuer: string, subject: string) => {
-    const q = new URLSearchParams({ issuer, subject })
-    return request<void>(`/api/admin/identities/pending?${q}`, { method: 'DELETE' })
-  },
 
   forgetIdentity: (account: string) =>
     request<void>(`/api/admin/identities/${encodeURIComponent(account)}`, { method: 'DELETE' }),

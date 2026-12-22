@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/lesomnus/darak/internal/live"
+	"github.com/lesomnus/darak/internal/run"
 )
 
 // Team membership, delegated.
@@ -142,11 +143,20 @@ type DeclaredUser struct {
 	// StatusOrigin is "live" when the live layer suspended this account, and
 	// empty when the status is git's.
 	StatusOrigin string `json:"status_origin,omitempty"`
+	// SSOSubject is whose this account is at the identity provider — that
+	// person's `sub` — where git declares it, and empty where it does not.
+	SSOSubject string `json:"sso_subject,omitempty"`
 }
 
 // Declaration reads the roster.
 func (a *Admin) Declaration(ctx context.Context) (*Declaration, error) {
-	out, err := a.cfg.Runner.Run(ctx, "", a.cfg.UsersyncBin, "roster")
+	return ReadDeclaration(ctx, a.cfg.Runner, a.cfg.UsersyncBin)
+}
+
+// ReadDeclaration runs `usersync roster` and reads what it prints. It is
+// Declaration for a caller that has no Admin.
+func ReadDeclaration(ctx context.Context, runner run.Runner, usersyncBin string) (*Declaration, error) {
+	out, err := runner.Run(ctx, "", usersyncBin, "roster")
 	if err != nil {
 		return nil, fmt.Errorf("admin: read the roster: %w", err)
 	}
