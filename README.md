@@ -81,6 +81,24 @@ docker pull ghcr.io/lesomnus/darak:edge
 The tests are stages of the production Dockerfile, so CI gates on the same
 layers the shipped image is made of rather than on a separate checkout.
 
+Every image CI pushes carries a CycloneDX SBOM
+([lesomnus/sbom-attach](https://github.com/lesomnus/sbom-attach)): the Debian
+packages, the Go modules of darak, darak-helper and usersync, and the
+interface's npm packages, which the bundle hides from a scan of the image. It is
+attached twice — as a plain referrer, and as a cosign attestation signed keylessly
+by `ci.yaml` on `main`:
+
+```sh
+oras discover ghcr.io/lesomnus/darak@sha256:…      # the referrer
+cosign verify-attestation --type cyclonedx \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/lesomnus/darak/.github/workflows/ci.yaml@refs/heads/main \
+  ghcr.io/lesomnus/darak@sha256:…
+```
+
+The signature says the document came from this workflow and has not changed,
+not that it is complete.
+
 Root is required: helpers are started as the requesting user. `winbindd` must be
 running even on a standalone Samba, because `ntlm_auth` is a winbind client.
 
