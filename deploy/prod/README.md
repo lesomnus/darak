@@ -62,11 +62,14 @@ DARAK_BRAND_LOGO=/etc/darak/logo.svg
 선택입니다. `DARAK_OIDC_ISSUER`가 비어 있으면 버튼도 없고 `/api/sso/*`는 전부 404이며, 지금까지처럼 모두 비밀번호로 들어옵니다.
 
 ```
-DARAK_OIDC_ISSUER=https://login.microsoftonline.com/<tenant-id>/v2.0
+DARAK_OIDC_ISSUER=https://sso.example.com
 DARAK_OIDC_CLIENT_ID=...
 DARAK_OIDC_REDIRECT_URL=https://darak.example.com/api/sso/callback
+DARAK_OIDC_EMAIL_DOMAINS=example.com
 DARAK_OIDC_CLIENT_SECRET_FILE=/run/secrets/oidc_client_secret
 ```
+
+`DARAK_OIDC_EMAIL_DOMAINS`는 **필수**이고, 없으면 기동을 거부합니다. 주소가 계정을 정하므로, 이 조직이 관리하지 않는 도메인의 주소는 읽지도 않아야 합니다.
 
 ### 켜도 바뀌지 않는 것
 
@@ -76,40 +79,41 @@ DARAK_OIDC_CLIENT_SECRET_FILE=/run/secrets/oidc_client_secret
 
 **SMB는 아무것도 바뀌지 않습니다.** SMB 인증에는 OIDC 토큰이 들어갈 자리가 없습니다. 그래서 **이 기능은 서버를 인터넷에 노출해도 된다는 뜻이 아닙니다** — SMB 경로는 여전히 비밀번호 하나입니다.
 
-### 등록 흐름
+### 어느 계정인가
 
-1. 아직 등록되지 않은 사람이 SSO 버튼을 누릅니다 → **로그인되지 않고**, 요청만 기록됩니다. 화면에는 인식된 주소와 "비밀번호로는 지금도 들어올 수 있다"가 표시됩니다
-2. 관리자가 운영 페이지의 **회사 계정(SSO)** 패널에서 그 요청에 계정을 지정합니다
-3. 그 사람이 다시 SSO로 들어오면 로그인됩니다. 이때 IdP의 불변 식별자(`sub`)가 고정되고, **이후로는 주소가 아니라 그 식별자가 인증합니다**
+계정은 roster가 정합니다(lesomnus/darak#59).
 
-주소를 미리 받아 적는 절차가 없는 것이 요점입니다. IdP가 실제로 무엇을 주장하는지(어느 클레임, 어떤 대소문자, 여러 주소 중 무엇)는 미리 알 수 없고, 어긋나면 **비밀번호를 틀린 것과 구별되지 않는 401**이 됩니다.
+1. **이름.** IdP가 확인한 주소(허용 도메인이고 `email_verified`가 거짓이 아닌 것)의 `@` 앞부분이 계정 이름입니다. 그 계정이 있으면 들어옵니다. 없으면 "관리자에게 요청해 주세요"가 나오고, 아무것도 기록되지 않습니다 — darak은 계정을 만들지 않습니다.
+2. **사람.** roster의 사용자 항목에 `sso_subject`(그 사람의 IdP `sub`)가 있으면 **이름과 번호가 둘 다** 맞아야 들어옵니다.
 
-`sub` 고정이 막는 것은 하나 더 있습니다 — 퇴사자의 주소가 나중에 신입에게 재할당되는 경우. 고정된 것과 다른 `sub`가 같은 주소를 들고 오면 거부되고 로그에 남습니다.
+```yaml
+users:
+  - { name: alice, uid: 3001, sso_subject: 01a08b1a-3bb3-8fbb-9102-f4c0ebcc253c }
+```
 
-### 테넌트를 반드시 고정하세요
+번호는 운영 페이지의 **회사 계정(SSO)** 패널에서 그 사람의 최근 로그인을 보고 옮겨 적습니다. roster(git)에서만 바꿀 수 있고 live layer로는 바꿀 수 없습니다. 이 키를 쓰려면 웹과 SMB 양쪽의 usersync가 그것을 알아야 합니다(usersync#44 이후).
 
-발급자 URL에 테넌트 id가 들어 있으면(`.../<tenant-id>/v2.0`) `iss` 검사가 이미 고정합니다. **`/common`, `/organizations`, `/consumers`를 쓴다면 `DARAK_OIDC_TENANT`가 필수이고, 없으면 기동을 거부합니다.** 그 발급자들은 **아무 디렉터리의 토큰이나 정상 검증**하며, 각 테넌트가 자기 사용자에게 붙인 주소를 그대로 주장합니다 — 테넌트 검사가 없으면 주소를 식별자로 쓰는 것 자체가 무의미합니다.
+주소들이 서로 다른 두 계정을 가리키면 고르지 않고 거부합니다. roster를 읽을 수 없으면 로그인을 거부합니다("잠시 후 다시") — 번호가 적혔는지 모르는 채로 들여보내지 않습니다.
+
+SSO 설정은 웹에서 바꿀 수 없고, 그럴 라우트도 없습니다. 관리 페이지에서 발급자를 바꿀 수 있으면 그 페이지가 곧 자기 자신에게 계정을 발급하는 경로가 됩니다.
+
+#### 번호를 적지 않은 계정의 위험
+
+**그 주소를 가진 사람이면 누구나 들어옵니다.** 회사가 퇴사자의 주소를 나중에 다른 사람에게 주면, roster의 그 계정이 살아 있는 동안 새 사람이 그 계정으로 들어옵니다. 이것은 막지 않고 운영으로 다룹니다.
+
+- 퇴사 때 `status: disabled`. 지금도 하는 절차이고, SMB·비밀번호·SSO가 함께 닫힙니다.
+- 주소를 다시 줄 때는 새 사람에게 새 계정 이름을 주거나, 계정에 `sso_subject`를 적습니다.
+- IdP에서 남의 주소를 바꿀 수 있는 사람은 그 이름의 계정으로 들어올 수 있습니다. IdP를 믿는다는 전제와 같습니다.
+
+다른 사람이 같은 계정에 로그인하면 로그(`a different person signed in to an account with the company account`)와 `identity-journal.jsonl`에 남습니다.
+
+### 멀티테넌트 발급자는 쓸 수 없습니다
+
+`/common`, `/organizations`, `/consumers` 발급자는 기동을 거부합니다. 그 발급자들은 **아무 디렉터리의 토큰이나 정상 검증**하며, 각 테넌트가 자기 사용자에게 붙인 주소를 그대로 주장합니다. 테넌트 id가 들어간 발급자(`.../<tenant-id>/v2.0`)는 `iss` 검사가 디렉터리를 고정합니다.
 
 ### 발급자 바꾸기
 
-계정은 첫 SSO 로그인 때 `(iss, sub)`로 고정됩니다. 그래서 발급자만 바꾸면 **이미 SSO를 쓰던 사람이 전부 거부됩니다** — 새 발급자의 처음 보는 `sub`가 이미 임자가 있는 주소를 들고 오는 것은, 퇴사자의 주소가 재할당된 것과 똑같이 생겼습니다.
-
-새 발급자가 예전 발급자로 사람을 보내 본인 확인을 하는 구조(예: Entra 앞에 [roster](https://github.com/lesomnus/roster)와 Hydra를 세운 경우)라면, 이 사람이 예전에 누구였는지를 토큰이 말해줄 수 있습니다.
-
-```
-DARAK_OIDC_ISSUER=https://sso.example.com
-DARAK_OIDC_CLIENT_ID=darak
-DARAK_OIDC_REDIRECT_URL=https://darak.example.com/api/sso/callback
-# <새 발급자가 예전 발급자를 부르는 이름>=<고정할 때 쓰인 발급자 URL 그대로>
-DARAK_OIDC_PREVIOUS_ISSUER=entra=https://login.microsoftonline.com/<tenant-id>/v2.0
-```
-
-`identities` scope를 요청하고, 그 클레임의 `entra:<sub>`가 **예전 고정과 글자 그대로 일치하는 계정만** 이어줍니다. 주소는 이 판단에 쓰지 않으므로, 주소만 물려받은 사람은 지금처럼 거부됩니다.
-
-- 발급자에 등록한 클라이언트가 `identities` scope를 가져야 합니다. 없으면 로그인이 `invalid_scope`로 실패합니다.
-- **새 발급자가 예전 발급자에 쓰는 client id가 darak이 쓰던 것과 같아야 합니다.** Entra의 `sub`는 앱마다 다른 값입니다.
-- 예전 고정은 지우지 않고 남겨둡니다. 발급자 설정을 되돌리면 그대로 다시 쓰입니다.
-- SSO를 쓰던 사람이 모두 한 번씩 로그인하면 `DARAK_OIDC_PREVIOUS_ISSUER`를 뺍니다. 그 뒤로는 새 `sub`만으로 로그인됩니다.
+계정이 주소의 이름으로 정해지므로, 발급자를 바꿔도 이름만 적힌 계정은 그대로 이어집니다. `sso_subject`를 적은 계정은 새 발급자의 번호로 고쳐야 합니다 — `sub`는 발급자마다 다릅니다. 개인 키는 각자 새 발급자로 웹에 한 번 로그인한 뒤부터 다시 됩니다.
 
 ### 시크릿
 
@@ -117,31 +121,18 @@ DARAK_OIDC_PREVIOUS_ISSUER=entra=https://login.microsoftonline.com/<tenant-id>/v
 
 **명령줄 인자로는 절대 들어가지 않고, 환경변수로 남지도 않습니다.** argv는 `/proc`으로 누구나 읽고, 헬퍼 프로세스는 서버에서 exec되어 환경을 물려받으므로 — 환경에 남겨두면 이 서버가 권한으로 갈라놓으려는 바로 그 사용자들이 자기 헬퍼의 `/proc/self/environ`으로 읽을 수 있습니다.
 
-### 리버스 프록시가 로그인시키기 (forward-auth)
+### 이전 버전에서 올릴 때
 
-조직에 이미 SSO 프록시(예: Traefik `ForwardAuth` + oauth2-proxy)가 있다면, darak가 자체 코드 플로우를 돌리는 대신 **그 프록시가 인증하고 검증된 id_token을 `Authorization` 헤더로 넘겨주게** 할 수 있습니다. 앱마다 redirect URI를 등록하거나 client secret을 두지 않아도 됩니다 — IdP 앱은 프록시가 하나만 소유합니다.
+예전에는 첫 SSO 로그인 때 `sub`를 계정에 고정하고(`identities.json`), 맞지 않으면 승인 대기로 보냈습니다. 이제 그 파일은 `sso-logins.json`이 아직 없을 때 **한 번 읽어** 지금 발급자에서의 `sub`만 가져옵니다(배포 뒤에도 키가 끊기지 않게). 고치지도 지우지도 않으므로, 이전 이미지로 되돌리면 그대로 다시 쓰입니다. 승인 대기열(`identity-requests.json`)은 읽지 않습니다.
 
-```
-DARAK_OIDC_ISSUER=https://login.microsoftonline.com/<tenant-id>/v2.0
-DARAK_OIDC_CLIENT_ID=<프록시의 client id>   # 이 모드에선 토큰의 audience 로 쓰입니다
-DARAK_OIDC_TENANT=<tenant-id>
-DARAK_OIDC_EMAIL_DOMAINS=example.com
-DARAK_SSO_FORWARD_AUTH=1                    # 코드 플로우 대신 프록시를 신뢰
-```
+더는 쓰지 않는 설정입니다.
 
-`DARAK_SSO_FORWARD_AUTH=1`이면 `DARAK_OIDC_REDIRECT_URL`도 `DARAK_OIDC_CLIENT_SECRET*`도 필요 없습니다. 로그인 버튼(UI는 `/api/sso/login` 하나만 압니다)은 프록시가 지키는 `/api/sso/forward`로 넘기고, 거기서 프록시가 넘긴 Bearer id_token을 darak가 **테넌트 JWKS로 검증**한 뒤 나머지(신원 매핑·계정 게이트·세션)는 코드 플로우와 완전히 같은 길을 탑니다.
-
-**신뢰 경계는 서명 검증입니다, 네트워크가 아니라.** darak를 프록시를 거치지 않고 직접 때려 헤더를 위조해도, 테넌트가 이 audience로 실제 발급한 토큰이 아니면 세션이 생기지 않습니다. 그래서 이 모드는 darak가 프록시 뒤에 있다고 **가정만** 하지 않고 매번 토큰을 검증합니다.
-
-프록시가 `/api/sso/forward`에 `Authorization: Bearer <id_token>`을 실어 보내도록 미들웨어의 `authResponseHeaders`에 `Authorization`을 포함시키세요(oauth2-proxy는 `set_authorization_header = true`). 그리고 그 경로만 인증 미들웨어 뒤에 두어야 비밀번호 폴백(그 외 경로)이 살아 있습니다. **SMB(445)는 이 모드에서도 비밀번호뿐**입니다 — HTTP forward-auth가 낄 자리가 없습니다.
-
-### 계정이 없는 사람
-
-darak은 계정을 만들지 않습니다. roster에 없는 사람이 SSO로 들어오면 **승인 대기**에 기록되고,
-관리자가 roster에 계정을 추가한 뒤 운영 페이지에서 그 신원을 계정에 연결합니다.
-`DARAK_SSO_TRUST_EMAIL=1`이면 회사 주소가 이미 있는 계정 이름과 맞을 때 승인 없이 연결됩니다.
-
-**웹에서는 수정할 수 없고, 그럴 라우트도 없습니다.** 관리 페이지에서 엔드포인트 주소를 바꿀 수 있으면 그 페이지가 곧 자기 자신에게 계정을 발급하는 경로가 됩니다.
+| 설정 | 이제 |
+|---|---|
+| `DARAK_SSO_FORWARD_AUTH=1` | 기동을 거부합니다. 프록시의 `/api/sso/forward` 라우트도 지웁니다 |
+| `DARAK_OIDC_TENANT` | 무시합니다. 멀티테넌트 발급자는 아예 거부합니다 |
+| `DARAK_OIDC_PREVIOUS_ISSUER` | 무시합니다. 이 이미지로 바꾼 뒤에 발급자 클라이언트의 `identities` scope도 빼도 됩니다 |
+| `DARAK_SSO_TRUST_EMAIL` | 무시합니다. 기본 동작이 되었습니다 |
 
 ### 개인 키 — 비밀번호 없이 스크립트에서
 
@@ -180,7 +171,7 @@ roster --as admin control key add --narrowed nas      # DARAK_TOKEN_ROSTER_KEY_F
 
 ### 백업
 
-`identities.json`(승인된 매핑)이 상태 볼륨에 있습니다. 잃으면 **모두 비밀번호 로그인으로 강등**될 뿐이고 파일 접근은 영향받지 않습니다 — 다시 승인하면 됩니다. `identity-journal.jsonl`은 누가 언제 어떤 매핑을 붙였는지의 기록이고, roster를 git에서 관리하는 대신 잃은 `git blame`을 대신합니다.
+`sso-logins.json`은 계정마다 마지막으로 SSO로 로그인한 사람의 기록이고, 키가 어느 계정의 것인지 찾는 데 쓰입니다. 잃으면 각자 웹에 한 번 다시 로그인할 때까지 **키만** 안 되고, 로그인·파일·SMB는 영향이 없습니다. `identity-journal.jsonl`은 누가 언제 어느 계정에 처음 로그인했는지의 기록입니다.
 
 ## 운영 페이지
 

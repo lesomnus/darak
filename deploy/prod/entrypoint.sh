@@ -135,44 +135,37 @@ fi
 # Signing in with the company account. Off unless an issuer is given.
 #
 # It adds a way to prove WHO somebody is and nothing else: which account that is
-# comes from the mapping in the state directory, and whether that account may
-# sign in is still answered by tdbsam on every attempt (the gate reads it with
-# pdbedit). So `status: disabled` in the roster keeps closing SMB and the web
-# together.
+# comes from the roster — the name in their address, and their `sub` where the
+# roster declares one (lesomnus/darak#59) — and whether that account may sign in
+# is still answered by tdbsam on every attempt (the gate reads it with pdbedit).
+# So `status: disabled` in the roster keeps closing SMB and the web together.
 if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 	[[ -n ${DARAK_OIDC_CLIENT_ID:-} ]] || die "DARAK_OIDC_ISSUER is set but DARAK_OIDC_CLIENT_ID is not"
+	[[ -n ${DARAK_OIDC_REDIRECT_URL:-} ]] ||
+		die "DARAK_OIDC_ISSUER is set but DARAK_OIDC_REDIRECT_URL is not — it must be the address a browser actually reaches this server on, e.g. https://darak.example.com/api/sso/callback"
+	# An address's local part names the account it signs in to, so only
+	# addresses in domains this organisation controls may be read at all.
+	[[ -n ${DARAK_OIDC_EMAIL_DOMAINS:-} ]] ||
+		die "DARAK_OIDC_ISSUER is set but DARAK_OIDC_EMAIL_DOMAINS is not — an address names the account it signs in to, so say which domains are yours (e.g. example.com)"
+	# A reverse proxy signing people in is gone (darak#59). Starting anyway
+	# would draw a button that leads nowhere.
+	[[ ${DARAK_SSO_FORWARD_AUTH:-} != "1" ]] ||
+		die "DARAK_SSO_FORWARD_AUTH is gone: darak signs people in itself now. Remove it, and the proxy's route to /api/sso/forward"
+	# Settings that no longer do anything, said once and otherwise ignored, so
+	# that a deployment can drop them after the image rather than with it.
+	for gone in DARAK_OIDC_TENANT DARAK_OIDC_PREVIOUS_ISSUER DARAK_SSO_TRUST_EMAIL; do
+		[[ -z ${!gone:-} ]] || log "$gone is no longer used and is ignored (darak#59); it can be removed"
+	done
 
 	args+=(
 		-oidc-issuer "$DARAK_OIDC_ISSUER"
 		-oidc-client-id "$DARAK_OIDC_CLIENT_ID"
-		-identities "$STATE_DIR/identities.json"
-		-identity-requests "$STATE_DIR/identity-requests.json"
+		-oidc-redirect-url "$DARAK_OIDC_REDIRECT_URL"
+		-oidc-email-domains "$DARAK_OIDC_EMAIL_DOMAINS"
+		-sso-logins "$STATE_DIR/sso-logins.json"
+		-sso-old-pins "$STATE_DIR/identities.json"
 		-identity-journal "$STATE_DIR/identity-journal.jsonl"
 	)
-
-	if [[ ${DARAK_SSO_FORWARD_AUTH:-} == "1" ]]; then
-		args+=(-sso-forward-auth)
-	else
-		[[ -n ${DARAK_OIDC_REDIRECT_URL:-} ]] ||
-			die "DARAK_OIDC_ISSUER is set but DARAK_OIDC_REDIRECT_URL is not — it must be the address a browser actually reaches this server on, e.g. https://darak.example.com/api/sso/callback (or set DARAK_SSO_FORWARD_AUTH=1 to let a reverse proxy do the flow)"
-		args+=(-oidc-redirect-url "$DARAK_OIDC_REDIRECT_URL")
-	fi
-	if [[ -n ${DARAK_OIDC_TENANT:-} ]]; then
-		args+=(-oidc-tenant "$DARAK_OIDC_TENANT")
-	fi
-	if [[ -n ${DARAK_OIDC_EMAIL_DOMAINS:-} ]]; then
-		args+=(-oidc-email-domains "$DARAK_OIDC_EMAIL_DOMAINS")
-	fi
-	# While changing issuers: who people were pinned as under the one before,
-	# as <provider>=<issuer URL>. See deploy/prod/README.md.
-	if [[ -n ${DARAK_OIDC_PREVIOUS_ISSUER:-} ]]; then
-		args+=(-oidc-previous-issuer "$DARAK_OIDC_PREVIOUS_ISSUER")
-	fi
-	if [[ ${DARAK_SSO_TRUST_EMAIL:-} == "1" ]]; then
-		[[ -n ${DARAK_OIDC_EMAIL_DOMAINS:-} ]] ||
-			die "DARAK_SSO_TRUST_EMAIL=1 needs DARAK_OIDC_EMAIL_DOMAINS — trusting an address to name an account is only safe within domains you control"
-		args+=(-sso-trust-email)
-	fi
 
 	# People's keys, checked at the identity service whose issuer this is. The
 	# key file stays where it is mounted: root reads it, and the helpers, which

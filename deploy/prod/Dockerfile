@@ -56,7 +56,10 @@
 # that uses it lands.
 # b659740 adds `create: true` on a share (usersync#39) and retries blocked
 # shares every minute — same reason: the key has to be known here first.
-ARG USERSYNC_VERSION=b6597409d5b9afee7dc92ab2f45bf4145c4a62d1
+# 35fa718 adds users[].sso_subject (usersync#44), which `usersync roster` prints
+# and internal/admin/ledger.go reads: whose an account is, where the roster says
+# (darak#59). The key is strict, so it has to be known here first as well.
+ARG USERSYNC_VERSION=35fa7185e4af28c39b1cf7c374a7c2bec3174177
 
 FROM golang:1.27-trixie AS build
 WORKDIR /src

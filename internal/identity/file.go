@@ -1,6 +1,6 @@
 //darak:local-state
 //
-// This file resolves two paths, which the rest of the server must never do. The
+// This file resolves paths, which the rest of the server must never do. The
 // exemption is the same one internal/share/file.go carries and rests on the same
 // two facts: the paths come from command-line flags rather than from a request,
 // and they name server state rather than anything in the served tree. No user
@@ -24,80 +24,77 @@ import (
 	"github.com/lesomnus/darak/internal/statefile"
 )
 
-// NewFileStore loads the approved mappings from path, or starts empty if there
-// is no file yet, and persists every change back to it.
+// OpenLogins loads the sign-in record from path, or starts it, and persists
+// every change back to it.
 //
-// A missing file is the normal first run: nobody has been approved. A malformed
-// one is an error, because starting empty would tell every approved person that
-// their address is unknown, and the fix — restoring the file — is not something
-// they can do from the login page.
-func NewFileStore(path string) (*Store, error) {
-	s := NewStore()
+// When there is no record yet and the mapping file darak kept before (legacy)
+// exists, the record starts from who each account was pinned to at issuer
+// (FromPins), so that keys keep finding their accounts across the upgrade. The
+// old file is read and nothing else: going back to an older darak finds it as it
+// was. What was brought over is returned, for the journal.
+//
+// A missing file is the normal first run. A malformed one is an error, because
+// starting empty would end every key's way to its account without saying why.
+func OpenLogins(path, legacy, issuer string) (*Logins, []Login, error) {
+	s := NewLogins()
 	s.guard = statefile.New(path)
-	// The initial load goes through guard: it fails fast on a malformed file (a
-	// missing one is fine, a broken one is not) and primes the reload cache.
+	_, statErr := os.Stat(path)
 	s.mu.Lock()
 	err := s.guard.Fresh(s.loadLocked)
 	s.mu.Unlock()
 	if err != nil {
-		return nil, fmt.Errorf("identity: %s: %w", path, err)
+		return nil, nil, fmt.Errorf("identity: %s: %w", path, err)
 	}
-	return s, nil
-}
-
-// NewFileQueue loads the pending requests from path.
-//
-// Unlike the mapping store, a broken file here is a warning rather than a
-// refusal: the queue grants nothing, and the alternative is letting unreviewed
-// input decide whether the server starts. The caller gets the error and decides;
-// cmd/darak logs it and carries on with an empty queue.
-func NewFileQueue(path string) (*Queue, error) {
-	q := NewQueue()
-	q.guard = statefile.New(path)
-
-	// The queue tolerates a broken file rather than refusing to start over it, so
-	// unlike the mapping store it does the initial read itself: on any load error
-	// it keeps the empty in-memory queue and reports the problem, and Seen primes
-	// the reload cache so reads do not re-hit the same bad bytes. The next write
-	// replaces the file with a good one.
-	var loadErr error
-	data, err := os.ReadFile(path)
-	switch {
-	case err == nil:
-		loadErr = q.Load(data)
-	case errors.Is(err, os.ErrNotExist):
-	default:
-		loadErr = err
+	if legacy == "" || !errors.Is(statErr, os.ErrNotExist) {
+		return s, nil, nil
 	}
-	q.guard.Seen()
-	if loadErr != nil {
-		return q, fmt.Errorf("identity: %s: %w", path, loadErr)
+	data, err := os.ReadFile(legacy)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil, nil
 	}
-	return q, nil
+	if err != nil {
+		return nil, nil, fmt.Errorf("identity: %s: %w", legacy, err)
+	}
+	list, err := FromPins(data, issuer)
+	if err != nil {
+		return nil, nil, fmt.Errorf("identity: %s: %w", legacy, err)
+	}
+	added, err := s.seed(list)
+	if err != nil {
+		return nil, nil, fmt.Errorf("identity: %s: %w", path, err)
+	}
+	return s, added, nil
 }
 
 // JournalEntry is one change to who may sign in as whom.
 type JournalEntry struct {
 	At time.Time `json:"at"`
 	// By is the administrator who made the change, or empty when the server did
-	// it on its own — pinning a subject at first sign-in is the server's doing,
-	// and reads wrong attributed to whoever last touched the page.
+	// it on its own — recording a sign-in is the server's doing, and reads wrong
+	// attributed to whoever last touched the page.
 	By string `json:"by,omitempty"`
-	// Action is approve, forget, pin, link, attach, trust-email or discard.
+	// Action is sign-in (a subject that did not answer for the account before
+	// signed in to it), import (brought over from the pins at an upgrade) or
+	// forget. Entries written before lesomnus/darak#59 also say approve, pin,
+	// link, attach, trust-email or discard.
 	Action  string   `json:"action"`
 	Account string   `json:"account,omitempty"`
 	Issuer  string   `json:"issuer,omitempty"`
 	Subject string   `json:"subject,omitempty"`
 	Emails  []string `json:"emails,omitempty"`
+	// Was is the subject the account answered to before a sign-in by another.
+	Was string `json:"was,omitempty"`
+	// Declared is true when the roster names this subject for the account, so
+	// the sign-in was matched on both the name and the subject.
+	Declared bool `json:"declared,omitempty"`
 }
 
-// Journal is an append-only record of every change to the mappings.
+// Journal is an append-only record of who started signing in to which account.
 //
-// This is what the decision to keep the mapping out of git costs, bought back.
-// A roster entry answers "who added this, and when" through `git blame`; a file
-// the application rewrites answers it not at all — the previous contents are
-// simply gone. Since every line of that file is a statement about who may sign
-// in as whom, the history has to exist somewhere, and this is it.
+// The sign-in record is rewritten in place, so on its own it cannot say who an
+// account answered to last month. A different person taking over an account the
+// roster names by address only is exactly what a reassigned address looks like,
+// and this is where that can be found afterwards.
 //
 // It is JSONL in the same directory as the store, for the reason the activity
 // log is: copying the directory is the whole of backing it up.
@@ -117,7 +114,7 @@ func NewJournal(path string) (*Journal, error) {
 // Append records one change.
 //
 // Failure is returned rather than swallowed, but callers treat it as a warning:
-// refusing an approval because the note about it could not be written would
+// refusing a sign-in because the note about it could not be written would
 // make the audit trail able to take the feature down.
 func (j *Journal) Append(e JournalEntry) error {
 	if j == nil {

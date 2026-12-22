@@ -147,10 +147,25 @@ func (s *Server) keyringOnly(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// personOf is who an account is at the service, where it has signed in through
-// it. One that never did has no keys and can have none.
-func (s *Server) personOf(account string) (string, bool) {
-	return s.cfg.Identities.SubjectAt(account, s.cfg.SSO.Issuer())
+// personOf is who an account is at the service: whoever last signed in to it
+// through it. One nobody did has no keys and can have none. Where the roster
+// declares somebody else for the account, the record is from before that, and
+// that person's keys are not this account's to see or end; nor are anybody's
+// while the roster cannot be read.
+func (s *Server) personOf(ctx context.Context, account string) (string, bool) {
+	person, ok := s.cfg.Logins.SubjectOf(account, s.cfg.SSO.Issuer())
+	if !ok {
+		return "", false
+	}
+	declared, err := s.cfg.Ledger.Subject(ctx, account)
+	if err != nil {
+		slog.Warn("could not read whose an account is, for its keys", "account", account, "err", err)
+		return "", false
+	}
+	if declared != "" && declared != person {
+		return "", false
+	}
+	return person, true
 }
 
 // keyError is an answer the page has words for. The code is for it, and the
@@ -181,7 +196,7 @@ type keyView struct {
 // listKeys answers an account's keys.
 func (s *Server) listKeys(w http.ResponseWriter, r *http.Request, account string) {
 	w.Header().Set("Cache-Control", "no-store")
-	person, ok := s.personOf(account)
+	person, ok := s.personOf(r.Context(), account)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{"linked": false, "keys": []keyView{}})
 		return
@@ -211,7 +226,7 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request, account string
 
 // endKey ends one of an account's keys, for them or for an administrator.
 func (s *Server) endKey(w http.ResponseWriter, r *http.Request, account, key string) {
-	person, ok := s.personOf(account)
+	person, ok := s.personOf(r.Context(), account)
 	if !ok {
 		keyError(w, http.StatusNotFound, "none", "no such key")
 		return
@@ -276,7 +291,7 @@ func (s *Server) handleKeyAsk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	account := userOf(r)
-	person, ok := s.personOf(account)
+	person, ok := s.personOf(r.Context(), account)
 	if !ok {
 		keyError(w, http.StatusConflict, "unlinked", "this account is not linked to a company account yet; sign in with it once")
 		return

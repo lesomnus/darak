@@ -94,7 +94,6 @@ POST   /api/password           {"current":..., "new":...} — asks for the curre
 
 GET    /api/sso/login          off unless -oidc-issuer is set, 404 otherwise
 GET    /api/sso/callback       identity in, account name out; the gate decides
-GET    /api/sso/forward        forward-auth: a trusted proxy's verified id_token
 GET    /api/sso/notice         one-off message for the page it redirects to
 
 GET    /api/branding           no session — the login page carries the mark too
@@ -152,18 +151,17 @@ at `/dav/` for tools that speak WebDAV ([`docs/webdav.md`](docs/webdav.md)), and
 with `-token-audience` an app somebody is signed in to can use them as that person
 ([`docs/apps.md`](docs/apps.md)).
 
-An SSO sign-in resolves to an account by, in order: the directory subject if it
-has been seen before; who the issuer says they were at the one before it, while
-a deployment is changing issuers (`-oidc-previous-issuer`); an address an
-operator has approved (which pins the subject); otherwise the request is queued for an operator — darak makes no
-accounts. `-sso-trust-email` inserts one more step before the queue — an
-EXISTING account whose name a trusted-domain address derives is bound on the spot, no approval — so a roster a
-directory already lists does not need an operator to rubber-stamp each member's
-first sign-in. It is opt-in and refuses to start without `-oidc-email-domains`,
-because trusting an address to name an account is only sound within domains you
-control; the subject still pins on first use, so a later reassignment of a
-departed member's address cannot ride in on it (and `status: disabled` closes
-the account regardless).
+The roster decides which account an SSO sign-in is. The part of a verified
+address before the `@`, in one of `-oidc-email-domains` (required), names the
+account if it exists; if the roster gives that user an `sso_subject`, the
+issuer's `sub` must be that too, or the sign-in is refused. Nothing is pinned
+and nothing waits for an operator — darak makes no accounts, and an address
+with no account is told so. An account with only its name in the roster is
+whoever holds the address: a departed member's address given to somebody else
+opens it, which `status: disabled` or an `sso_subject` prevents. darak keeps
+which `sub` last signed in to each account (`-sso-logins`), because a key says
+only its person; a key is checked against the roster's `sso_subject` again.
+While the roster cannot be read, SSO and keys are refused and passwords work.
 
 ## The interface
 

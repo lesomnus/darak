@@ -452,3 +452,43 @@ func containsCall(calls []string, want string) bool {
 	}
 	return false
 }
+
+// The operator's view puts what the roster declares beside who last signed in,
+// and drops a record when told to, so that no key reaches the account until
+// somebody signs in to it again.
+func TestTheOperatorSeesWhoSignedInToWhat(t *testing.T) {
+	keyed, _, _ := withKeys(t)
+	h, _, _, _ := liveHarness(t, keyed)
+	alice := h.login("alice")
+
+	rec := h.do("GET", "/api/admin/identities", nil, alice)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET = %d %s", rec.Code, rec.Body)
+	}
+	var view struct {
+		Issuer   string        `json:"issuer"`
+		Accounts []IdentityRow `json:"accounts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.Issuer != keyIssuer || len(view.Accounts) != 2 {
+		t.Fatalf("view = %+v", view)
+	}
+	for i, want := range []string{"alice", "carol"} {
+		got := view.Accounts[i]
+		if got.Account != want || got.Status != "active" || got.Login == nil || got.Login.Subject != "p-"+want {
+			t.Errorf("[%d] = %+v", i, got)
+		}
+	}
+
+	if rec := h.do("DELETE", "/api/admin/identities/carol", nil, alice); rec.Code != http.StatusNoContent {
+		t.Fatalf("forget = %d %s", rec.Code, rec.Body)
+	}
+	if rec := h.with("GET", "/api/whoami", "Bearer rt_carol", "", nil); rec.Code != http.StatusForbidden {
+		t.Errorf("carol's key after her record was forgotten = %d", rec.Code)
+	}
+	if rec := h.do("DELETE", "/api/admin/identities/carol", nil, alice); rec.Code != http.StatusNotFound {
+		t.Errorf("forgetting it again = %d", rec.Code)
+	}
+}

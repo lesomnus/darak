@@ -87,11 +87,7 @@ func realMain() error {
 		oidcClientID   = flag.String("oidc-client-id", "", "the application registered with the provider")
 		oidcSecretFile = flag.String("oidc-client-secret-file", "", "file holding the client secret; a file rather than a flag because argv is world-readable through /proc")
 		oidcRedirect   = flag.String("oidc-redirect-url", "", "the callback URL registered with the provider, e.g. https://darak.example.com/api/sso/callback")
-		oidcTenant     = flag.String("oidc-tenant", "", "required `tid` claim; mandatory for the multi-tenant Microsoft endpoints, where the issuer names no directory")
-		oidcDomains    = flag.String("oidc-email-domains", "", "comma-separated address domains to accept; empty accepts every address the tenant asserts")
-		oidcPrevious   = flag.String("oidc-previous-issuer", "", "while changing issuers: `<provider>=<issuer URL>`, the issuer people were pinned under before and what -oidc-issuer calls it. Asks for the `identities` scope, and brings an account over only when the new issuer says its person is the one pinned; no address is trusted for it. Leave it out once everybody has signed in")
-		oidcForward    = flag.Bool("sso-forward-auth", false, "trust a reverse proxy (oauth2-proxy behind Traefik ForwardAuth) that authenticates and hands the verified id_token on the Authorization header; darak still verifies it. No client secret or redirect URL is used; -oidc-client-id is the audience the token must carry (the proxy's client id)")
-		ssoTrustEmail  = flag.Bool("sso-trust-email", false, "bind an EXISTING account to an SSO identity on first sign-in without operator approval, when a trusted-domain address derives that account's name. Removes the approval step for members the roster already has; new identities still go through approval. Requires -oidc-email-domains (refused without it)")
+		oidcDomains    = flag.String("oidc-email-domains", "", "comma-separated address domains to accept; required with -oidc-issuer, because an address's local part names the account it signs in to")
 		tokenRoster    = flag.String("token-roster", "", "the identity service's data plane over HTTP (lesomnus/roster, server.http — not roster.yaml), whose keys people may use on the file routes instead of a password. Needs -oidc-issuer to be that service's issuer. Empty takes no keys")
 		tokenKeyFile   = flag.String("token-roster-key-file", "", "file holding this server's own key at -token-roster")
 		tokenTenant    = flag.String("token-roster-tenant", "", "whose people these are at -token-roster, by alias")
@@ -99,9 +95,10 @@ func realMain() error {
 		tokenApp       = flag.String("token-roster-app", "", "what this server is called at -token-roster, by alias. With -token-roster-account, people make, see and end their keys from the web here")
 		tokenAccount   = flag.String("token-roster-account", "", "the account app of -token-roster, as a browser reaches it, e.g. https://account.example.com: where a person says yes to a key being made. Its `account.terminal` has to be on")
 		tokenAudience  = flag.String("token-audience", "", "what -oidc-issuer calls this server's API, a URL such as https://nas.example.com/api: an app somebody is signed in to may use the file routes as them with an access token for it and nothing else. It is the API's own name and must not be a client id. Needs -token-roster; empty takes none")
-		identitiesFile = flag.String("identities", "/var/lib/darak/identities.json", "where approved identity mappings are kept; must NOT be on the data volume")
-		pendingFile    = flag.String("identity-requests", "/var/lib/darak/identity-requests.json", "where unapproved sign-in requests are queued")
-		journalFile    = flag.String("identity-journal", "/var/lib/darak/identity-journal.jsonl", "append-only record of every mapping change; empty disables it")
+		loginsFile     = flag.String("sso-logins", "/var/lib/darak/sso-logins.json", "who last signed in to each account with the company account, which is what a key is matched to an account by; must NOT be on the data volume")
+		oldPinsFile    = flag.String("sso-old-pins", "/var/lib/darak/identities.json", "the mapping file darak kept before accounts were the roster's to say (lesomnus/darak#59): read once, when -sso-logins does not exist yet, so that keys keep finding their accounts. Never written. Empty reads none")
+		journalFile    = flag.String("identity-journal", "/var/lib/darak/identity-journal.jsonl", "append-only record of who started signing in to which account; empty disables it")
+		usersyncBin    = flag.String("usersync", "usersync", "the usersync binary, which reads the roster: whose an account is (sso_subject) is asked of it")
 	)
 	flag.Parse()
 
@@ -224,10 +221,11 @@ func realMain() error {
 	var adm *admin.Admin
 	if *adminGroup != "" {
 		adm, err = admin.New(admin.Config{
-			Group:      *adminGroup,
-			Root:       *root,
-			Live:       liveStore,
-			LiveStatus: *liveStatus,
+			Group:       *adminGroup,
+			Root:        *root,
+			Live:        liveStore,
+			LiveStatus:  *liveStatus,
+			UsersyncBin: *usersyncBin,
 		})
 		if err != nil {
 			return err
@@ -260,30 +258,16 @@ func realMain() error {
 	// roster continues to close SMB, the password login and this one together.
 	var (
 		ssoProvider *sso.Provider
-		identities  *identity.Store
-		pending     *identity.Queue
+		logins      *identity.Logins
+		ledger      server.Ledger
 		journal     *identity.Journal
 		gate        server.AccountGate
 	)
 	if *oidcIssuer != "" {
-		// Trust-email binds an account whenever a token carries an address whose
-		// local part names it. That is only safe if the addresses are already
-		// confined to domains this deployment controls — otherwise anyone with an
-		// address anywhere whose local part matches a member's name would be let
-		// straight in. Refuse the combination rather than run an open door.
-		if *ssoTrustEmail && *oidcDomains == "" {
-			return errors.New("-sso-trust-email requires -oidc-email-domains: trusting an address to name an account is only safe within domains you control")
-		}
 		secret := ""
 		if *oidcSecretFile != "" {
 			secret, err = sso.ReadSecret(*oidcSecretFile)
 			if err != nil {
-				return err
-			}
-		}
-		var previous *sso.Previous
-		if *oidcPrevious != "" {
-			if previous, err = sso.ParsePrevious(*oidcPrevious); err != nil {
 				return err
 			}
 		}
@@ -292,25 +276,10 @@ func realMain() error {
 			ClientID:     *oidcClientID,
 			ClientSecret: secret,
 			RedirectURL:  *oidcRedirect,
-			Tenant:       *oidcTenant,
 			Domains:      splitList(*oidcDomains),
-			ForwardAuth:  *oidcForward,
-			Previous:     previous,
 		})
 		if err != nil {
 			return err
-		}
-		// A malformed mapping file is fatal; see identity.NewFileStore. A
-		// malformed request queue is not, because it grants nothing and letting
-		// unreviewed input decide whether the server starts would be the worse
-		// failure.
-		identities, err = identity.NewFileStore(*identitiesFile)
-		if err != nil {
-			return err
-		}
-		pending, err = identity.NewFileQueue(*pendingFile)
-		if err != nil {
-			slog.Warn("starting with an empty access request queue", "err", err)
 		}
 		if *journalFile != "" {
 			journal, err = identity.NewJournal(*journalFile)
@@ -318,6 +287,23 @@ func realMain() error {
 				return err
 			}
 		}
+		// A malformed record is fatal; see identity.OpenLogins.
+		var imported []identity.Login
+		logins, imported, err = identity.OpenLogins(*loginsFile, *oldPinsFile, *oidcIssuer)
+		if err != nil {
+			return err
+		}
+		for _, l := range imported {
+			if err := journal.Append(identity.JournalEntry{
+				Action: "import", Account: l.Account, Issuer: l.Issuer, Subject: l.Subject,
+			}); err != nil {
+				slog.Warn("could not record an identity change", "err", err, "account", l.Account)
+			}
+		}
+		if len(imported) > 0 {
+			slog.Info("brought who signed in to which account over from the old pins", "accounts", len(imported), "from", *oldPinsFile)
+		}
+		ledger = admin.NewLedger(run.Exec{}, *usersyncBin)
 		theGate := auth.Gate{
 			Resolver:   helperpool.NSSResolver{},
 			Runner:     run.Exec{},
@@ -419,12 +405,10 @@ func realMain() error {
 		Auth:             auth.NTLM{Runner: run.Exec{}, Path: *ntlmAuthBin},
 		Passwords:        &auth.PasswordStore{Runner: run.Exec{}, Path: *smbpasswdBin},
 		SSO:              ssoProvider,
-		SSOForwardAuth:   *oidcForward,
-		Identities:       identities,
-		Pending:          pending,
+		Ledger:           ledger,
+		Logins:           logins,
 		Journal:          journal,
 		Gate:             gate,
-		TrustEmail:       *ssoTrustEmail,
 		SessionTTL:       *sessionTTL,
 		SecureCookies:    *secureCookies,
 		CookieKey:        cookieKey,

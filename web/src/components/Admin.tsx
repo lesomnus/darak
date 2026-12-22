@@ -167,7 +167,7 @@ export function Admin({
       )}
 
 
-      {isAdmin && sso && <Identities users={inv?.users ?? []} onError={onError} />}
+      {isAdmin && sso && <Identities onError={onError} />}
 
       {keysOf && <UserKeysDialog user={keysOf} onClose={() => setKeysOf(null)} />}
       {resetting && (
