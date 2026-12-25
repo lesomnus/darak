@@ -43,7 +43,7 @@ type Ledger struct {
 	mu       sync.Mutex
 	subjects map[string]string
 	at       time.Time // when subjects was read
-	failed   time.Time // when a read last failed, so a broken roster is not re-run on every request
+	failed   time.Time // when a failed read last ended, so a broken roster is not re-run on every request
 	err      error
 }
 
@@ -86,7 +86,9 @@ func (l *Ledger) Subjects(ctx context.Context) (map[string]string, error) {
 			l.subjects, l.at, l.err = subjects, now, nil
 			return subjects, nil
 		}
-		l.failed, l.err = now, err
+		// From when it ended: a read that timed out took longer than a failure is
+		// kept, and counted from its start would be tried again by everyone waiting.
+		l.failed, l.err = l.now(), err
 	}
 	if l.subjects != nil && now.Sub(l.at) < ledgerStale {
 		return l.subjects, nil

@@ -140,3 +140,41 @@ func TestLedgerReadIsBounded(t *testing.T) {
 		})
 	}
 }
+
+// ledgerHung is a roster command that never answers: each run takes the whole
+// of its time, by the test's clock, and is then given up on.
+type ledgerHung struct {
+	calls int
+	clock *time.Time
+}
+
+func (r *ledgerHung) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	r.calls++
+	*r.clock = r.clock.Add(ledgerTimeout)
+	return "", context.DeadlineExceeded
+}
+
+// A read that timed out is a failure like any other, kept from when it ended.
+// Counted from when it began it would be too old to keep already, and everybody
+// waiting behind it would wait out a read of their own, one after another.
+func TestLedgerKeepsTheFailureOfAReadThatTimedOut(t *testing.T) {
+	clock := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	r := &ledgerHung{clock: &clock}
+	l := NewLedger(r, "")
+	l.now = func() time.Time { return clock }
+	for range 3 {
+		if _, err := l.Subjects(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v; want the timeout", err)
+		}
+	}
+	if r.calls != 1 {
+		t.Errorf("ran a command that hangs %d times for three questions; want once", r.calls)
+	}
+	clock = clock.Add(ledgerTTL)
+	if _, err := l.Subjects(t.Context()); err == nil {
+		t.Fatal("a roster that never loaded answered")
+	}
+	if r.calls != 2 {
+		t.Errorf("ran %d times once the failure was old; want it tried again", r.calls)
+	}
+}
