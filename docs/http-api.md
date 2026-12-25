@@ -495,6 +495,8 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 
 `<domain>/.trash` 자체를 지우는 요청은 400 이다.
 
+**경로 끝에 `/` 를 붙이면 400 `that cannot be done with this path` 이고 아무것도 지우지 않는다.** 폴더여도 그렇고, `%2F` 나 `/%2e` 로 끝나도 같다. WebDAV 의 `DELETE` 는 끝의 `/` 를 떼고 처리한다.
+
 휴지통 이름은 **1초 해상도**라서 같은 basename 을 1초 안에 두 번 지우면 이름이 겹칩니다. `Remove` 는 `RENAME_NOREPLACE` 로 옮기고 겹치면 접미사를 붙여 다시 시도하므로 **두 사본이 모두 남습니다** — `…_report.pdf` 와 `…_report.pdf-pqgqx7foj5gzklfg`. 마지막 되돌리기 수단이 조용히 한 판본을 먹는 것은 이 설계가 last-write-wins 를 받아들이는 근거 자체를 무너뜨리므로, 테스트로 고정되어 있습니다(`TestTrashDoesNotOverwriteAnEarlierDeletion`).
 
 > `RENAME_NOREPLACE` 를 모르는 파일시스템에서는 삭제를 **거부**합니다. 평범한 rename 으로 물러서면 그게 바로 막으려던 조용한 덮어쓰기이고, 하필 그런 배포가 알아채기 가장 어렵습니다.
