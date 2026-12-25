@@ -95,6 +95,46 @@ services:
       # interface deployed separately (this image without `user: root`).
       DARAK_UI_UPSTREAM: ${DARAK_UI_UPSTREAM:-}
       DARAK_UI_USER: ${DARAK_UI_USER:-}
+
+      # The rest of what .env.example and README.md describe. A name without a
+      # value is passed only when .env or the shell sets it, so what is not set
+      # stays unset and the entrypoint's own defaults hold.
+      #
+      # One by one, and not `env_file: .env`, on purpose. DARAK_DATA,
+      # DARAK_CONFIG, DARAK_SEED and DARAK_TLS_DIR in there are paths on the
+      # HOST, for the mounts above, and the entrypoint reads DARAK_CONFIG too,
+      # as the directory INSIDE the container: handed ./config, it would look
+      # for the roster there and refuse to start.
+      DARAK_ADMIN_GROUP:
+      DARAK_ADMIN_GID:
+      DARAK_ADMIN_MEMBERS:
+      DARAK_ANONYMOUS_USER:
+      # The three *_KEY_FILE and *_SECRET_FILE settings name a file inside the
+      # container, and nothing above mounts one: see "시크릿" in README.md.
+      DARAK_COOKIE_KEY_FILE:
+      DARAK_LIVE_OVERLAY:
+      DARAK_LIVE_STATUS:
+      DARAK_LIVE_STATUS_NAME:
+      DARAK_OIDC_ISSUER:
+      DARAK_OIDC_CLIENT_ID:
+      DARAK_OIDC_CLIENT_SECRET:
+      DARAK_OIDC_CLIENT_SECRET_FILE:
+      DARAK_OIDC_REDIRECT_URL:
+      DARAK_OIDC_EMAIL_DOMAINS:
+      DARAK_TOKEN_ROSTER:
+      DARAK_TOKEN_ROSTER_KEY_FILE:
+      DARAK_TOKEN_ROSTER_TENANT:
+      DARAK_TOKEN_ROSTER_GROUP:
+      DARAK_TOKEN_ROSTER_APP:
+      DARAK_TOKEN_ROSTER_ACCOUNT:
+      DARAK_TOKEN_AUDIENCE:
+      # Gone or ignored since darak#59, and passed so that the entrypoint can say
+      # so to a deployment that still sets one.
+      DARAK_SSO_FORWARD_AUTH:
+      DARAK_SSO_TRUST_EMAIL:
+      DARAK_OIDC_TENANT:
+      DARAK_OIDC_PREVIOUS_ISSUER:
+
       SMB_WORKGROUP: ${SMB_WORKGROUP:-WORKGROUP}
       SMB_SERVER_STRING: ${SMB_SERVER_STRING:-darak}
       TZ: ${TZ:-Asia/Seoul}

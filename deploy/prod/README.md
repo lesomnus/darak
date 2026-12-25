@@ -118,7 +118,17 @@ SSO 설정은 웹에서 바꿀 수 없고, 그럴 라우트도 없습니다. 관
 
 ### 시크릿
 
-`DARAK_OIDC_CLIENT_SECRET_FILE`로 경로를 주거나, 값만 있다면 `DARAK_OIDC_CLIENT_SECRET`에 넣으면 entrypoint가 상태 디렉터리에 0600으로 쓰고 변수를 지웁니다.
+`DARAK_OIDC_CLIENT_SECRET_FILE`로 경로를 주거나, 값만 있다면 `DARAK_OIDC_CLIENT_SECRET`에 넣으면 entrypoint가 상태 디렉터리에 0600으로 쓰고 변수를 지웁니다. 값으로 주면 컨테이너 설정에는 남으므로 `docker inspect`를 할 수 있는 사람은 읽습니다.
+
+경로는 **컨테이너 안의 경로**이고, 이 compose 파일은 `/run/secrets`에 아무것도 마운트하지 않습니다. `DARAK_OIDC_CLIENT_SECRET_FILE`, `DARAK_TOKEN_ROSTER_KEY_FILE`, `DARAK_COOKIE_KEY_FILE`을 쓰려면 그 파일을 직접 마운트해야 합니다. `docker-compose.yaml` 옆에 `docker-compose.override.yaml`을 두면 compose가 함께 읽습니다. 쓰는 것만 적으세요 — 호스트에 없는 경로를 적으면 docker가 그 이름의 빈 디렉터리를 만듭니다.
+
+```yaml
+services:
+  darak:
+    volumes:
+      - ./secrets/oidc_client_secret:/run/secrets/oidc_client_secret:ro
+      - ./secrets/roster-key:/run/secrets/roster-key:ro
+```
 
 **명령줄 인자로는 절대 들어가지 않고, 환경변수로 남지도 않습니다.** argv는 `/proc`으로 누구나 읽고, 헬퍼 프로세스는 서버에서 exec되어 환경을 물려받으므로 — 환경에 남겨두면 이 서버가 권한으로 갈라놓으려는 바로 그 사용자들이 자기 헬퍼의 `/proc/self/environ`으로 읽을 수 있습니다.
 
@@ -141,7 +151,7 @@ SSO 설정은 웹에서 바꿀 수 없고, 그럴 라우트도 없습니다. 관
 
 ```
 DARAK_TOKEN_ROSTER=http://roster:8081                 # server.http. allow_web 이 켜져 있어야 합니다
-DARAK_TOKEN_ROSTER_KEY_FILE=/run/secrets/roster-key   # 이 서버가 거기서 쓰는 키
+DARAK_TOKEN_ROSTER_KEY_FILE=/run/secrets/roster-key   # 이 서버가 거기서 쓰는 키. 마운트는 위의 "시크릿"
 DARAK_TOKEN_ROSTER_TENANT=acme
 DARAK_TOKEN_ROSTER_GROUP=nas-people                   # 로그인한 사람을 넣을 그룹
 DARAK_TOKEN_ROSTER_APP=nas                            # 그쪽에서 이 서버의 이름
