@@ -303,7 +303,7 @@ func (s *Server) davPropfind(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, xml.Header+`<D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>`)
 		return
 	}
-	ask, err := readPropfind(http.MaxBytesReader(w, r.Body, 64<<10))
+	ask, err := readPropfind(w, r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "the body is not a propfind: "+err.Error())
 		return
@@ -378,7 +378,7 @@ type propAsk struct {
 // davProps is every property there is, in the order they are answered.
 var davProps = []string{"displayname", "resourcetype", "getcontentlength", "getcontenttype", "getetag", "getlastmodified"}
 
-func readPropfind(body io.Reader) (propAsk, error) {
+func readPropfind(w http.ResponseWriter, r *http.Request) (propAsk, error) {
 	every := propAsk{every: true}
 	for _, v := range davProps {
 		every.names = append(every.names, xml.Name{Space: "DAV:", Local: v})
@@ -393,7 +393,7 @@ func readPropfind(body io.Reader) (propAsk, error) {
 			} `xml:",any"`
 		} `xml:"DAV: prop"`
 	}
-	raw, err := io.ReadAll(body)
+	raw, err := smallBody(w, r, 64<<10)
 	if err != nil {
 		return propAsk{}, err
 	}

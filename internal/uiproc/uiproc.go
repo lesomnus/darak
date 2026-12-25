@@ -52,6 +52,18 @@ func Proxy(target *url.URL, ready func() bool) http.Handler {
 		ModifyResponse: func(resp *http.Response) error {
 			// Nothing the interface says may set a cookie on the server's origin.
 			resp.Header.Del("Set-Cookie")
+			// The server puts these on every response, and so does `darak ui`, for
+			// when it is reached by itself. A proxy adds what it is told to what is
+			// there, so the interface's copy goes. The server's is the one that
+			// stays because an older interface has none.
+			resp.Header.Del("X-Content-Type-Options")
+			resp.Header.Del("Referrer-Policy")
+			resp.Header.Del("X-Frame-Options")
+			// A policy that says more than the server's is not a copy of it. A
+			// browser holds a page to both, so it goes through beside it.
+			if resp.Header.Get("Content-Security-Policy") == "frame-ancestors 'none'" {
+				resp.Header.Del("Content-Security-Policy")
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {

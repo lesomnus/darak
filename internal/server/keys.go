@@ -375,7 +375,7 @@ func (s *Server) await(id string, v *ask) {
 	ctx, cancel := context.WithDeadline(context.Background(), v.asked.Expires.Add(s.asks.collect))
 	defer cancel()
 
-	owner := ""
+	owner, ended := "", false
 	v.secret, v.err = s.cfg.Keyring.Wait(ctx, v.asked)
 	if v.err == nil {
 		// Whoever said yes is whose key it is, and only now is there anybody to
@@ -400,6 +400,12 @@ func (s *Server) await(id string, v *ask) {
 			v.secret = ""
 		}
 	}
+	// Whatever the page does, this one is nobody's to have, and it works until it
+	// is ended. So it is ended now and not when the page has asked, which may be
+	// never; and before there is an answer, because the answer says it was.
+	if errors.Is(v.err, errSomebodyElse) && owner != "" {
+		ended = s.endUnseen(v, owner)
+	}
 	close(v.done)
 
 	if v.err == nil {
@@ -420,6 +426,9 @@ func (s *Server) await(id string, v *ask) {
 			s.asks.end(id, false)
 		}
 	}
+	if ended {
+		return
+	}
 	if owner == "" {
 		if !errors.Is(v.err, token.ErrUnavailable) {
 			return // there is no key
@@ -429,13 +438,20 @@ func (s *Server) await(id string, v *ask) {
 		slog.Warn("could not learn whose key was made, so it was shown to nobody", "account", v.account, "err", v.err)
 		return
 	}
-	ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+	s.endUnseen(v, owner)
+}
+
+// endUnseen ends a key that was made and shown to nobody, and says whether it
+// did. It has time of its own: the ask's may have run out in waiting.
+func (s *Server) endUnseen(v *ask, owner string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := s.cfg.Keyring.End(ctx, owner, v.key); err != nil {
 		slog.Warn("a key that was made and shown to nobody could not be ended", "account", v.account, "key", v.key, "err", err)
-		return
+		return false
 	}
 	slog.Info("a key that was made and shown to nobody was ended", "account", v.account, "key", v.key)
+	return true
 }
 
 // handleKeyAsked waits for the yes to one ask and answers the key, once.

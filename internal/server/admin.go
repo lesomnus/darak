@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -146,7 +145,7 @@ func (s *Server) handleAdminUserRead(w http.ResponseWriter, r *http.Request) {
 	rest := requestPath(r, "/api/admin/users/")
 	name, op, ok := strings.Cut(rest, "/")
 	if !ok || name == "" {
-		writeError(w, http.StatusBadRequest, "expected /api/admin/users/<user>/initial-password")
+		writeError(w, http.StatusBadRequest, "expected /api/admin/users/<user>/<initial-password|keys>")
 		return
 	}
 	switch op {
@@ -167,11 +166,16 @@ func (s *Server) handleAdminUserRead(w http.ResponseWriter, r *http.Request) {
 //
 // POST /api/admin/users/<name>/smb   {"enabled": bool}
 // POST /api/admin/users/<name>/password  {"password": "..."}
+// POST /api/admin/users/<name>/suspend   {"suspended": bool, "reason": "..."}
+//
+// The last is the live layer's and answers for itself (handleSuspend). The other
+// two answer 204, or 503 with the code `sessions-open` where they were done but
+// the account's web sessions could not be closed.
 func (s *Server) handleAdminUserOp(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/admin/users/")
 	name, op, ok := strings.Cut(rest, "/")
 	if !ok || name == "" {
-		writeError(w, http.StatusBadRequest, "expected /api/admin/users/<user>/<smb|password>")
+		writeError(w, http.StatusBadRequest, "expected /api/admin/users/<user>/<smb|password|suspend>")
 		return
 	}
 
@@ -181,7 +185,7 @@ func (s *Server) handleAdminUserOp(w http.ResponseWriter, r *http.Request) {
 		Suspended *bool  `json:"suspended"`
 		Reason    string `json:"reason"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+	if err := decodeSmall(w, r, 1<<16, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "malformed request")
 		return
 	}
@@ -215,9 +219,46 @@ func (s *Server) handleAdminUserOp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no such managed account")
 	case err != nil:
 		writeError(w, http.StatusServiceUnavailable, err.Error())
-	default:
+	case op == "smb" && *body.Enabled:
+		s.gates.resumed(name)
 		w.WriteHeader(http.StatusNoContent)
+	default:
+		s.shutOut(w, r, name, op)
 	}
+}
+
+// shutOut finishes a password reset or an account lock by ending what the
+// account has open here, and answers for the operation.
+//
+// smbpasswd changes what the NEXT sign-in is told. Whoever is signed in already
+// holds a cookie that asks it nothing, so without this a password reset because
+// it leaked leaves whoever has it where they are, for up to twelve hours, and a
+// locked account goes on being used.
+func (s *Server) shutOut(w http.ResponseWriter, r *http.Request, name, op string) {
+	closeErr := s.sessions.DeleteOthers(name, "")
+	did := "비밀번호는 재설정했습니다."
+	if op == "smb" {
+		// As for a suspension (handleSuspend), which stops an account the same
+		// way: its keys now rather than when the gate is next asked, and the
+		// helper it has running.
+		did = "계정은 잠갔습니다."
+		s.gates.suspended(name)
+		s.evict(name)
+	}
+	if name == userOf(r) {
+		// An administrator who reset their own password: the bump closed the
+		// session they did it from too, so re-issue it, as handlePassword does.
+		// Locking one's own account was refused before this.
+		if tok, err := s.sessions.Create(name); err == nil {
+			setCookie(w, tok, s.cfg.SessionTTL, s.cfg.SecureCookies)
+		}
+	}
+	if closeErr != nil {
+		slog.Error("an account was reset or locked but its sessions could not be closed", "by", userOf(r), "account", name, "op", op, "err", closeErr)
+		sessionsStillOpen(w, did)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // --- team membership ---
@@ -278,7 +319,7 @@ func (s *Server) handleTeamMembers(w http.ResponseWriter, r *http.Request) {
 		User   string `json:"user"`
 		Member *bool  `json:"member"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil || body.Member == nil {
+	if err := decodeSmall(w, r, 1<<16, &body); err != nil || body.Member == nil {
 		writeError(w, http.StatusBadRequest, "expected {\"user\": \"...\", \"member\": true|false}")
 		return
 	}
@@ -294,6 +335,31 @@ func (s *Server) handleTeamMembers(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- activity ---
+
+const (
+	// maxActivityEvents bounds what one question may have held in memory and
+	// sent. The page asks for no number and gets activity.DefaultLimit; this is
+	// ten times that, for a script that wants more of it at once.
+	maxActivityEvents = 5000
+	// maxActivityDays is longer than any window the record is kept for, and not
+	// the window itself: that is -activity-keep's, which this does not know, and
+	// a guess below it would hide events that are there. What it stops is a
+	// number so large that the date counted back from today wraps around into the
+	// future, before which there is nothing.
+	maxActivityDays = 3650
+)
+
+// upTo reads a count out of a query, and more than most as most. What is not a
+// count — absent, zero, negative, not a number — is 0, for the caller's default.
+func upTo(most int, v string) int {
+	// Of a number too large for an int, Atoi gives the largest there is beside
+	// its error, and that is over the ceiling like any other.
+	n, err := strconv.Atoi(v)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0
+	}
+	return max(0, min(n, most))
+}
 
 // handleActivity answers "who touched this file".
 //
@@ -311,16 +377,10 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 		Path:   q.Get("path"),
 		Action: activity.Action(q.Get("action")),
 	}
-	if v := q.Get("days"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			query.Since = time.Now().AddDate(0, 0, -n)
-		}
+	if n := upTo(maxActivityDays, q.Get("days")); n > 0 {
+		query.Since = time.Now().AddDate(0, 0, -n)
 	}
-	if v := q.Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			query.Limit = n
-		}
-	}
+	query.Limit = upTo(maxActivityEvents, q.Get("limit"))
 
 	events, err := s.cfg.Activity.Query(query)
 	if err != nil {

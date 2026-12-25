@@ -32,6 +32,7 @@ import type {
  *
  * What is here is the reversible half: suspending an SMB account and resetting
  * an SMB password, both of which live in tdbsam and leave the ledger untouched.
+ * Either also closes the web sessions the account has open.
  */
 export function Admin({
   me,
@@ -94,6 +95,8 @@ export function Admin({
       await api.adminSetSmb(user, enabled)
       load()
     } catch (e) {
+      // Not reloaded: an account can be locked and its sessions still be open,
+      // and the same button, still saying what it did, is the retry.
       onError(e instanceof Error ? e.message : '변경하지 못했습니다.')
     } finally {
       setBusy('')
@@ -224,7 +227,11 @@ function UserRow({
             className="ghost"
             disabled={busy || (self && user.smb.enabled)}
             title={
-              self && user.smb.enabled ? '자기 계정은 잠글 수 없습니다' : undefined
+              !user.smb.enabled
+                ? undefined
+                : self
+                  ? '자기 계정은 잠글 수 없습니다'
+                  : 'SMB와 웹 로그인을 막고, 열려 있던 웹 로그인도 모두 닫습니다'
             }
             onClick={() => onToggle(!user.smb!.enabled)}
           >
@@ -774,7 +781,7 @@ function PasswordDialog({
           <>
             <p className="muted small">
               유닉스 로그인 비밀번호가 아니라 SMB 비밀번호입니다. 사용자는 이후 직접 바꿀 수
-              있습니다.
+              있습니다. 바꾸면 이 계정으로 열려 있던 웹 로그인은 지금 이 화면을 빼고 모두 닫힙니다.
             </p>
             <input
               type="password"

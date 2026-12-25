@@ -2,8 +2,11 @@ package statefile
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -95,7 +98,7 @@ func TestFreshSkipsReloadWhenUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Corrupt the in-memory map behind Fresh's back, then Fresh with no on-disk
-	// change: it must NOT reload (the point of the mtime/size shortcut), so the
+	// change: it must NOT reload (the point of the stat shortcut), so the
 	// corruption is still visible. This pins the shortcut as a shortcut.
 	a.m["k"] = "corrupt"
 	if got, _ := a.get("k"); got != "corrupt" {
@@ -121,5 +124,195 @@ func TestFreshInitializesEmptyStore(t *testing.T) {
 	a.m["stale"] = "should be cleared by load(nil)"
 	if got, err := a.get("stale"); err != nil || got != "" {
 		t.Fatalf("get on missing file = %q, %v; want empty", got, err)
+	}
+}
+
+// onDisk is what a replica that starts now would load.
+func onDisk(t *testing.T, path string) map[string]string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]string{}
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// A change that could not be stored is not kept in memory either: the caller
+// was told it failed, so this replica must neither go on serving it nor commit
+// it along with its next write. That holds wherever the write failed.
+func TestAFailedWriteIsNotKeptInMemory(t *testing.T) {
+	boom := errors.New("boom")
+	for name, c := range map[string]struct {
+		// base is the state file's name.
+		base    string
+		mutate  error
+		marshal error
+	}{
+		"mutate":  {base: "state.json", mutate: boom},
+		"marshal": {base: "state.json", marshal: boom},
+		// The longest name that leaves room for ".lock" has none for the temp
+		// file's longer suffix, so replace fails, and fails for root as well.
+		"replace": {base: strings.Repeat("s", 250)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), c.base)
+			if err := os.WriteFile(path, []byte(`{"k":"stored"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			a := newStore(path)
+			if got, err := a.get("k"); err != nil || got != "stored" {
+				t.Fatalf("get = %q, %v; want stored", got, err)
+			}
+
+			err := a.g.Write(a.load, func() (bool, error) {
+				a.m["k"] = "failed"
+				return c.mutate == nil, c.mutate
+			}, func() ([]byte, error) {
+				if c.marshal != nil {
+					return nil, c.marshal
+				}
+				return a.marshal()
+			})
+			if err == nil {
+				t.Fatal("the write succeeded; this test needs it to fail")
+			}
+			if got, err := a.get("k"); err != nil || got != "stored" {
+				t.Errorf("after a failed write, get = %q, %v; want what the file holds, stored", got, err)
+			}
+		})
+	}
+}
+
+// The next write that succeeds starts from the file, with no read in between to
+// put the memory right first.
+func TestAFailedWriteIsNotCommittedByTheNext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	a := newStore(path)
+	if err := a.set("k", "stored"); err != nil {
+		t.Fatal(err)
+	}
+	err := a.g.Write(a.load, func() (bool, error) { a.m["k"] = "failed"; return true, nil },
+		func() ([]byte, error) { return nil, errors.New("boom") })
+	if err == nil {
+		t.Fatal("the write succeeded; this test needs it to fail")
+	}
+	if err := a.set("other", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := onDisk(t, path); got["k"] != "stored" || got["other"] != "1" {
+		t.Errorf("file = %v; want k=stored and other=1", got)
+	}
+}
+
+// With no file yet, nothing is committed, and that is what a failed first write
+// goes back to.
+func TestAFailedFirstWriteLeavesNothing(t *testing.T) {
+	a := newStore(filepath.Join(t.TempDir(), "state.json"))
+	err := a.g.Write(a.load, func() (bool, error) { a.m["k"] = "failed"; return true, nil },
+		func() ([]byte, error) { return nil, errors.New("boom") })
+	if err == nil {
+		t.Fatal("the write succeeded; this test needs it to fail")
+	}
+	if got, err := a.get("k"); err != nil || got != "" {
+		t.Errorf("get = %q, %v; want nothing", got, err)
+	}
+}
+
+// collide has two replicas load the same file, then has b rewrite it so that
+// neither the mtime nor the size tells a that it changed. A coarse clock does
+// this by chance; setting the mtime back does it every time.
+func collide(t *testing.T) (path string, a, b *store) {
+	t.Helper()
+	path = filepath.Join(t.TempDir(), "state.json")
+	a, b = newStore(path), newStore(path)
+	if err := a.set("k", "old"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.set("k", "new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
+		t.Fatalf("the rewrite shows: mtime %v and %v, size %d and %d",
+			before.ModTime(), after.ModTime(), before.Size(), after.Size())
+	}
+	return path, a, b
+}
+
+// A write builds on what the file holds, not on what a stat says about it:
+// otherwise a rewrite within one mtime tick is erased by the next replica's.
+func TestWriteBuildsOnARewriteAStatCannotTell(t *testing.T) {
+	path, a, _ := collide(t)
+	if err := a.set("other", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := onDisk(t, path); got["k"] != "new" || got["other"] != "1" {
+		t.Errorf("file = %v; want k=new, as the other replica wrote, and other=1", got)
+	}
+}
+
+// Nor does a write rely on the inode, which can come round again: here the file
+// is rewritten in place, so nothing a stat says has changed at all.
+func TestWriteReadsTheFileWhateverAStatSays(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	a := newStore(path)
+	if err := a.set("k", "old"); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"k":"new"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.set("other", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := onDisk(t, path); got["k"] != "new" || got["other"] != "1" {
+		t.Errorf("file = %v; want k=new and other=1", got)
+	}
+}
+
+// A read notices the same rewrite, by the inode: every write renames a new file
+// into place.
+func TestFreshNoticesARewriteOfTheSameTickAndSize(t *testing.T) {
+	_, a, _ := collide(t)
+	if got, err := a.get("k"); err != nil || got != "new" {
+		t.Errorf("get = %q, %v; want new, as the other replica wrote", got, err)
+	}
+}
+
+// A filesystem that has no way to sync a directory does not fail every write.
+// procfs is one, and refuses root like anybody else.
+func TestSyncDirWhereDirectoriesCannotBeSynced(t *testing.T) {
+	const dir = "/proc/self"
+	d, err := os.Open(dir)
+	if err != nil {
+		t.Skipf("no procfs here: %v", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); !errors.Is(err, syscall.EINVAL) {
+		t.Skipf("syncing %s says %v; this test needs it to be refused with EINVAL", dir, err)
+	}
+	if err := syncDir(dir); err != nil {
+		t.Errorf("syncDir = %v; want the refusal passed over", err)
 	}
 }

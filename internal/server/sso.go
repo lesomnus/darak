@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/lesomnus/darak/internal/auth"
@@ -63,6 +62,7 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	target, err := s.cfg.SSO.AuthCodeURL(r.Context(), flow)
 	if err != nil {
+		s.flows.Drop(id)
 		// The provider is unreachable. Saying so plainly is what lets somebody
 		// decide to use their password instead of retrying for ten minutes.
 		s.ssoFailure(w, r, "지금 SSO 제공자에 연결할 수 없습니다. 비밀번호로 로그인해 주세요.", err)
@@ -270,17 +270,15 @@ func (s *Server) recorded(res resolution, ident *sso.Identity, rec identity.Reco
 
 // SweepSSO drops abandoned sign-ins and spent notices.
 //
-// Both are self-limiting already — single-use and checked against their expiry
-// when taken — so this is about not holding memory for a system that has gone
-// quiet.
+// Both are self-limiting already — bounded, single-use and checked against
+// their expiry when taken — so this is about not holding memory for a system
+// that has gone quiet.
 func (s *Server) SweepSSO() {
 	if s.cfg.SSO == nil {
 		return
 	}
 	s.flows.Sweep()
-	s.notices.mu.Lock()
-	s.notices.sweep(time.Now())
-	s.notices.mu.Unlock()
+	s.notices.Sweep()
 }
 
 // --- telling the person what happened ---
@@ -297,51 +295,20 @@ type notice struct {
 	Kind    string `json:"kind"`
 	Message string `json:"message"`
 	Address string `json:"address,omitempty"`
-
-	expires time.Time
 }
 
 // noticeTTL is short: this is read by the redirect that immediately follows.
 const noticeTTL = 5 * time.Minute
 
-type notices struct {
-	mu sync.Mutex
-	m  map[string]notice
-}
+// noticesMost is how many may be waiting to be read. A callback with no cookie
+// leaves one, and anybody can send that; see sso.Pending for what happens at the
+// limit.
+const noticesMost = 4096
 
-func newNotices() *notices { return &notices{m: map[string]notice{}} }
+// notices are read once, so a shared or bookmarked URL shows nothing.
+type notices = sso.Pending[notice]
 
-func (n *notices) put(id string, v notice) {
-	v.expires = time.Now().Add(noticeTTL)
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.sweep(time.Now())
-	n.m[id] = v
-}
-
-// take reads a notice once. Single use, so a shared or bookmarked URL shows
-// nothing.
-func (n *notices) take(id string) (notice, bool) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	v, ok := n.m[id]
-	if !ok {
-		return notice{}, false
-	}
-	delete(n.m, id)
-	if time.Now().After(v.expires) {
-		return notice{}, false
-	}
-	return v, true
-}
-
-func (n *notices) sweep(now time.Time) {
-	for id, v := range n.m {
-		if now.After(v.expires) {
-			delete(n.m, id)
-		}
-	}
-}
+func newNotices() *notices { return sso.NewPending[notice](noticeTTL, noticesMost) }
 
 // ssoFailure logs the real reason and shows the person a usable one.
 //
@@ -361,7 +328,7 @@ func (s *Server) notice(w http.ResponseWriter, r *http.Request, v notice) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	s.notices.put(id, v)
+	s.notices.Put(id, v)
 	http.Redirect(w, r, "/?sso="+url.QueryEscape(id), http.StatusSeeOther)
 }
 
@@ -369,7 +336,7 @@ func (s *Server) notice(w http.ResponseWriter, r *http.Request, v notice) {
 // because the person reading it is by definition not signed in, and single-use,
 // so the id in the URL is worth nothing once the page has loaded.
 func (s *Server) handleSSONotice(w http.ResponseWriter, r *http.Request) {
-	v, ok := s.notices.take(r.URL.Query().Get("id"))
+	v, ok := s.notices.Take(r.URL.Query().Get("id"))
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{"kind": ""})
 		return

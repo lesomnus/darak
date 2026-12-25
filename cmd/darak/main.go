@@ -70,7 +70,7 @@ func realMain() error {
 		maxUpload     = flag.Int64("max-upload", 64<<30, "largest accepted request body in bytes")
 		sharesFile    = flag.String("shares", "/var/lib/darak/shares.json", "where share links are kept; must NOT be on the data volume")
 		cookieKeyFile = flag.String("cookie-key-file", "", "file holding the session-cookie signing key (HMAC); empty uses a random per-process key — single replica only")
-		epochsFile    = flag.String("session-epochs", "/var/lib/darak/session-epochs.json", "shared file of per-user session not-before times (password-change logout); must NOT be on the data volume")
+		epochsFile    = flag.String("session-epochs", "/var/lib/darak/session-epochs.json", "shared file of per-user session not-before times, which is how sessions are closed; must NOT be on the data volume. Empty keeps them in memory: for a single replica only, and forgotten on restart. While the file cannot be read every session is refused; repair it or delete it (deleting forgets which sessions were closed; they still end at their own expiry)")
 		uiDir         = flag.String("ui-dir", "", "the built interface, served by `darak ui` started as -ui-user; empty serves none unless -ui-upstream")
 		uiUser        = flag.String("ui-user", "65533:65533", "who the interface process runs as: a name, or uid:gid; never root, and not -anonymous-user's uid. The default is not nobody because nobody is the usual -anonymous-user")
 		uiUpstream    = flag.String("ui-upstream", "", "URL of a `darak ui` deployed separately, proxied at /; exclusive with -ui-dir")
@@ -481,6 +481,9 @@ func realMain() error {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
+		// From here a signal does what it does by itself. A long upload can hold
+		// Shutdown for all of its time, and whoever asks again means now.
+		stop()
 		slog.Info("shutting down")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()

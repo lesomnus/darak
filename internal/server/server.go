@@ -103,8 +103,9 @@ type Config struct {
 	// built-in mark and DefaultBrandName; see LoadBrand.
 	Brand Brand
 
-	// SessionTTL bounds how long a login lasts. Sessions are held in memory, so
-	// they are also dropped by a restart.
+	// SessionTTL bounds how long a login lasts. A session is the signed cookie
+	// itself and nothing is held here, so a restart ends one only where there is
+	// no CookieKey to go on verifying it with.
 	SessionTTL time.Duration
 	// SecureCookies marks the session cookie Secure. It has no default on
 	// purpose: silently omitting it in production is worse than making the
@@ -120,8 +121,10 @@ type Config struct {
 
 	// SessionEpochPath is a small shared file holding each user's session
 	// not-before time, bumped on a password change to close their other sessions.
-	// Empty disables that (single-replica: nothing to share). Put it on the same
-	// shared volume as the other state so both replicas read one file.
+	// Empty keeps them in memory: sessions are still closed, but by this process
+	// alone (so for a single replica) and only until it restarts. Put it on the
+	// same shared volume as the other state so both replicas read one file. While
+	// the file is there and cannot be read, no session is accepted.
 	SessionEpochPath string
 
 	// AnonymousUser is the OS account file requests without a session are served
@@ -174,13 +177,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Brand.Name == "" {
 		cfg.Brand.Name = DefaultBrandName
 	}
-	var epochs *epochStore
-	if cfg.SessionEpochPath != "" {
-		epochs = newEpochStore(cfg.SessionEpochPath)
-	}
 	return &Server{
 		cfg:      cfg,
-		sessions: NewSessions(cfg.SessionTTL, cfg.CookieKey, epochs),
+		sessions: NewSessions(cfg.SessionTTL, cfg.CookieKey, newEpochStore(cfg.SessionEpochPath)),
 		flows:    sso.NewFlows(),
 		notices:  newNotices(),
 		gates:    newGates(cfg.Gate),
@@ -211,9 +210,10 @@ func (s *Server) Handler() http.Handler {
 	// user who never received their SMB password.
 	mux.HandleFunc("GET /api/password/initial", s.authed(s.handleMyInitialPassword))
 
-	// The sign-on routes take no session — they are how one is obtained — and
-	// answer 404 when no provider is configured, so a deployment without it looks
-	// like a build without it.
+	// The sign-on routes take no session — they are how one is obtained. login and
+	// callback answer 404 when no provider is configured, so a deployment without
+	// one starts no sign-in. notice does not ask: it is 200 either way, with an
+	// empty kind where there is nothing to say, which without a provider is always.
 	mux.HandleFunc("GET /api/sso/login", s.handleSSOLogin)
 	mux.HandleFunc("GET /api/sso/callback", s.handleSSOCallback)
 	mux.HandleFunc("GET /api/sso/notice", s.handleSSONotice)
@@ -302,9 +302,43 @@ func (s *Server) Handler() http.Handler {
 	if s.cfg.UI != nil {
 		mux.Handle("/", s.cfg.UI)
 	}
-	// Outermost, so it sees the Content-Type every handler below it settled on
-	// and can decide from that rather than from the route.
-	return Compress(mux)
+	// Compress is outside every handler, so it sees the Content-Type each settled
+	// on and can decide from that rather than from the route.
+	//
+	// punctual is outside it, so that it has the connection's own writer.
+	return secured(punctual(Compress(mux)))
+}
+
+// secured puts the security headers on every response, whoever writes it: a
+// handler here, the router's own redirects and errors, or the interface behind
+// its proxy.
+//
+//   - nosniff: a response is what its Content-Type says and nothing a browser
+//     works out from its bytes, which here are often somebody's file.
+//   - Referrer-Policy: an address here names a team, a person's folder or a
+//     share's token, and none of that is for the site a link leads to.
+//   - The last two are one rule, the second for browsers that do not know the
+//     first: no page may put this one in a frame, where its buttons can be laid
+//     under something else to be clicked. The interface frames nothing of the
+//     server's either — it fetches a file's bytes and draws them from a blob: or
+//     srcdoc document — so no preview depends on being let through.
+//
+// Strict-Transport-Security is not among them: on an internal host it turns an
+// expired certificate into a server nobody can open, which is for whoever
+// deploys it to choose.
+//
+// They are set before the handler runs, so one that sets the same header takes
+// its place. A handler with a Content-Security-Policy of its own therefore has to
+// say frame-ancestors again, as handleBrandingLogo does.
+func secured(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		h.Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // --- session plumbing ---
@@ -334,8 +368,12 @@ func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "not signed in")
 			return
 		}
-		user, ok := s.sessions.Lookup(c.Value)
-		if !ok {
+		user, err := s.sessions.Verify(c.Value)
+		if errors.Is(err, errCannotTell) {
+			sessionUnknown(w)
+			return
+		}
+		if err != nil {
 			clearCookie(w, s.cfg.SecureCookies)
 			writeError(w, http.StatusUnauthorized, "session expired")
 			return
@@ -359,8 +397,15 @@ func (s *Server) authedOrAnon(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if c, err := r.Cookie(CookieName); err == nil {
-			if user, ok := s.sessions.Lookup(c.Value); ok {
+			user, err := s.sessions.Verify(c.Value)
+			if err == nil {
 				next(w, r.WithContext(contextWithUser(r.Context(), user)))
+				return
+			}
+			// Not the visitor: whoever this is would be shown the public folders
+			// as if they were all there is, and not be told.
+			if errors.Is(err, errCannotTell) {
+				sessionUnknown(w)
 				return
 			}
 		}
@@ -383,7 +428,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		User     string `json:"user"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+	if err := decodeSmall(w, r, 1<<16, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "malformed request")
 		return
 	}
@@ -982,7 +1027,7 @@ func urlEscape(s string) string {
 // decodeBody reads a small JSON request body, answering 400 itself when it
 // cannot. It reports whether the caller should carry on.
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(v); err != nil {
+	if err := decodeSmall(w, r, 1<<16, v); err != nil {
 		writeError(w, http.StatusBadRequest, "malformed request")
 		return false
 	}

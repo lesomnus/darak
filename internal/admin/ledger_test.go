@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -66,5 +67,114 @@ func TestLedgerWithNothingReadFails(t *testing.T) {
 	r := &fakeRunner{err: map[string]error{"usersync roster": errors.New("no usersync")}}
 	if _, err := NewLedger(r, "").Subject(t.Context(), "alice"); err == nil {
 		t.Fatal("a roster that never loaded answered")
+	}
+}
+
+// ledgerRunner answers with the roster and keeps the context it was given. Like
+// a real command, it fails when that context is over.
+type ledgerRunner struct {
+	calls    int
+	err      error // the context's error while the command ran
+	deadline time.Time
+	bounded  bool
+}
+
+func (r *ledgerRunner) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	r.calls++
+	r.err = ctx.Err()
+	r.deadline, r.bounded = ctx.Deadline()
+	if r.err != nil {
+		return "", r.err
+	}
+	return ledgerRoster, nil
+}
+
+// The answer is everybody's, so whoever happened to ask cannot end the read by
+// going away: they would leave a failure behind for the others.
+func TestLedgerReadOutlivesTheRequestThatAsked(t *testing.T) {
+	r := &ledgerRunner{}
+	l := NewLedger(r, "")
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got, err := l.Subject(gone, "alice"); err != nil || got != "s-alice" {
+		t.Errorf("asked by a request that is over: %q, %v; want s-alice", got, err)
+	}
+	if r.err != nil {
+		t.Errorf("the command was given the request's cancellation: %v", r.err)
+	}
+	if got, err := l.Subject(t.Context(), "alice"); err != nil || got != "s-alice" {
+		t.Errorf("the next request: %q, %v; want s-alice", got, err)
+	}
+	if r.calls != 1 {
+		t.Errorf("read the roster %d times; want the first read kept", r.calls)
+	}
+}
+
+// Everybody who asks waits for the one read, so it has an end of its own, which
+// no request's deadline makes longer or shorter.
+func TestLedgerReadIsBounded(t *testing.T) {
+	for name, ctx := range map[string]func() (context.Context, context.CancelFunc){
+		"no deadline": func() (context.Context, context.CancelFunc) { return context.WithCancel(t.Context()) },
+		"a longer one": func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(t.Context(), time.Hour)
+		},
+		"a shorter one": func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(t.Context(), time.Second)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := ctx()
+			defer cancel()
+			r := &ledgerRunner{}
+			before := time.Now()
+			if _, err := NewLedger(r, "").Subjects(ctx); err != nil {
+				t.Fatal(err)
+			}
+			after := time.Now()
+			if !r.bounded {
+				t.Fatal("the command was given no deadline")
+			}
+			if r.deadline.Before(before.Add(ledgerTimeout)) || r.deadline.After(after.Add(ledgerTimeout)) {
+				t.Errorf("the command has %v; want %v", r.deadline.Sub(before), ledgerTimeout)
+			}
+		})
+	}
+}
+
+// ledgerHung is a roster command that never answers: each run takes the whole
+// of its time, by the test's clock, and is then given up on.
+type ledgerHung struct {
+	calls int
+	clock *time.Time
+}
+
+func (r *ledgerHung) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	r.calls++
+	*r.clock = r.clock.Add(ledgerTimeout)
+	return "", context.DeadlineExceeded
+}
+
+// A read that timed out is a failure like any other, kept from when it ended.
+// Counted from when it began it would be too old to keep already, and everybody
+// waiting behind it would wait out a read of their own, one after another.
+func TestLedgerKeepsTheFailureOfAReadThatTimedOut(t *testing.T) {
+	clock := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	r := &ledgerHung{clock: &clock}
+	l := NewLedger(r, "")
+	l.now = func() time.Time { return clock }
+	for range 3 {
+		if _, err := l.Subjects(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v; want the timeout", err)
+		}
+	}
+	if r.calls != 1 {
+		t.Errorf("ran a command that hangs %d times for three questions; want once", r.calls)
+	}
+	clock = clock.Add(ledgerTTL)
+	if _, err := l.Subjects(t.Context()); err == nil {
+		t.Fatal("a roster that never loaded answered")
+	}
+	if r.calls != 2 {
+		t.Errorf("ran %d times once the failure was old; want it tried again", r.calls)
 	}
 }

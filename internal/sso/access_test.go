@@ -1,12 +1,22 @@
 package sso
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
 )
 
 const api = "urn:example:api:nas"
@@ -122,5 +132,111 @@ func TestAnIssuerThatIsDownIsNotABadToken(t *testing.T) {
 	}
 	if _, err := i.provider(t).Access(t.Context(), raw, api); !errors.Is(err, ErrUnavailable) {
 		t.Errorf("one never found: %v", err)
+	}
+}
+
+// signedWith makes an issuer sign with another kind of key than RS256, and
+// advertise what a test says it does.
+func (i *issuer) signedWith(t *testing.T, alg jose.SignatureAlgorithm, private, public any, advertised ...string) {
+	t.Helper()
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: alg, Key: jose.JSONWebKey{Key: private, KeyID: "k"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.sign = func(t *testing.T, claims map[string]any) string {
+		t.Helper()
+		raw, err := jwt.Signed(signer).Claims(claims).Serialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	i.keys = func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: public, KeyID: "k", Algorithm: string(alg), Use: "sig"}}})
+	}
+	i.advertises(advertised...)
+}
+
+func (i *issuer) advertises(algs ...string) {
+	next := i.Config.Handler
+	i.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/.well-known/openid-configuration" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer": i.URL, "authorization_endpoint": i.URL + "/auth", "token_endpoint": i.URL + "/token", "jwks_uri": i.URL + "/keys",
+			"id_token_signing_alg_values_supported": algs,
+		})
+	})
+}
+
+// An issuer people can sign in through is one whose apps' tokens hold, whatever
+// it signs both with.
+func TestAnAccessTokenIsSignedAsTheIssuerSaysItSigns(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := newIssuer(t)
+	i.signedWith(t, jose.ES256, key, key.Public(), "ES256")
+	i.claims = map[string]any{"email": "alice@example.com"}
+	if _, err := i.signIn(t, Config{}); err != nil {
+		t.Errorf("signing in: %v", err)
+	}
+	if v, err := i.provider(t).Access(t.Context(), i.access(t, nil), api); err != nil || v.Subject != "new-alice" {
+		t.Errorf("an app's token = %+v, %v", v, err)
+	}
+	// What it does not say it signs with is still not taken.
+	other := newIssuer(t)
+	other.signedWith(t, jose.ES256, key, key.Public(), "RS256")
+	if _, err := other.provider(t).Access(t.Context(), other.access(t, nil), api); !errors.Is(err, ErrRejected) {
+		t.Errorf("one signed as it never said: %v; want ErrRejected", err)
+	}
+}
+
+// The document says what the issuer signs with, not what is a signature. `none`
+// is nobody's, and an HMAC is checked with a secret, which a published key is not.
+func TestWhatIsNoSignatureIsNotTakenAtTheIssuersWord(t *testing.T) {
+	part := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base64.RawURLEncoding.EncodeToString(b)
+	}
+	for name, tt := range map[string]struct {
+		advertised, taken []string
+	}{
+		"nothing usable": {[]string{"none", "HS256", "HS384", "HS512"}, nil},
+		"among others":   {[]string{"none", "HS256", "ES256", "RS256", "made-up"}, []string{"ES256", "RS256"}},
+		"no list":        {nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			i := newIssuer(t)
+			i.advertises(tt.advertised...)
+			p := i.provider(t)
+			good := i.access(t, nil)
+			if _, err := p.Access(t.Context(), good, api); err != nil {
+				t.Errorf("an RS256 token: %v", err)
+			}
+			if !slices.Equal(p.algs, tt.taken) {
+				t.Errorf("signatures taken = %v; want %v", p.algs, tt.taken)
+			}
+
+			body := strings.Split(good, ".")[1]
+			none := part(map[string]string{"alg": "none"}) + "." + body + "."
+			head := part(map[string]string{"alg": "HS256", "kid": "k"}) + "." + body
+			mac := hmac.New(sha256.New, []byte("k"))
+			mac.Write([]byte(head))
+			for what, raw := range map[string]string{
+				"none": none, "HS256": head + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)),
+			} {
+				if v, err := p.Access(t.Context(), raw, api); !errors.Is(err, ErrRejected) {
+					t.Errorf("one signed with %s = %+v, %v; want ErrRejected", what, v, err)
+				}
+			}
+		})
 	}
 }

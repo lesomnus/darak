@@ -112,6 +112,7 @@ var adminRoutes = []struct{ method, path, body string }{
 	{"GET", "/api/admin/users", ""},
 	{"GET", "/api/admin/disk", ""},
 	{"GET", "/api/admin/audit", ""},
+	{"GET", "/api/admin/activity", ""},
 	{"POST", "/api/admin/users/bob/smb", `{"enabled":false}`},
 	{"POST", "/api/admin/users/bob/password", `{"password":"hunter2"}`},
 	{"GET", "/api/admin/users/bob/initial-password", ""},

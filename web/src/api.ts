@@ -52,6 +52,9 @@ function moveUrl(path: string): string {
   return '/api/move/' + path.split('/').map(encodeURIComponent).join('/')
 }
 
+/** What a 503 means, also said on the page that stands in for the sign-in. */
+export const SESSION_UNCHECKED = '지금 로그인을 확인할 수 없습니다. 관리자에게 알려주세요.'
+
 /**
  * Turns the server's answer into something a person can act on.
  *
@@ -74,7 +77,7 @@ function explain(status: number, fallback: string): string {
     case 507:
       return '저장 공간이 부족합니다.'
     case 503:
-      return '지금 로그인을 확인할 수 없습니다. 관리자에게 알려주세요.'
+      return SESSION_UNCHECKED
     default:
       return fallback
   }
@@ -171,8 +174,9 @@ export const api = {
    * Changes this person's own password.
    *
    * The current one is required by the server even though a session exists; see
-   * internal/server/password.go. Answers with how many other sessions were
-   * closed, which is worth showing.
+   * internal/server/password.go. Answers with whether the other sessions were
+   * closed. False is worth showing: the password was changed all the same, and
+   * whoever else is signed in still is.
    */
   changePassword: (current: string, next: string) =>
     request<{ sessions_closed: boolean }>('/api/password', {
@@ -352,6 +356,11 @@ export const api = {
     return request<ActivityReport>('/api/admin/activity' + (qs ? `?${qs}` : ''), { signal })
   },
 
+  /**
+   * Locks an account, or unlocks it. Locking closes its web sessions as well. A
+   * 503 with the code `sessions-open` means it was locked and they could not be
+   * closed; asking again is the retry.
+   */
   adminSetSmb: (user: string, enabled: boolean) =>
     request<void>(`/api/admin/users/${encodeURIComponent(user)}/smb`, {
       method: 'POST',
@@ -370,6 +379,7 @@ export const api = {
       `/api/admin/users/${encodeURIComponent(user)}/initial-password`,
     ),
 
+  /** Resets a password and closes the account's web sessions; fails as adminSetSmb does. */
   adminSetPassword: (user: string, password: string) =>
     request<void>(`/api/admin/users/${encodeURIComponent(user)}/password`, {
       method: 'POST',
@@ -428,6 +438,11 @@ export const api = {
 
   adminLive: (signal?: AbortSignal) => request<LiveState>('/api/admin/live', { signal }),
 
+  /**
+   * Suspends an account, or lifts that. A 503 with the code `sessions-open` means
+   * it was suspended and its web sessions could not be closed; asking again is
+   * the retry.
+   */
   adminSuspend: (user: string, suspended: boolean, reason = '') =>
     request<{ generation: number }>(`/api/admin/users/${encodeURIComponent(user)}/suspend`, {
       method: 'POST',

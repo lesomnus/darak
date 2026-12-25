@@ -1,13 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"html/template"
+	"io"
 	"net/http"
 	"path"
 	"strings"
@@ -78,12 +79,20 @@ func (s *Server) viewOf(r *http.Request, l share.Link) shareView {
 // shareURL builds the absolute link. It is derived from the request rather than
 // configured, so a deployment behind a name this process does not know still
 // hands out a URL that works.
+//
+// X-Forwarded-Proto is how a proxy that ends TLS says so, and it is also a header
+// any client can send. So it is read for the one thing it can say, which of the
+// two schemes this server is reached by, and any other value is as if it were
+// not there. Through several proxies it is a list, and the first is the one the
+// browser spoke to.
 func (s *Server) shareURL(r *http.Request, token string) string {
 	scheme := "https"
 	if !s.cfg.SecureCookies && r.TLS == nil {
 		scheme = "http"
 	}
-	if f := r.Header.Get("X-Forwarded-Proto"); f != "" {
+	first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	switch f := strings.ToLower(strings.TrimSpace(first)); f {
+	case "http", "https":
 		scheme = f
 	}
 	return scheme + "://" + r.Host + "/s/" + token
@@ -99,7 +108,7 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		TTLHours int    `json:"ttl_hours"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+	if err := decodeSmall(w, r, 1<<16, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "malformed request")
 		return
 	}
@@ -196,6 +205,14 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 
 	password := ""
 	if r.Method == http.MethodPost {
+		// Bounded like the JSON bodies, and read here because ParseForm would take
+		// 10 MB: anybody with a link can post to it.
+		form, err := smallBody(w, r, 1<<16)
+		if err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(form))
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return

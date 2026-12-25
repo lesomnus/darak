@@ -75,6 +75,14 @@ export function ChangePassword({
               비밀번호로 계속 시도되면 계정이 잠길 수 있는 환경도 있습니다.
               {closed && ' 다른 기기에서 열려 있던 로그인은 모두 로그아웃됩니다.'}
             </p>
+            {/* Somebody who changed it because it leaked would otherwise walk
+                away thinking that whoever has it is out. */}
+            {!closed && (
+              <p className="error small" role="alert">
+                다른 기기에서 열려 있던 로그인은 <strong>닫지 못했습니다</strong>. 그 기기들은 아직
+                로그인된 상태입니다. 관리자에게 알려주세요.
+              </p>
+            )}
             <div className="dialog-actions">
               <button type="button" onClick={onClose}>
                 닫기

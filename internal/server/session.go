@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -43,6 +44,9 @@ type Sessions struct {
 // configured: a random per-process key is generated, which still works — but only
 // for a single replica, and a restart invalidates every cookie (the old
 // behaviour). A shared key across replicas is what enables active-active.
+//
+// epochs is where closing somebody's sessions is recorded; nil keeps that in
+// memory, for this process alone (see epochStore).
 func NewSessions(ttl time.Duration, key []byte, epochs *epochStore) *Sessions {
 	if ttl <= 0 {
 		ttl = 12 * time.Hour
@@ -50,6 +54,9 @@ func NewSessions(ttl time.Duration, key []byte, epochs *epochStore) *Sessions {
 	if len(key) == 0 {
 		key = make([]byte, 32)
 		_, _ = rand.Read(key)
+	}
+	if epochs == nil {
+		epochs = newEpochStore("")
 	}
 	return &Sessions{ttl: ttl, key: key, epochs: epochs}
 }
@@ -83,45 +90,70 @@ func (s *Sessions) Create(user string) (string, error) {
 	return base64.RawURLEncoding.EncodeToString([]byte(msg)) + "." + s.sign(msg), nil
 }
 
-// Lookup verifies a token and returns the user it belongs to. It rejects a bad
+var (
+	// errNoSession is a token that is not anybody's session: it was never one,
+	// has expired, or was closed.
+	errNoSession = errors.New("not a session")
+	// errCannotTell is a token that was issued here and has not expired, while
+	// the record that would say whether it was closed cannot be read.
+	errCannotTell = errors.New("cannot tell whether the session was closed")
+)
+
+// Verify verifies a token and returns the user it belongs to. It rejects a bad
 // signature, an expired token, and one issued before the user's session epoch (a
 // password change), so a caller can trust the returned name as the session's.
-func (s *Sessions) Lookup(token string) (string, bool) {
+//
+// It has two ways to say no. errNoSession is final, and the cookie may as well
+// be deleted. errCannotTell is not: "it was not closed" would be a guess that
+// re-opens closed sessions, so the token must not be served, but it may be a
+// perfectly good one, so it must not be taken away either. The record is asked
+// last, which is why a forged or expired token is never the second.
+func (s *Sessions) Verify(token string) (string, error) {
 	enc, gotMAC, ok := strings.Cut(token, ".")
 	if !ok {
-		return "", false
+		return "", errNoSession
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(enc)
 	if err != nil {
-		return "", false
+		return "", errNoSession
 	}
 	msg := string(raw)
 	// Constant-time compare: a timing side channel on a MAC check is how a forged
 	// token gets brute-forced one byte at a time.
 	if subtle.ConstantTimeCompare([]byte(gotMAC), []byte(s.sign(msg))) != 1 {
-		return "", false
+		return "", errNoSession
 	}
 	user, rest, ok := strings.Cut(msg, "|")
 	if !ok {
-		return "", false
+		return "", errNoSession
 	}
 	iatStr, expStr, ok := strings.Cut(rest, "|")
 	if !ok {
-		return "", false
+		return "", errNoSession
 	}
 	iat, err1 := strconv.ParseInt(iatStr, 10, 64)
 	exp, err2 := strconv.ParseInt(expStr, 10, 64)
 	if err1 != nil || err2 != nil {
-		return "", false
+		return "", errNoSession
 	}
 	now := time.Now().UnixMilli()
 	if now >= exp {
-		return "", false
+		return "", errNoSession
 	}
-	if s.epochs != nil && iat < s.epochs.notBefore(user) {
-		return "", false // issued before a password change closed prior sessions
+	notBefore, err := s.epochs.notBefore(user)
+	if err != nil {
+		return "", errCannotTell // why is in the log, once, from the store
 	}
-	return user, true
+	if iat < notBefore {
+		return "", errNoSession // issued before a password change closed prior sessions
+	}
+	return user, nil
+}
+
+// Lookup is Verify for a caller to whom why not is all the same.
+func (s *Sessions) Lookup(token string) (string, bool) {
+	user, err := s.Verify(token)
+	return user, err == nil
 }
 
 // Delete is best effort for a signed cookie: there is no server-side token to
@@ -133,15 +165,35 @@ func (s *Sessions) Delete(token string) {}
 // to now, so every cookie issued earlier stops verifying. The caller keeps their
 // own session because the handler re-issues their cookie with a fresh iat after
 // this returns. The count the old table could give is not knowable without one,
-// so it reports whether the epoch moved, not how many tokens it invalidated.
-func (s *Sessions) DeleteOthers(user, keep string) int {
-	if s.epochs == nil {
-		return 0
-	}
-	if err := s.epochs.bump(user, time.Now()); err != nil {
-		return 0
-	}
-	return 1
+// so it reports whether they were closed, not how many there were.
+//
+// An error means none were: every one of them goes on working until it expires.
+// Whoever asked has to be told, because they asked in order to shut somebody out.
+func (s *Sessions) DeleteOthers(user, keep string) error {
+	return s.epochs.bump(user, time.Now())
+}
+
+// sessionUnknown answers a request whose session cannot be judged right now
+// (errCannotTell). It leaves the cookie alone: deleting it would sign out for
+// good everybody who asked for something while the record could not be read. No
+// code, because the page's own words for a 503 are about exactly this. Nothing
+// is logged either; the store has said it once, and this is every request.
+func sessionUnknown(w http.ResponseWriter) {
+	writeError(w, http.StatusServiceUnavailable, "cannot check the session right now; try again shortly")
+}
+
+// sessionsStillOpen answers an operation that was carried out, did says which,
+// but could not close the account's sessions afterwards.
+//
+// A 5xx although something was done: an administrator who is told it worked stops
+// there, and the account goes on being used through the cookies it has. Every
+// operation that answers this can be repeated, and repeating it is the retry. The
+// code is for the page, which without one puts its own words to a 503.
+func sessionsStillOpen(w http.ResponseWriter, did string) {
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error": did + " 그러나 이 계정으로 이미 열려 있던 웹 세션은 닫지 못했습니다. 다시 시도해 주세요.",
+		"code":  "sessions-open",
+	})
 }
 
 // Sweep and Len exist for the old table's callers. A signed cookie holds no

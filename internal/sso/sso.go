@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -77,11 +78,36 @@ type Config struct {
 	// Scopes are requested in addition to openid, profile and email.
 	Scopes []string
 
-	// HTTPClient talks to the provider. Nil means http.DefaultClient.
+	// HTTPClient talks to the provider. Nil means one that gives up on a request
+	// after askTimeout. One given here needs a Timeout of its own: nothing else
+	// ends a discovery or a key fetch that is never answered.
 	HTTPClient *http.Client
 
 	// Retry bounds how often discovery is re-attempted after a failure.
 	Retry time.Duration
+}
+
+// askTimeout bounds one request to the provider, from dialling to the last byte
+// of its answer: discovery, the code exchange, and every fetch of its keys.
+//
+// It has to be the client that says so. The library deliberately lets a key
+// fetch outlive the request that wanted it, and has everybody else who needs a
+// key wait for that same fetch, so one that never ended would hold up every
+// token until this server was restarted. Discovery is nobody's in particular
+// either (see ready).
+const askTimeout = 10 * time.Second
+
+// signatures are the algorithms whose signature shows who made a token: made
+// with a key only the provider has, and checked with the one it publishes.
+//
+// What the provider advertises is held against this list and never taken as it
+// stands. `none` is a signature by nobody, and an HMAC is checked with the secret
+// it was made with, so whoever can check one can make one.
+var signatures = []string{
+	oidc.RS256, oidc.RS384, oidc.RS512,
+	oidc.ES256, oidc.ES384, oidc.ES512,
+	oidc.PS256, oidc.PS384, oidc.PS512,
+	oidc.EdDSA,
 }
 
 // multiTenantPaths are the Microsoft endpoints whose issuer identifies no
@@ -97,8 +123,14 @@ type Provider struct {
 	oauth    *oauth2.Config
 	verifier *oidc.IDTokenVerifier
 	keys     oidc.KeySet
-	nextTry  time.Time
-	lastErr  error
+	// algs is what the provider says it signs with, of what is taken at all, and
+	// is empty where it says nothing usable.
+	algs []string
+	// finding is closed when the discovery now under way has ended, and is nil
+	// when none is.
+	finding chan struct{}
+	nextTry time.Time
+	lastErr error
 }
 
 // New validates the configuration. It does NOT contact the provider: discovery
@@ -137,6 +169,9 @@ func New(cfg Config) (*Provider, error) {
 	if cfg.Retry <= 0 {
 		cfg.Retry = 30 * time.Second
 	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: askTimeout}
+	}
 	return &Provider{cfg: cfg, domains: domains}, nil
 }
 
@@ -146,9 +181,6 @@ func (p *Provider) Issuer() string { return p.cfg.Issuer }
 // ctx returns a context carrying the configured HTTP client, which is how
 // go-oidc and oauth2 are told what to dial with.
 func (p *Provider) ctx(ctx context.Context) context.Context {
-	if p.cfg.HTTPClient == nil {
-		return ctx
-	}
 	return context.WithValue(ctx, oauth2.HTTPClient, p.cfg.HTTPClient)
 }
 
@@ -157,43 +189,99 @@ func (p *Provider) ctx(ctx context.Context) context.Context {
 // The rate limit matters: without it every sign-in attempt against a down
 // provider becomes another outbound request, and a room full of people retrying
 // turns this server into the thing making it worse.
+//
+// The attempt belongs to none of the callers. All of them, the one that set it
+// off included, wait for it or for their own context, whichever ends first. Tied
+// to a caller it would be ended by a browser that closed, and what that left
+// behind would tell everybody else for Retry that the provider is down; anyone
+// may ask for a sign-in, so anyone could keep it that way. So a caller that
+// leaves changes nothing, and only what the attempt itself came to is recorded.
 func (p *Provider) ready(ctx context.Context) (*oauth2.Config, *oidc.IDTokenVerifier, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.verifier != nil {
+		defer p.mu.Unlock()
 		return p.oauth, p.verifier, nil
 	}
-	if now := time.Now(); now.Before(p.nextTry) {
-		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, p.lastErr)
+	if p.finding == nil {
+		if now := time.Now(); now.Before(p.nextTry) {
+			defer p.mu.Unlock()
+			return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, p.lastErr)
+		}
+		p.finding = make(chan struct{})
+		go p.discover(context.WithoutCancel(ctx), p.finding)
+	}
+	finding := p.finding
+	p.mu.Unlock()
+
+	select {
+	case <-finding:
+	case <-ctx.Done():
+		return nil, nil, fmt.Errorf("%w: gave up waiting for its metadata: %v", ErrUnavailable, ctx.Err())
 	}
 
-	provider, err := oidc.NewProvider(p.ctx(ctx), p.cfg.Issuer)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.verifier == nil {
+		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, p.lastErr)
+	}
+	return p.oauth, p.verifier, nil
+}
+
+// discover is one attempt, and records what came of it before it closes finding.
+// The lock is not held while the provider is being asked: what waits for the
+// lock cannot be told to stop waiting.
+func (p *Provider) discover(ctx context.Context, finding chan struct{}) {
+	found, err := p.find(ctx)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.finding = nil
+	defer close(finding)
 	if err != nil {
 		p.lastErr = err
 		p.nextTry = time.Now().Add(p.cfg.Retry)
-		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return
 	}
+	p.oauth, p.verifier, p.keys, p.algs = found.oauth, found.verifier, found.keys, found.algs
+	p.lastErr = nil
+}
 
-	scopes := append([]string{oidc.ScopeOpenID, "profile", "email"}, p.cfg.Scopes...)
-	p.oauth = &oauth2.Config{
-		ClientID:     p.cfg.ClientID,
-		ClientSecret: p.cfg.ClientSecret,
-		Endpoint:     provider.Endpoint(),
-		RedirectURL:  p.cfg.RedirectURL,
-		Scopes:       scopes,
+// metadata is what a provider's discovery document comes to: what a sign-in and
+// a token are checked with.
+type metadata struct {
+	oauth    *oauth2.Config
+	verifier *oidc.IDTokenVerifier
+	keys     oidc.KeySet
+	algs     []string
+}
+
+// find asks the provider for its metadata.
+func (p *Provider) find(ctx context.Context) (*metadata, error) {
+	provider, err := oidc.NewProvider(p.ctx(ctx), p.cfg.Issuer)
+	if err != nil {
+		return nil, err
 	}
 	var found struct {
-		Keys string `json:"jwks_uri"`
+		Keys string   `json:"jwks_uri"`
+		Algs []string `json:"id_token_signing_alg_values_supported"`
 	}
 	if err := provider.Claims(&found); err != nil || found.Keys == "" {
-		p.lastErr = fmt.Errorf("the provider says nowhere its keys are: %v", err)
-		p.nextTry = time.Now().Add(p.cfg.Retry)
-		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, p.lastErr)
+		return nil, fmt.Errorf("the provider says nowhere its keys are: %v", err)
 	}
-	p.keys = oidc.NewRemoteKeySet(p.ctx(context.Background()), found.Keys)
-	p.verifier = provider.Verifier(&oidc.Config{ClientID: p.cfg.ClientID})
-	p.lastErr = nil
-	return p.oauth, p.verifier, nil
+	return &metadata{
+		oauth: &oauth2.Config{
+			ClientID:     p.cfg.ClientID,
+			ClientSecret: p.cfg.ClientSecret,
+			Endpoint:     provider.Endpoint(),
+			RedirectURL:  p.cfg.RedirectURL,
+			Scopes:       append([]string{oidc.ScopeOpenID, "profile", "email"}, p.cfg.Scopes...),
+		},
+		verifier: provider.Verifier(&oidc.Config{ClientID: p.cfg.ClientID}),
+		keys:     oidc.NewRemoteKeySet(p.ctx(context.Background()), found.Keys),
+		algs: slices.DeleteFunc(found.Algs, func(alg string) bool {
+			return !slices.Contains(signatures, alg)
+		}),
+	}, nil
 }
 
 // Warm attempts discovery once, so a misconfigured issuer is reported at
@@ -346,8 +434,6 @@ type Flow struct {
 	// Return is where to send the browser afterwards. Only ever a path on this
 	// server; see Flows.Begin.
 	Return string
-
-	expires time.Time
 }
 
 // FlowTTL bounds how long a sign-in may take. Long enough for a password, an
@@ -355,13 +441,21 @@ type Flow struct {
 // still usable an hour later.
 const FlowTTL = 15 * time.Minute
 
-// Flows holds in-flight sign-ins.
-type Flows struct {
-	mu sync.Mutex
-	m  map[string]*Flow
-}
+const (
+	// flowsMost is how many sign-ins may be under way at once. Beginning one asks
+	// nothing of whoever does, so there has to be a limit; what happens at it is
+	// in Pending. Far more than an organisation signs in within FlowTTL.
+	flowsMost = 4096
+	// returnMost is the longest return path that is kept, in bytes. Without it
+	// the size of a flow would be the caller's to choose. Somebody who really was
+	// that deep in a tree signs in all the same, and lands at the top of it.
+	returnMost = 2048
+)
 
-func NewFlows() *Flows { return &Flows{m: map[string]*Flow{}} }
+// Flows holds in-flight sign-ins.
+type Flows struct{ p *Pending[Flow] }
+
+func NewFlows() *Flows { return &Flows{p: NewPending[Flow](FlowTTL, flowsMost)} }
 
 // Begin creates a flow and returns the opaque id that names it.
 //
@@ -383,27 +477,25 @@ func (f *Flows) Begin(returnTo string) (string, Flow, error) {
 		return "", Flow{}, err
 	}
 	fl := Flow{
-		State:   state,
-		Nonce:   nonce,
-		PKCE:    oauth2.GenerateVerifier(),
-		Return:  returnTo,
-		expires: time.Now().Add(FlowTTL),
+		State: state,
+		Nonce: nonce,
+		PKCE:  oauth2.GenerateVerifier(),
+		// A copy: what the caller has is likely a piece of the request's whole
+		// address, and keeping it would keep all of that, however short this is.
+		Return: strings.Clone(returnTo),
 	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.sweep(time.Now())
-	f.m[id] = &fl
+	f.p.Put(id, fl)
 	return id, fl, nil
 }
 
-// LocalPath is v if it names a place on this server, and "/" if it does not.
+// LocalPath is v if it names a place on this server, and "/" if it does not or
+// is longer than returnMost.
 //
 // Not only an absolute URL and `//host` leave it. A browser reads a backslash
 // in a Location as a slash and drops tabs and newlines from it, so `/\host` and
 // `/<tab>/host` are `//host` by the time it goes there.
 func LocalPath(v string) string {
-	if !strings.HasPrefix(v, "/") || strings.HasPrefix(v, "//") ||
+	if len(v) > returnMost || !strings.HasPrefix(v, "/") || strings.HasPrefix(v, "//") ||
 		strings.ContainsFunc(v, func(r rune) bool { return r < ' ' || r == 0x7f || r == '\\' }) {
 		return "/"
 	}
@@ -412,41 +504,17 @@ func LocalPath(v string) string {
 
 // Take consumes a flow. A flow is usable exactly once: the callback either
 // completes it or it is gone, so a replayed callback URL has nothing to match.
-func (f *Flows) Take(id string) (Flow, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	fl, ok := f.m[id]
-	if !ok {
-		return Flow{}, false
-	}
-	delete(f.m, id)
-	if time.Now().After(fl.expires) {
-		return Flow{}, false
-	}
-	return *fl, true
-}
+func (f *Flows) Take(id string) (Flow, bool) { return f.p.Take(id) }
+
+// Drop forgets a flow whose browser was never sent to the provider, and so has
+// no callback to come.
+func (f *Flows) Drop(id string) { f.p.Take(id) }
 
 // Sweep drops abandoned sign-ins.
-func (f *Flows) Sweep() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.sweep(time.Now())
-}
-
-func (f *Flows) sweep(now time.Time) {
-	for id, fl := range f.m {
-		if now.After(fl.expires) {
-			delete(f.m, id)
-		}
-	}
-}
+func (f *Flows) Sweep() { f.p.Sweep() }
 
 // Len reports how many sign-ins are in flight.
-func (f *Flows) Len() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.m)
-}
+func (f *Flows) Len() int { return f.p.Len() }
 
 func token() (string, error) {
 	var b [32]byte
