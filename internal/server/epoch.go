@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,10 +39,24 @@ func ReadCookieKey(path string) ([]byte, error) {
 	return b, nil
 }
 
-// epochStore holds a per-user "sessions not valid before" time in a shared file,
-// so every replica agrees. Closing somebody's sessions bumps their epoch to now,
-// which makes every cookie issued earlier stop verifying — the stateless
-// equivalent of emptying their rows out of a session table.
+// epochStore is the record of closed sessions, in a shared file so that every
+// replica agrees. It holds two things:
+//
+//   - A per-user "sessions not valid before" time. Closing somebody's sessions
+//     bumps their epoch to now, which makes every cookie issued earlier stop
+//     verifying — the stateless equivalent of emptying their rows out of a
+//     session table.
+//   - The single sessions that were signed out of, each with the time its cookie
+//     expires. From then on the cookie is refused for its age, so the entry is
+//     dropped by whichever write comes next.
+//
+// The file is one flat map from names to unix milliseconds, as it was when it
+// held only the first. An ended session is in it under endedPrefix, which no
+// account name can start with. That is for the version before this one, during a
+// rollout or after going back: it reads the file, takes those entries for
+// accounts it is never asked about, and writes them back with its own changes.
+// It does accept a cookie that was signed out of, as it always did. Given a file
+// of another shape it would refuse every session there is.
 //
 // The file is coordinated by statefile.Guard, like every other state file the
 // replicas share: a read is one stat unless the file changed, and a write is a
@@ -69,7 +85,8 @@ type epochStore struct {
 
 	mu    sync.Mutex
 	guard *statefile.Guard // nil when the record is in memory only
-	m     map[string]int64
+	m     map[string]int64 // user -> not valid before
+	ended map[string]int64 // session.id -> when its cookie expires
 
 	// rejected is why the file's current contents are not a record, or nil. It
 	// outlives the load that found out: the Guard is told those bytes were seen,
@@ -82,24 +99,78 @@ type epochStore struct {
 	logged string
 }
 
+// endedPrefix marks an ended session in the file. An account name has no colon in
+// it (auth.ValidName).
+const endedPrefix = "ended:"
+
+// endedMost is how many ended sessions are kept. Anybody who can sign in can sign
+// in and out in a loop, and each time leaves an entry that stays until its cookie
+// would have expired; the whole file is read and written each time one is added.
+// This many is a few hundred kilobytes, and hundreds of people signing out
+// several times within one session's life do not come near it.
+const endedMost = 4096
+
 func newEpochStore(path string) *epochStore {
-	e := &epochStore{path: path, m: map[string]int64{}}
+	e := &epochStore{path: path, m: map[string]int64{}, ended: map[string]int64{}}
 	if path != "" {
 		e.guard = statefile.New(path)
 	}
 	return e
 }
 
-// notBefore returns the time, in unix milliseconds, before which user's cookies
-// are invalid, or 0 if none were ever closed. An error means that cannot be
-// told, and the caller must not accept a cookie on the strength of it.
-func (e *epochStore) notBefore(user string) (int64, error) {
+// closed reports whether c was signed out of, or was issued before its account's
+// sessions were closed. An error means that cannot be told, and the caller must
+// not accept a cookie on the strength of it.
+func (e *epochStore) closed(c session) (bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.fresh(); err != nil {
-		return 0, err
+		return false, err
 	}
-	return e.m[user], nil
+	_, ended := e.ended[c.id]
+	return ended || c.iat < e.m[c.user], nil
+}
+
+// end closes the one session c. On an error it is still open.
+//
+// Where there is no room for another (endedMost), it closes all of the account's
+// sessions instead, which takes one entry for an account however often it is
+// done. Refusing would leave somebody signed in who asked not to be, and dropping
+// an older entry would sign somebody back in. The cost is that whoever signs out
+// while the record is full is signed out of their other devices too.
+func (e *epochStore) end(c session, now time.Time) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.fresh(); err != nil {
+		return err
+	}
+	err := e.guard.Write(e.load, func() (bool, error) {
+		if e.rejected != nil {
+			return false, e.rejected // as in bump
+		}
+		if _, ok := e.ended[c.id]; ok {
+			return false, nil // another replica was asked the same
+		}
+		e.sweep(now)
+		if len(e.ended) < endedMost {
+			e.ended[c.id] = c.exp
+			return true, nil
+		}
+		// Past the instant c was issued in, which can be this one, or a later one
+		// by the clock of the replica that issued it.
+		if to := max(now.UnixMilli(), c.iat+1); to > e.m[c.user] {
+			e.m[c.user] = to
+		}
+		return true, nil
+	}, e.marshal)
+	e.settle()
+	return err
+}
+
+// sweep drops the ended sessions whose cookies have expired by now. The caller
+// holds mu and is about to write.
+func (e *epochStore) sweep(now time.Time) {
+	maps.DeleteFunc(e.ended, func(_ string, exp int64) bool { return exp <= now.UnixMilli() })
 }
 
 // bump closes the sessions user started before at. On an error nothing was
@@ -127,8 +198,9 @@ func (e *epochStore) bump(user string, at time.Time) error {
 			return false, nil
 		}
 		e.m[user], moved = to, true
+		e.sweep(time.Now())
 		return true, nil
-	}, func() ([]byte, error) { return json.Marshal(e.m) })
+	}, e.marshal)
 	e.settle()
 	if err != nil && moved {
 		// Not written, so not closed: a replica that went on refusing would
@@ -187,8 +259,24 @@ func (e *epochStore) load(b []byte) error {
 			return e.rejected
 		}
 	}
-	e.m, e.rejected = m, nil
+	ended := map[string]int64{}
+	for name, at := range m {
+		if id, ok := strings.CutPrefix(name, endedPrefix); ok {
+			ended[id] = at
+			delete(m, name)
+		}
+	}
+	e.m, e.ended, e.rejected = m, ended, nil
 	return nil
+}
+
+// marshal is what load reads.
+func (e *epochStore) marshal() ([]byte, error) {
+	all := maps.Clone(e.m)
+	for id, exp := range e.ended {
+		all[endedPrefix+id] = exp
+	}
+	return json.Marshal(all)
 }
 
 // settle tells the Guard that the bytes load just rejected were seen, so they

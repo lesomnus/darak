@@ -25,15 +25,14 @@ const CookieName = "darak_session"
 // a restart no longer logs everyone out — which is what lets the web tier run more
 // than one pod and roll without dropping people.
 //
-// The trade the old in-memory table made was revocability. Two of its three uses
-// are kept without the table: a sign-in is still refused for a disabled account
-// (the login gate), and "log everyone else out when I change my password" is kept
-// by an epoch — a per-user not-before time bumped on a password change, checked
-// on every request (see epochStore). The third, killing one specific token, is
-// now best effort: logout clears the cookie in the browser, but a token already
-// copied out would stay valid until it expires. HttpOnly, Secure and a bounded
-// TTL are what bound that; an opaque table that could be emptied bought immediate
-// revocation of a stolen token, and that is the one thing given up here.
+// What the old in-memory table bought was revocability, and all three uses of it
+// are kept without the table. A sign-in is still refused for a disabled account
+// (the login gate). "Log everyone else out when I change my password" is an epoch:
+// a per-user not-before time bumped on a password change. Signing out is the one
+// cookie it was done with written down as ended, for as long as it would
+// otherwise have worked. The last two are in one shared record, checked on every
+// request (see epochStore), which holds only what was closed: a session nobody
+// closed is nowhere but in its cookie.
 type Sessions struct {
 	ttl    time.Duration
 	key    []byte
@@ -92,16 +91,29 @@ func (s *Sessions) Create(user string) (string, error) {
 
 var (
 	// errNoSession is a token that is not anybody's session: it was never one,
-	// has expired, or was closed.
+	// has expired, was signed out of, or was closed.
 	errNoSession = errors.New("not a session")
 	// errCannotTell is a token that was issued here and has not expired, while
 	// the record that would say whether it was closed cannot be read.
 	errCannotTell = errors.New("cannot tell whether the session was closed")
 )
 
+// session is what a token says, once its signature and expiry have been checked.
+type session struct {
+	user     string
+	iat, exp int64 // unix milliseconds
+	// id names this one cookie in the record of ended ones. It is a hash of the
+	// MAC: the record is no place for any part of a token, and the MAC is the part
+	// that has one spelling. Base64 can be written in several ways that decode to
+	// the same message, and a copy of an ended token must not work for having been
+	// respelled.
+	id string
+}
+
 // Verify verifies a token and returns the user it belongs to. It rejects a bad
-// signature, an expired token, and one issued before the user's session epoch (a
-// password change), so a caller can trust the returned name as the session's.
+// signature, an expired token, one that was signed out of, and one issued before
+// the user's session epoch (a password change), so a caller can trust the
+// returned name as the session's.
 //
 // It has two ways to say no. errNoSession is final, and the cookie may as well
 // be deleted. errCannotTell is not: "it was not closed" would be a guess that
@@ -109,45 +121,60 @@ var (
 // perfectly good one, so it must not be taken away either. The record is asked
 // last, which is why a forged or expired token is never the second.
 func (s *Sessions) Verify(token string) (string, error) {
+	c, err := s.verify(token)
+	return c.user, err
+}
+
+func (s *Sessions) verify(token string) (session, error) {
+	c, ok := s.read(token)
+	if !ok {
+		return session{}, errNoSession
+	}
+	closed, err := s.epochs.closed(c)
+	if err != nil {
+		return session{}, errCannotTell // why is in the log, once, from the store
+	}
+	if closed {
+		return session{}, errNoSession
+	}
+	return c, nil
+}
+
+// read is as much of verifying a token as the token itself can answer: that it
+// was issued here and has not expired. Whether it was closed is not asked.
+func (s *Sessions) read(token string) (session, bool) {
 	enc, gotMAC, ok := strings.Cut(token, ".")
 	if !ok {
-		return "", errNoSession
+		return session{}, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(enc)
 	if err != nil {
-		return "", errNoSession
+		return session{}, false
 	}
 	msg := string(raw)
 	// Constant-time compare: a timing side channel on a MAC check is how a forged
 	// token gets brute-forced one byte at a time.
 	if subtle.ConstantTimeCompare([]byte(gotMAC), []byte(s.sign(msg))) != 1 {
-		return "", errNoSession
+		return session{}, false
 	}
 	user, rest, ok := strings.Cut(msg, "|")
 	if !ok {
-		return "", errNoSession
+		return session{}, false
 	}
 	iatStr, expStr, ok := strings.Cut(rest, "|")
 	if !ok {
-		return "", errNoSession
+		return session{}, false
 	}
 	iat, err1 := strconv.ParseInt(iatStr, 10, 64)
 	exp, err2 := strconv.ParseInt(expStr, 10, 64)
 	if err1 != nil || err2 != nil {
-		return "", errNoSession
+		return session{}, false
 	}
-	now := time.Now().UnixMilli()
-	if now >= exp {
-		return "", errNoSession
+	if time.Now().UnixMilli() >= exp {
+		return session{}, false
 	}
-	notBefore, err := s.epochs.notBefore(user)
-	if err != nil {
-		return "", errCannotTell // why is in the log, once, from the store
-	}
-	if iat < notBefore {
-		return "", errNoSession // issued before a password change closed prior sessions
-	}
-	return user, nil
+	id := sha256.Sum256([]byte(gotMAC))
+	return session{user: user, iat: iat, exp: exp, id: base64.RawURLEncoding.EncodeToString(id[:])}, true
 }
 
 // Lookup is Verify for a caller to whom why not is all the same.
@@ -156,10 +183,27 @@ func (s *Sessions) Lookup(token string) (string, bool) {
 	return user, err == nil
 }
 
-// Delete is best effort for a signed cookie: there is no server-side token to
-// remove, so the caller clears the browser cookie instead (clearCookie). It stays
-// for the handler's shape; a stolen token is bounded by its TTL, not by this.
-func (s *Sessions) Delete(token string) {}
+// Delete ends the session token is the cookie of, on every replica: a copy of it
+// is refused from here on. The account's other sessions go on, except where the
+// record of ended ones is full (see epochStore.end).
+//
+// A token that is nobody's session, or no longer one, has nothing to end. That is
+// not an error, and leaves nothing in the record: anybody can send one, and only
+// somebody who signed in may add to it.
+//
+// An error means the session was not ended, or that nobody can say whether it
+// was. The caller has to pass that on, because a person who signs out of a shared
+// machine walks away from it.
+func (s *Sessions) Delete(token string) error {
+	c, err := s.verify(token)
+	if errors.Is(err, errNoSession) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.epochs.end(c, time.Now())
+}
 
 // DeleteOthers closes every OTHER session of user by bumping their session epoch
 // to now, so every cookie issued earlier stops verifying. The caller keeps their
@@ -196,8 +240,22 @@ func sessionsStillOpen(w http.ResponseWriter, did string) {
 	})
 }
 
-// Sweep and Len exist for the old table's callers. A signed cookie holds no
-// server state to sweep or count, so both are no-ops now.
+// signOutNotDone answers a sign-out that took the cookie out of the browser and
+// could not end the session it was the cookie of.
+//
+// There is no trying again: the browser no longer has the cookie to send. So it
+// says what is left, which only matters if somebody has a copy. With a code for
+// the same reason as sessionsStillOpen.
+func signOutNotDone(w http.ResponseWriter) {
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error": "이 브라우저에서는 로그아웃했지만 서버에서 세션을 닫지 못했습니다. 쿠키가 복사된 적이 있다면 만료될 때까지 통합니다. 관리자에게 알려주세요.",
+		"code":  "session-open",
+	})
+}
+
+// Sweep and Len exist for the old table's callers. No session is held here to
+// sweep or count, and the record of ended ones sweeps itself, so both are no-ops
+// now.
 func (s *Sessions) Sweep()   {}
 func (s *Sessions) Len() int { return 0 }
 

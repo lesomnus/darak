@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ApiError } from '../types.ts'
-import { whoamiFailure } from './session.ts'
+import { signOutFailure, whoamiFailure } from './session.ts'
 
 test('a server that says nobody is signed in is believed', () => {
   assert.equal(whoamiFailure(new ApiError(401, '로그인이 필요합니다.')), 'out')
@@ -21,4 +21,14 @@ test('a network that is down says nothing about the session', () => {
 test('a server or a proxy that failed says nothing about the session', () => {
   assert.equal(whoamiFailure(new ApiError(500, '요청이 실패했습니다 (500)')), 'unchecked')
   assert.equal(whoamiFailure(new ApiError(502, '요청이 실패했습니다 (502)')), 'unchecked')
+})
+
+test('a sign-out the server could not finish is told in its words', () => {
+  assert.equal(signOutFailure(new ApiError(503, '세션을 닫지 못했습니다.', 'session-open')), '세션을 닫지 못했습니다.')
+})
+
+test('a sign-out that never got there says the browser may still be signed in', () => {
+  assert.match(signOutFailure(new TypeError('Failed to fetch')), /남아 있을 수 있습니다/)
+  // What a proxy answers has nothing to say about the session either.
+  assert.match(signOutFailure(new ApiError(502, '요청이 실패했습니다 (502)')), /남아 있을 수 있습니다/)
 })

@@ -498,11 +498,9 @@ func TestLogoutClearsTheCookie(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("logout: %d", rec.Code)
 	}
-	// A signed cookie holds no server-side state to revoke, so logout's job is to
-	// clear the browser's cookie: the response must send a Set-Cookie that expires
-	// it. A token a client chooses to KEEP stays valid until its TTL — that is the
-	// one thing a stateless session gives up, bounded by HttpOnly/Secure and the
-	// TTL rather than by a table the server could empty.
+	// Ending the session on the server is TestSigningOutEndsThatSessionOnEveryReplica.
+	// This is the browser's half: the response must send a Set-Cookie that expires
+	// the cookie.
 	cleared := false
 	for _, sc := range rec.Result().Cookies() {
 		if sc.Name == CookieName && sc.MaxAge < 0 {

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
@@ -130,8 +131,9 @@ type Config struct {
 	// so active-active needs this set (from a mounted secret).
 	CookieKey []byte
 
-	// SessionEpochPath is a small shared file holding each user's session
-	// not-before time, bumped on a password change to close their other sessions.
+	// SessionEpochPath is a small shared file holding which sessions were closed:
+	// each user's not-before time, bumped on a password change to close their
+	// other sessions, and the single sessions that were signed out of.
 	// Empty keeps them in memory: sessions are still closed, but by this process
 	// alone (so for a single replica) and only until it restarts. Put it on the
 	// same shared volume as the other state so both replicas read one file. While
@@ -493,11 +495,27 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"user": body.User})
 }
 
+// handleLogout ends the session a request came with, and no other of the
+// account's.
+//
+// The cookie goes whatever happens: the person asked this browser to forget them,
+// and it can. Whether the session has ended as well is a separate matter, and the
+// answer is about that. A request with no session has nothing to end and is
+// answered as if it had.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(CookieName); err == nil {
-		s.sessions.Delete(c.Value)
-	}
 	clearCookie(w, s.cfg.SecureCookies)
+	if c, err := r.Cookie(CookieName); err == nil {
+		if err := s.sessions.Delete(c.Value); err != nil {
+			// While the record cannot be read the store has said so already. Its
+			// not being writable is only ever found out by somebody closing
+			// something.
+			if !errors.Is(err, errCannotTell) {
+				slog.Error("somebody signed out but the session could not be ended", "err", err)
+			}
+			signOutNotDone(w)
+			return
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
