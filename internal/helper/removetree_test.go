@@ -198,16 +198,36 @@ func TestTheWayBackUpDoesNotGoThroughALink(t *testing.T) {
 
 // How deep a tree is is up to whoever made it, and must not decide how many
 // descriptors the helper needs: the user's other requests need some too.
+//
+// This deep it can be made anywhere: docker confines a build and a container with
+// an AppArmor profile, which goes by paths and refuses one of some 8 KB.
 func TestADeepTreeIsRemovedWithFewDescriptors(t *testing.T) {
+	removeDeep(t, 1_500)
+}
+
+// The way back up is walked again from the top for every stretch of it, so this
+// is where that would show if it did not come to an end.
+func TestAVeryDeepTreeIsRemovedWithFewDescriptors(t *testing.T) {
+	removeDeep(t, 10_000)
+}
+
+// removeDeep removes a tree of so many levels, and skips the test where one that
+// deep cannot be made.
+func removeDeep(t *testing.T, depth int) {
+	t.Helper()
 	h, root := treeHelper(t)
 	treeMkdir(t, filepath.Join(root, "trash"))
-	const depth = 10_000
 	at, err := unix.Openat(h.rootFD, "trash", unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range depth {
+	for i := range depth {
 		if err := unix.Mkdirat(at, "d", 0o755); err != nil {
+			unix.Close(at)
+			// Not for the depth that is to hold everywhere.
+			if err == unix.ENAMETOOLONG && i > 1_500 {
+				t.Skipf("a tree of %d levels cannot be made here: level %d is refused: %v", depth, i+1, err)
+			}
 			t.Fatal(err)
 		}
 		next, err := unix.Openat(at, "d", unix.O_PATH|unix.O_CLOEXEC, 0)
@@ -228,7 +248,7 @@ func TestADeepTreeIsRemovedWithFewDescriptors(t *testing.T) {
 	}
 	before, most, entered := open(), 0, 0
 	h.opening = func(string) {
-		if entered++; entered%500 == 0 {
+		if entered++; entered%100 == 0 {
 			most = max(most, open()-before)
 		}
 	}
