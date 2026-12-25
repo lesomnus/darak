@@ -334,6 +334,31 @@ func (s *Server) handleTeamMembers(w http.ResponseWriter, r *http.Request) {
 
 // --- activity ---
 
+const (
+	// maxActivityEvents bounds what one question may have held in memory and
+	// sent. The page asks for no number and gets activity.DefaultLimit; this is
+	// ten times that, for a script that wants more of it at once.
+	maxActivityEvents = 5000
+	// maxActivityDays is longer than any window the record is kept for, and not
+	// the window itself: that is -activity-keep's, which this does not know, and
+	// a guess below it would hide events that are there. What it stops is a
+	// number so large that the date counted back from today wraps around into the
+	// future, before which there is nothing.
+	maxActivityDays = 3650
+)
+
+// upTo reads a count out of a query, and more than most as most. What is not a
+// count — absent, zero, negative, not a number — is 0, for the caller's default.
+func upTo(most int, v string) int {
+	// Of a number too large for an int, Atoi gives the largest there is beside
+	// its error, and that is over the ceiling like any other.
+	n, err := strconv.Atoi(v)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0
+	}
+	return max(0, min(n, most))
+}
+
 // handleActivity answers "who touched this file".
 //
 // Admin-gated. The record names who did what, and the people it names have no
@@ -350,16 +375,10 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 		Path:   q.Get("path"),
 		Action: activity.Action(q.Get("action")),
 	}
-	if v := q.Get("days"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			query.Since = time.Now().AddDate(0, 0, -n)
-		}
+	if n := upTo(maxActivityDays, q.Get("days")); n > 0 {
+		query.Since = time.Now().AddDate(0, 0, -n)
 	}
-	if v := q.Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			query.Limit = n
-		}
-	}
+	query.Limit = upTo(maxActivityEvents, q.Get("limit"))
 
 	events, err := s.cfg.Activity.Query(query)
 	if err != nil {

@@ -11,7 +11,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/lesomnus/darak/internal/activity"
 	"github.com/lesomnus/darak/internal/share"
 	"github.com/lesomnus/darak/internal/uiproc"
 	"github.com/lesomnus/darak/internal/vfs"
@@ -209,5 +211,101 @@ func TestTheLogosOwnPolicyStillForbidsFraming(t *testing.T) {
 	}
 	if got := rec.Header().Values("X-Frame-Options"); !slices.Equal(got, []string{"DENY"}) {
 		t.Errorf("X-Frame-Options = %q, want DENY once", got)
+	}
+}
+
+// hardenRecord fills an activity directory: recent events today, and one more
+// for each of the given numbers of days ago.
+func hardenRecord(t *testing.T, recent int, ago ...int) *activity.Store {
+	t.Helper()
+	dir := t.TempDir()
+	put := func(at time.Time, n int) {
+		var b strings.Builder
+		for range n {
+			line, err := activity.Event{At: at, User: "alice", Action: activity.Wrote, Path: "homes/alice/f.txt"}.MarshalLine()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Write(line)
+		}
+		if err := os.WriteFile(filepath.Join(dir, at.UTC().Format("2006-01-02")+".jsonl"), []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	put(now, recent)
+	for _, d := range ago {
+		put(now.AddDate(0, 0, -d), 1)
+	}
+	st, err := activity.NewStore(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+// hardenActivity asks for the record as an administrator and counts the answer.
+func hardenActivity(t *testing.T, st *activity.Store) func(query string) int {
+	t.Helper()
+	h, _, _, _ := liveHarness(t, func(cfg *Config) { cfg.Activity = st })
+	alice := h.login("alice")
+	return func(query string) int {
+		t.Helper()
+		rec := h.do("GET", "/api/admin/activity?"+query, nil, alice)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%q = %d %s", query, rec.Code, rec.Body)
+		}
+		var got struct {
+			Events []activity.Event `json:"events"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return len(got.Events)
+	}
+}
+
+// How many events are held at once is the server's to say. More than that is
+// answered with that many, and what is not a number of events is as if nothing
+// had been asked.
+func TestTheActivityLimitHasACeiling(t *testing.T) {
+	count := hardenActivity(t, hardenRecord(t, 5100))
+	for query, want := range map[string]int{
+		"":                              activity.DefaultLimit,
+		"limit=3":                       3,
+		"limit=5000":                    5000,
+		"limit=5001":                    5000,
+		"limit=1000000":                 5000,
+		"limit=99999999999999999999999": 5000, // more than an int holds
+		"limit=0":                       activity.DefaultLimit,
+		"limit=-1":                      activity.DefaultLimit,
+		"limit=-9999999999999999999999": activity.DefaultLimit,
+		"limit=many":                    activity.DefaultLimit,
+	} {
+		if got := count(query); got != want {
+			t.Errorf("%q gave %d events, want %d", query, got, want)
+		}
+	}
+}
+
+// A window longer than anything kept is all of what is kept. Counted back far
+// enough a date comes round to the future, and then it would be none of it.
+func TestTheActivityWindowHasACeiling(t *testing.T) {
+	count := hardenActivity(t, hardenRecord(t, 1, 3, 20))
+	for query, want := range map[string]int{
+		"":                             3,
+		"days=1":                       1,
+		"days=10":                      2,
+		"days=3650":                    3,
+		"days=9223372036854775807":     3,
+		"days=99999999999999999999999": 3,
+		"days=0":                       3,
+		"days=-1":                      3,
+		"days=week":                    3,
+	} {
+		if got := count(query); got != want {
+			t.Errorf("%q gave %d events, want %d", query, got, want)
+		}
 	}
 }

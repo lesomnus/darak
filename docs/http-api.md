@@ -575,7 +575,7 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 
 **자격 없는 호출자는 403 이 아니라 평문 404 를 받는다.** 운영 API 가 이 경로에 존재한다는 사실 자체를 확인해주지 않는다 — 그래서 아무도 자격이 없는 배포와 구분되지 않는다.
 
-`activity` 의 쿼리 파라미터: `user`(정확히 일치), `path`(부분 문자열), `action`(`create|write|delete|rename|mkdir`), `days`, `limit`. **숫자가 아니거나 0 이하면 에러가 아니라 조용히 무시된다.**
+`activity` 의 쿼리 파라미터: `user`(정확히 일치), `path`(부분 문자열), `action`(`create|write|delete|rename|mkdir`), `days`, `limit`. **숫자가 아니거나 0 이하면 에러가 아니라 조용히 무시된다.** `limit` 은 없으면 500, 최대 5000 이고 `days` 는 최대 3650 이다. 넘는 값은 거절하지 않고 상한으로 깎는다. 그보다 먼저 `-activity-keep`(기본 30일)이 지난 기록은 지워져 있다.
 
 `smb` 를 자기 계정에 대해 `false` 로 하면 **409** `refusing to disable your own account`.
 
