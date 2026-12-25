@@ -77,12 +77,24 @@ type Config struct {
 	// Scopes are requested in addition to openid, profile and email.
 	Scopes []string
 
-	// HTTPClient talks to the provider. Nil means http.DefaultClient.
+	// HTTPClient talks to the provider. Nil means one that gives up on a request
+	// after askTimeout. One given here needs a Timeout of its own: nothing else
+	// ends a discovery or a key fetch that is never answered.
 	HTTPClient *http.Client
 
 	// Retry bounds how often discovery is re-attempted after a failure.
 	Retry time.Duration
 }
+
+// askTimeout bounds one request to the provider, from dialling to the last byte
+// of its answer: discovery, the code exchange, and every fetch of its keys.
+//
+// It has to be the client that says so. The library deliberately lets a key
+// fetch outlive the request that wanted it, and has everybody else who needs a
+// key wait for that same fetch, so one that never ended would hold up every
+// token until this server was restarted. Discovery is nobody's in particular
+// either (see ready).
+const askTimeout = 10 * time.Second
 
 // multiTenantPaths are the Microsoft endpoints whose issuer identifies no
 // particular directory.
@@ -97,8 +109,11 @@ type Provider struct {
 	oauth    *oauth2.Config
 	verifier *oidc.IDTokenVerifier
 	keys     oidc.KeySet
-	nextTry  time.Time
-	lastErr  error
+	// finding is closed when the discovery now under way has ended, and is nil
+	// when none is.
+	finding chan struct{}
+	nextTry time.Time
+	lastErr error
 }
 
 // New validates the configuration. It does NOT contact the provider: discovery
@@ -137,6 +152,9 @@ func New(cfg Config) (*Provider, error) {
 	if cfg.Retry <= 0 {
 		cfg.Retry = 30 * time.Second
 	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: askTimeout}
+	}
 	return &Provider{cfg: cfg, domains: domains}, nil
 }
 
@@ -146,9 +164,6 @@ func (p *Provider) Issuer() string { return p.cfg.Issuer }
 // ctx returns a context carrying the configured HTTP client, which is how
 // go-oidc and oauth2 are told what to dial with.
 func (p *Provider) ctx(ctx context.Context) context.Context {
-	if p.cfg.HTTPClient == nil {
-		return ctx
-	}
 	return context.WithValue(ctx, oauth2.HTTPClient, p.cfg.HTTPClient)
 }
 
@@ -157,43 +172,87 @@ func (p *Provider) ctx(ctx context.Context) context.Context {
 // The rate limit matters: without it every sign-in attempt against a down
 // provider becomes another outbound request, and a room full of people retrying
 // turns this server into the thing making it worse.
+//
+// The attempt belongs to none of the callers. All of them, the one that set it
+// off included, wait for it or for their own context, whichever ends first. Tied
+// to a caller it would be ended by a browser that closed, and what that left
+// behind would tell everybody else for Retry that the provider is down; anyone
+// may ask for a sign-in, so anyone could keep it that way. So a caller that
+// leaves changes nothing, and only what the attempt itself came to is recorded.
 func (p *Provider) ready(ctx context.Context) (*oauth2.Config, *oidc.IDTokenVerifier, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.verifier != nil {
+		defer p.mu.Unlock()
 		return p.oauth, p.verifier, nil
 	}
-	if now := time.Now(); now.Before(p.nextTry) {
-		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, p.lastErr)
+	if p.finding == nil {
+		if now := time.Now(); now.Before(p.nextTry) {
+			defer p.mu.Unlock()
+			return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, p.lastErr)
+		}
+		p.finding = make(chan struct{})
+		go p.discover(context.WithoutCancel(ctx), p.finding)
+	}
+	finding := p.finding
+	p.mu.Unlock()
+
+	select {
+	case <-finding:
+	case <-ctx.Done():
+		return nil, nil, fmt.Errorf("%w: gave up waiting for its metadata: %v", ErrUnavailable, ctx.Err())
 	}
 
-	provider, err := oidc.NewProvider(p.ctx(ctx), p.cfg.Issuer)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.verifier == nil {
+		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, p.lastErr)
+	}
+	return p.oauth, p.verifier, nil
+}
+
+// discover is one attempt, and records what came of it before it closes finding.
+// The lock is not held while the provider is being asked: what waits for the
+// lock cannot be told to stop waiting.
+func (p *Provider) discover(ctx context.Context, finding chan struct{}) {
+	oauth, verifier, keys, err := p.find(ctx)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.finding = nil
+	defer close(finding)
 	if err != nil {
 		p.lastErr = err
 		p.nextTry = time.Now().Add(p.cfg.Retry)
-		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return
 	}
+	p.oauth, p.verifier, p.keys = oauth, verifier, keys
+	p.lastErr = nil
+}
 
-	scopes := append([]string{oidc.ScopeOpenID, "profile", "email"}, p.cfg.Scopes...)
-	p.oauth = &oauth2.Config{
-		ClientID:     p.cfg.ClientID,
-		ClientSecret: p.cfg.ClientSecret,
-		Endpoint:     provider.Endpoint(),
-		RedirectURL:  p.cfg.RedirectURL,
-		Scopes:       scopes,
+// find asks the provider for its metadata, and makes of it what a sign-in and a
+// token are checked with.
+func (p *Provider) find(ctx context.Context) (*oauth2.Config, *oidc.IDTokenVerifier, oidc.KeySet, error) {
+	provider, err := oidc.NewProvider(p.ctx(ctx), p.cfg.Issuer)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	var found struct {
 		Keys string `json:"jwks_uri"`
 	}
 	if err := provider.Claims(&found); err != nil || found.Keys == "" {
-		p.lastErr = fmt.Errorf("the provider says nowhere its keys are: %v", err)
-		p.nextTry = time.Now().Add(p.cfg.Retry)
-		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, p.lastErr)
+		return nil, nil, nil, fmt.Errorf("the provider says nowhere its keys are: %v", err)
 	}
-	p.keys = oidc.NewRemoteKeySet(p.ctx(context.Background()), found.Keys)
-	p.verifier = provider.Verifier(&oidc.Config{ClientID: p.cfg.ClientID})
-	p.lastErr = nil
-	return p.oauth, p.verifier, nil
+	scopes := append([]string{oidc.ScopeOpenID, "profile", "email"}, p.cfg.Scopes...)
+	return &oauth2.Config{
+			ClientID:     p.cfg.ClientID,
+			ClientSecret: p.cfg.ClientSecret,
+			Endpoint:     provider.Endpoint(),
+			RedirectURL:  p.cfg.RedirectURL,
+			Scopes:       scopes,
+		},
+		provider.Verifier(&oidc.Config{ClientID: p.cfg.ClientID}),
+		oidc.NewRemoteKeySet(p.ctx(context.Background()), found.Keys),
+		nil
 }
 
 // Warm attempts discovery once, so a misconfigured issuer is reported at
