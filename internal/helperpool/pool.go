@@ -3,6 +3,7 @@ package helperpool
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -47,6 +48,10 @@ type Config struct {
 
 	// spawn is overridable so the pool's own tests can run without root.
 	spawn func(Spec) (*Helper, error)
+
+	// unlocked, if set, runs in acquire where it has let go of the lock, so a
+	// test can put an eviction exactly there.
+	unlocked func()
 }
 
 type entry struct {
@@ -76,6 +81,12 @@ type Pool struct {
 	helpers map[string]*entry
 	lru     *list.List // *entry, most recently used at the front
 	closed  bool
+
+	// evictions counts Evict calls per user, so a lookup can tell that one
+	// happened while it ran. It outlives the entry on purpose: a user with no
+	// helper yet is exactly the one whose first lookup may be overtaken. Per user,
+	// so that a change to a whole team does not send everybody else back.
+	evictions map[string]uint64
 }
 
 // New builds a Pool. Bin and Root are required.
@@ -102,6 +113,8 @@ func New(cfg Config) (*Pool, error) {
 		cfg:     cfg,
 		helpers: map[string]*entry{},
 		lru:     list.New(),
+
+		evictions: map[string]uint64{},
 	}, nil
 }
 
@@ -115,9 +128,28 @@ func (p *Pool) Do(ctx context.Context, user string, req *wire.Request) (*wire.Re
 	return e.helper.Do(ctx, req)
 }
 
+// acquireAttempts bounds how often acquire starts over. One more try is enough
+// for an entry that went away and for an eviction; needing several means the same
+// user is being evicted faster than the name service answers.
+const acquireAttempts = 5
+
+// errOvertaken is tryAcquire finding that the pool changed while it was not
+// holding the lock, in a way that leaves it without credentials it may use.
+var errOvertaken = errors.New("helperpool: credentials changed while they were being looked up")
+
 // acquire returns a helper for user, starting or replacing one as needed, with
 // its in-flight count already incremented.
 func (p *Pool) acquire(ctx context.Context, user string) (*entry, error) {
+	for range acquireAttempts {
+		e, err := p.tryAcquire(ctx, user)
+		if err != errOvertaken {
+			return e, err
+		}
+	}
+	return nil, fmt.Errorf("%w, %d times in a row for %q", errOvertaken, acquireAttempts, user)
+}
+
+func (p *Pool) tryAcquire(ctx context.Context, user string) (*entry, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -125,7 +157,11 @@ func (p *Pool) acquire(ctx context.Context, user string) (*entry, error) {
 	}
 	e, cached := p.helpers[user]
 	needCreds := !cached || time.Since(e.credsAt) >= p.cfg.CredsTTL
+	evictions := p.evictions[user]
 	p.mu.Unlock()
+	if p.cfg.unlocked != nil {
+		p.cfg.unlocked()
+	}
 
 	// Resolve outside the lock: it may shell out to NSS, which on a domain-joined
 	// host can block on the network, and holding the pool lock through that would
@@ -144,7 +180,18 @@ func (p *Pool) acquire(ctx context.Context, user string) (*entry, error) {
 		return nil, ErrClosed
 	}
 
+	if needCreds && p.evictions[user] != evictions {
+		// The lookup began before the eviction, so it may hold the very groups the
+		// eviction was there to take away.
+		return nil, errOvertaken
+	}
+
 	e, cached = p.helpers[user]
+	if !cached && !needCreds {
+		// The entry seen above was evicted, reaped or pushed out in between.
+		// Nothing was looked up, so creds is empty, which reads as root.
+		return nil, errOvertaken
+	}
 	if cached {
 		if !needCreds {
 			return p.checkout(e), nil
@@ -199,10 +246,12 @@ func (p *Pool) release(e *entry) {
 // only notices a change when it re-resolves them (CredsTTL). That is fine for
 // a grant — the next minute is soon enough — and not for a revocation, where
 // the person must lose access when the operator says so. An in-flight request
-// finishes; the next one starts a helper with the groups NSS has now.
+// finishes; the next one starts a helper with the groups NSS has now. A lookup
+// that is already running is told by the count, and its answer is not used.
 func (p *Pool) Evict(user string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.evictions[user]++
 	e, ok := p.helpers[user]
 	if !ok {
 		return
