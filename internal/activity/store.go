@@ -229,39 +229,8 @@ func readDay(path string, q Query) ([]Event, error) {
 // during a darak restart are missed, which is the right trade for a rolling
 // window whose purpose is "who touched my file recently".
 func (s *Store) Tail(done <-chan struct{}, logPath, root string, onErr func(error)) {
-	var (
-		f      *os.File
-		reader *bufio.Reader
-		size   int64
-	)
-	defer func() {
-		if f != nil {
-			f.Close()
-		}
-	}()
-
-	openLog := func() bool {
-		fi, err := os.Stat(logPath)
-		if err != nil {
-			return false
-		}
-		nf, err := os.Open(logPath)
-		if err != nil {
-			return false
-		}
-		if f != nil {
-			f.Close()
-		}
-		f, size = nf, fi.Size()
-		// Skip what is already there.
-		if _, err := f.Seek(size, io.SeekStart); err != nil {
-			f.Close()
-			f = nil
-			return false
-		}
-		reader = bufio.NewReader(f)
-		return true
-	}
+	l := s.follow(logPath, root, onErr)
+	defer l.close()
 
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -271,37 +240,96 @@ func (s *Store) Tail(done <-chan struct{}, logPath, root string, onErr func(erro
 			return
 		case <-tick.C:
 		}
+		l.poll()
+	}
+}
 
-		if f == nil && !openLog() {
-			continue
+// follow is Tail without its clock.
+func (s *Store) follow(logPath, root string, onErr func(error)) *follower {
+	return &follower{path: logPath, line: func(line string) {
+		payload, ok := ExtractPayload(line)
+		if !ok {
+			return
 		}
-		// Rotation: the file shrank or was replaced, so what we hold is the old
-		// one. Reopen from the start of the new file — unlike the first open,
-		// here everything in it is genuinely new.
-		if fi, err := os.Stat(logPath); err != nil || fi.Size() < size {
-			f.Close()
-			f = nil
-			size = 0
-			continue
+		e, ok := ParseAuditLine(payload, root, time.Now())
+		if !ok {
+			return
 		}
+		if err := s.Record(e); err != nil && onErr != nil {
+			onErr(err)
+		}
+	}}
+}
 
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				break
-			}
-			size += int64(len(line))
-			payload, ok := ExtractPayload(line)
-			if !ok {
-				continue
-			}
-			e, ok := ParseAuditLine(payload, root, time.Now())
-			if !ok {
-				continue
-			}
-			if err := s.Record(e); err != nil && onErr != nil {
-				onErr(err)
-			}
+// follower reads the lines a log gains. It is apart from Tail's clock so that
+// what happens between two ticks can be a test's to say.
+type follower struct {
+	path   string
+	line   func(string)
+	f      *os.File
+	reader *bufio.Reader
+	size   int64  // how much of f has been read
+	part   string // the beginning of a line whose end has not been written yet
+}
+
+func (l *follower) close() {
+	if l.f != nil {
+		l.f.Close()
+		l.f = nil
+	}
+}
+
+func (l *follower) open() bool {
+	fi, err := os.Stat(l.path)
+	if err != nil {
+		return false
+	}
+	f, err := os.Open(l.path)
+	if err != nil {
+		return false
+	}
+	// Skip what is already there.
+	if _, err := f.Seek(fi.Size(), io.SeekStart); err != nil {
+		f.Close()
+		return false
+	}
+	l.f, l.size, l.reader, l.part = f, fi.Size(), bufio.NewReader(f), ""
+	return true
+}
+
+// poll is one tick: every line that is there now and was not at the last.
+func (l *follower) poll() {
+	if l.f == nil && !l.open() {
+		return
+	}
+	// Rotation: the file shrank or was replaced, so what we hold is the old
+	// one. Reopen from the start of the new file — unlike the first open,
+	// here everything in it is genuinely new.
+	if fi, err := os.Stat(l.path); err != nil || fi.Size() < l.size {
+		l.close()
+		l.size = 0
+		return
+	}
+	l.read()
+}
+
+// read hands on every whole line up to the end of the file.
+//
+// The end can fall inside a line smbd is still writing, and ReadString then
+// answers what there is of it together with the error. That much is kept for the
+// next tick: dropped, the event is lost, or worse — a cut inside the user's name
+// leaves a rest that still parses, as something done by a person who does not
+// exist.
+func (l *follower) read() {
+	for {
+		v, err := l.reader.ReadString('\n')
+		l.size += int64(len(v))
+		l.part += v
+		if err != nil {
+			return
 		}
+		line := l.part
+		l.part = ""
+		l.line(line)
 	}
 }
