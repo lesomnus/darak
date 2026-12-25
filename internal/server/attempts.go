@@ -57,9 +57,12 @@ type attempts struct {
 
 	mu sync.Mutex
 	m  map[string]*list.Element
-	// order is the same keys, longest since a failure first, which is the order
-	// they are forgotten in.
-	order *list.List
+	// few and many are the same keys, by whether they have failures left that cost
+	// nothing, and each longest since a failure first. When there is no room the
+	// few go before any of the many: a name can be made up and be wrong once, so
+	// going by age alone, enough of those would push out a key that has to wait and
+	// give whoever is guessing at it its free failures back.
+	few, many *list.List
 }
 
 type attempt struct {
@@ -74,7 +77,7 @@ func newAttempts(free int, most time.Duration) *attempts {
 	if free <= 0 || most <= 0 {
 		return nil
 	}
-	return &attempts{free: free, most: most, now: time.Now, m: map[string]*list.Element{}, order: list.New()}
+	return &attempts{free: free, most: most, now: time.Now, m: map[string]*list.Element{}, few: list.New(), many: list.New()}
 }
 
 // wait is how long until an attempt for key is looked at, or 0 for one that may
@@ -102,28 +105,30 @@ func (a *attempts) failed(key string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
-	for e := a.order.Front(); e != nil && e.Value.(*attempt).idle(now); e = a.order.Front() {
-		a.remove(e)
-	}
-	e, ok := a.m[key]
-	if ok && e.Value.(*attempt).idle(now) {
-		// Not reached above for one before it that is still waiting.
-		a.remove(e)
-		ok = false
-	}
-	if ok {
-		a.order.MoveToBack(e)
-	} else {
-		for a.order.Len() >= attemptsMost {
-			a.remove(a.order.Front())
+	for _, l := range []*list.List{a.few, a.many} {
+		for e := l.Front(); e != nil && e.Value.(*attempt).idle(now); e = l.Front() {
+			a.remove(e)
 		}
-		e = a.order.PushBack(&attempt{key: key})
-		a.m[key] = e
 	}
-	v := e.Value.(*attempt)
+	v := &attempt{key: key}
+	if e, ok := a.m[key]; ok {
+		a.remove(e)
+		// One that is idle is still here only for one before it that is waiting.
+		if old := e.Value.(*attempt); !old.idle(now) {
+			v = old
+		}
+	}
+	for len(a.m) >= attemptsMost {
+		if e := a.few.Front(); e != nil {
+			a.remove(e)
+		} else {
+			a.remove(a.many.Front())
+		}
+	}
 	v.failed++
 	v.last = now
 	v.until = now.Add(a.after(v.failed))
+	a.m[key] = a.list(v).PushBack(v)
 }
 
 // passed forgets key: whoever it is knows the password.
@@ -150,9 +155,18 @@ func (a *attempts) after(failed int) time.Duration {
 	return min(d, a.most)
 }
 
+// list is which of the two v is in.
+func (a *attempts) list(v *attempt) *list.List {
+	if v.failed <= a.free {
+		return a.few
+	}
+	return a.many
+}
+
 func (a *attempts) remove(e *list.Element) {
-	a.order.Remove(e)
-	delete(a.m, e.Value.(*attempt).key)
+	v := e.Value.(*attempt)
+	a.list(v).Remove(e)
+	delete(a.m, v.key)
 }
 
 // idle reports whether the attempt can be forgotten. One that is still waiting

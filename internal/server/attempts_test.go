@@ -184,24 +184,51 @@ func TestAKeyIsNotForgottenWhileItWaits(t *testing.T) {
 	}
 }
 
-// Making up names does not make the server remember without end. What goes is
-// what has been idle longest.
-func TestOnlySoManyKeysAreKept(t *testing.T) {
+// Making up names does not make the server remember without end, and is no way to
+// make it forget either: a name that has to wait stays when made-up ones, each
+// wrong once, fill what room there is. Those make way for each other.
+func TestMadeUpNamesDoNotPushOutOneThatWaits(t *testing.T) {
 	a, _ := attemptsLimiter()
 	for range 6 {
-		a.failed("first")
-		a.failed("second")
+		a.failed("guessed")
 	}
-	for i := range attemptsMost - 2 {
+	a.failed("oldest")
+	for i := range attemptsMost {
 		a.failed(strconv.Itoa(i))
+		if n := len(a.m); n > attemptsMost {
+			t.Fatalf("%d keys are kept, want at most %d", n, attemptsMost)
+		}
 	}
-	a.failed("first") // no longer the longest idle
+	if n := len(a.m); n != attemptsMost {
+		t.Errorf("%d keys are kept, want %d", n, attemptsMost)
+	}
+	if d := a.wait("guessed"); d != time.Second {
+		t.Errorf("the wait is %v, want the 1s it was", d)
+	}
+	if _, ok := a.m["oldest"]; ok {
+		t.Error("the oldest of the others was kept")
+	}
+	if _, ok := a.m[strconv.Itoa(attemptsMost-1)]; !ok {
+		t.Error("the newest of the others was not")
+	}
+}
+
+// Where every key has to wait there is still only so much room, and it is the one
+// that failed longest ago that goes.
+func TestWhenEveryKeyWaitsTheOldestGoes(t *testing.T) {
+	a, _ := attemptsLimiter()
+	for i := range attemptsMost {
+		for range 6 {
+			a.failed(strconv.Itoa(i))
+		}
+	}
+	a.failed("0") // no longer the oldest
 	a.failed("one more")
 	if n := len(a.m); n != attemptsMost {
 		t.Errorf("%d keys are kept, want %d", n, attemptsMost)
 	}
-	if a.wait("second") != 0 || a.wait("first") == 0 {
-		t.Error("the one let go of is not the one idle longest")
+	if a.wait("1") != 0 || a.wait("0") == 0 || a.wait("2") == 0 {
+		t.Error("the one let go of is not the one that failed longest ago")
 	}
 }
 
