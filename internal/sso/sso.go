@@ -405,8 +405,6 @@ type Flow struct {
 	// Return is where to send the browser afterwards. Only ever a path on this
 	// server; see Flows.Begin.
 	Return string
-
-	expires time.Time
 }
 
 // FlowTTL bounds how long a sign-in may take. Long enough for a password, an
@@ -414,13 +412,21 @@ type Flow struct {
 // still usable an hour later.
 const FlowTTL = 15 * time.Minute
 
-// Flows holds in-flight sign-ins.
-type Flows struct {
-	mu sync.Mutex
-	m  map[string]*Flow
-}
+const (
+	// flowsMost is how many sign-ins may be under way at once. Beginning one asks
+	// nothing of whoever does, so there has to be a limit; what happens at it is
+	// in Pending. Far more than an organisation signs in within FlowTTL.
+	flowsMost = 4096
+	// returnMost is the longest return path that is kept, in bytes. Without it
+	// the size of a flow would be the caller's to choose. Somebody who really was
+	// that deep in a tree signs in all the same, and lands at the top of it.
+	returnMost = 2048
+)
 
-func NewFlows() *Flows { return &Flows{m: map[string]*Flow{}} }
+// Flows holds in-flight sign-ins.
+type Flows struct{ p *Pending[Flow] }
+
+func NewFlows() *Flows { return &Flows{p: NewPending[Flow](FlowTTL, flowsMost)} }
 
 // Begin creates a flow and returns the opaque id that names it.
 //
@@ -442,27 +448,25 @@ func (f *Flows) Begin(returnTo string) (string, Flow, error) {
 		return "", Flow{}, err
 	}
 	fl := Flow{
-		State:   state,
-		Nonce:   nonce,
-		PKCE:    oauth2.GenerateVerifier(),
-		Return:  returnTo,
-		expires: time.Now().Add(FlowTTL),
+		State: state,
+		Nonce: nonce,
+		PKCE:  oauth2.GenerateVerifier(),
+		// A copy: what the caller has is likely a piece of the request's whole
+		// address, and keeping it would keep all of that, however short this is.
+		Return: strings.Clone(returnTo),
 	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.sweep(time.Now())
-	f.m[id] = &fl
+	f.p.Put(id, fl)
 	return id, fl, nil
 }
 
-// LocalPath is v if it names a place on this server, and "/" if it does not.
+// LocalPath is v if it names a place on this server, and "/" if it does not or
+// is longer than returnMost.
 //
 // Not only an absolute URL and `//host` leave it. A browser reads a backslash
 // in a Location as a slash and drops tabs and newlines from it, so `/\host` and
 // `/<tab>/host` are `//host` by the time it goes there.
 func LocalPath(v string) string {
-	if !strings.HasPrefix(v, "/") || strings.HasPrefix(v, "//") ||
+	if len(v) > returnMost || !strings.HasPrefix(v, "/") || strings.HasPrefix(v, "//") ||
 		strings.ContainsFunc(v, func(r rune) bool { return r < ' ' || r == 0x7f || r == '\\' }) {
 		return "/"
 	}
@@ -471,41 +475,17 @@ func LocalPath(v string) string {
 
 // Take consumes a flow. A flow is usable exactly once: the callback either
 // completes it or it is gone, so a replayed callback URL has nothing to match.
-func (f *Flows) Take(id string) (Flow, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	fl, ok := f.m[id]
-	if !ok {
-		return Flow{}, false
-	}
-	delete(f.m, id)
-	if time.Now().After(fl.expires) {
-		return Flow{}, false
-	}
-	return *fl, true
-}
+func (f *Flows) Take(id string) (Flow, bool) { return f.p.Take(id) }
+
+// Drop forgets a flow whose browser was never sent to the provider, and so has
+// no callback to come.
+func (f *Flows) Drop(id string) { f.p.Take(id) }
 
 // Sweep drops abandoned sign-ins.
-func (f *Flows) Sweep() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.sweep(time.Now())
-}
-
-func (f *Flows) sweep(now time.Time) {
-	for id, fl := range f.m {
-		if now.After(fl.expires) {
-			delete(f.m, id)
-		}
-	}
-}
+func (f *Flows) Sweep() { f.p.Sweep() }
 
 // Len reports how many sign-ins are in flight.
-func (f *Flows) Len() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.m)
-}
+func (f *Flows) Len() int { return f.p.Len() }
 
 func token() (string, error) {
 	var b [32]byte
