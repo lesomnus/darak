@@ -12,12 +12,14 @@
 package identity
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -130,18 +132,55 @@ func (j *Journal) Append(e JournalEntry) error {
 
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	f, err := os.OpenFile(j.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	// Readable as well, to see how the file ends.
+	f, err := os.OpenFile(j.path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("identity: %s: %w", j.path, err)
 	}
 	defer f.Close()
-	if _, err := f.Write(append(line, '\n')); err != nil {
+	torn, err := endsMidLine(f)
+	if err != nil {
+		return fmt.Errorf("identity: %s: %w", j.path, err)
+	}
+	line = append(line, '\n')
+	if torn {
+		// An append that was cut short, by a full disk or a crash, left part of an
+		// entry. Carrying on from there would make one unreadable line of the two;
+		// ending it first loses only the one that was already lost.
+		line = append([]byte{'\n'}, line...)
+	}
+	if _, err := f.Write(line); err != nil {
 		return err
 	}
 	return f.Sync()
 }
 
+// endsMidLine reports whether f has something in it that no newline ends.
+func endsMidLine(f *os.File) (bool, error) {
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return false, err
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], fi.Size()-1); err != nil {
+		return false, err
+	}
+	return last[0] != '\n', nil
+}
+
+const (
+	// journalBlock is how much of the journal Tail reads at a time.
+	journalBlock = 64 << 10
+	// journalMaxLine is the longest line Tail takes for an entry. An entry is a
+	// few hundred bytes; the bound is there so that a damaged file cannot have it
+	// all held in memory as one line.
+	journalMaxLine = 1 << 20
+)
+
 // Tail returns the most recent entries, newest first.
+//
+// It reads back from the end and stops once it has them: the journal is never
+// cut, so reading all of it for the last few would cost more every month.
 func (j *Journal) Tail(n int) ([]JournalEntry, error) {
 	if j == nil || n <= 0 {
 		return []JournalEntry{}, nil
@@ -157,29 +196,65 @@ func (j *Journal) Tail(n int) ([]JournalEntry, error) {
 		return nil, fmt.Errorf("identity: %s: %w", j.path, err)
 	}
 	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("identity: %s: %w", j.path, err)
+	}
 
-	all := []JournalEntry{}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	for sc.Scan() {
+	out := []JournalEntry{}
+	err = linesBackwards(f, fi.Size(), func(line []byte) bool {
 		var e JournalEntry
 		// A damaged line is skipped rather than failing the read: this is a
 		// history, and one bad record must not hide the rest of it.
-		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
-			continue
+		if err := json.Unmarshal(line, &e); err == nil {
+			out = append(out, e)
 		}
-		all = append(all, e)
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-
-	if len(all) > n {
-		all = all[len(all)-n:]
-	}
-	out := make([]JournalEntry, 0, len(all))
-	for i := len(all) - 1; i >= 0; i-- {
-		out = append(out, all[i])
+		return len(out) < n
+	})
+	if err != nil {
+		return nil, fmt.Errorf("identity: %s: %w", j.path, err)
 	}
 	return out, nil
+}
+
+// linesBackwards calls yield with each line of the first size bytes of r, the
+// last one first, until yield returns false. What follows the last newline is a
+// line too, if an empty one. A line longer than journalMaxLine is passed over,
+// and never held whole.
+func linesBackwards(r io.ReaderAt, size int64, yield func(line []byte) bool) error {
+	var (
+		block = make([]byte, journalBlock)
+		// rest is the end of a line whose beginning has not been read yet, and
+		// tooLong is that there is already too much of it to keep.
+		rest    []byte
+		tooLong bool
+	)
+	for end := size; end > 0; {
+		b := block[:min(end, journalBlock)]
+		end -= int64(len(b))
+		if _, err := r.ReadAt(b, end); err != nil {
+			return err
+		}
+		for {
+			i := bytes.LastIndexByte(b, '\n')
+			if !tooLong && len(b)-(i+1)+len(rest) > journalMaxLine {
+				rest, tooLong = nil, true
+			}
+			if !tooLong {
+				rest = slices.Concat(b[i+1:], rest)
+			}
+			if i < 0 {
+				break // the line begins in an earlier block
+			}
+			if !tooLong && !yield(rest) {
+				return nil
+			}
+			rest, tooLong = nil, false
+			b = b[:i]
+		}
+	}
+	if !tooLong {
+		yield(rest)
+	}
+	return nil
 }
