@@ -776,7 +776,11 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dst := path.Join(dir, path.Base(p))
-	if dst == p {
+	// Cleaned to compare the two ends and for nothing else: `a//b` and `a/b/` are
+	// the same place as `a/b`, which dst, being joined, already is. What is sent
+	// to the helper is p as it came; see requestPath.
+	from := path.Clean(p)
+	if dst == from {
 		// Already where it is being dropped: a no-op, not an error.
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -785,7 +789,7 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	// EINVAL, but saying so as a 400 up front is clearer than a filesystem errno,
 	// and stops a drag onto a folder's own descendant from looking like a server
 	// fault.
-	if dst == p || strings.HasPrefix(dst, p+"/") {
+	if strings.HasPrefix(dst, from+"/") {
 		writeError(w, http.StatusBadRequest, "폴더를 자기 자신 안으로 옮길 수 없습니다")
 		return
 	}
@@ -1009,6 +1013,15 @@ func writeFSError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "path is outside the served tree")
 	case unix.ENOSPC, unix.EDQUOT:
 		writeError(w, http.StatusInsufficientStorage, "out of space")
+	case unix.EINVAL:
+		// The request asks for something that means nothing: a path that ends in a
+		// slash where a name is needed, a folder moved inside itself.
+		//
+		// renameat2 says the same of a filesystem that does not know
+		// RENAME_NOREPLACE, which is not the request's fault. That is accepted: on
+		// one of those every move and every delete fails, whatever the path (see
+		// vfs.moveToTrash), so nobody is misled for long about which it is.
+		writeError(w, http.StatusBadRequest, "that cannot be done with this path")
 	case unix.ENAMETOOLONG:
 		writeError(w, http.StatusBadRequest, "name too long")
 	default:

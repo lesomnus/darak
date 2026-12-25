@@ -142,3 +142,85 @@ func TestADiskFullUploadIs507(t *testing.T) {
 		}
 	}
 }
+
+// Whether something is being moved into itself is about the two places and not
+// about how they were written. A doubled slash is the same folder, and was
+// enough to get past the check and come back as a fault of this server. (It is
+// escaped here because the router answers a plain one with a redirect.)
+func TestMovingIntoItselfIsRefusedHoweverItIsSpelled(t *testing.T) {
+	h, d := filesHarness(t, 0)
+	c := h.login("alice")
+	for _, p := range []string{"homes/alice/box/inner", "homes/alice/other"} {
+		if err := os.MkdirAll(filepath.Join(h.root, p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		name, from, dir string
+		want            int
+	}{
+		{"cleaned", "homes/alice/box", "homes/alice/box/inner", 400},
+		{"a doubled slash in the source", "homes/alice%2F%2Fbox", "homes/alice/box/inner", 400},
+		{"a doubled slash in the destination", "homes/alice/box", "homes/alice//box/inner", 400},
+		{"a slash at the end", "homes/alice/box/", "homes/alice/box/inner", 400},
+		{"where it is already", "homes/alice%2F%2Fbox", "homes/alice", 204},
+	} {
+		t.Run("move/"+tt.name, func(t *testing.T) {
+			d.ops = nil
+			rec := h.do("POST", "/api/move/"+tt.from, strings.NewReader(`{"dir":"`+tt.dir+`"}`), c)
+			if rec.Code != tt.want {
+				t.Errorf("got %d %s, want %d", rec.Code, rec.Body, tt.want)
+			}
+			if d.asked(wire.OpRename) {
+				t.Error("the filesystem was asked to do it")
+			}
+		})
+	}
+	for _, tt := range []struct{ name, from, to string }{
+		{"cleaned", "homes/alice/box", "homes/alice/box/inner/box"},
+		{"a doubled slash in the destination", "homes/alice/box", "homes/alice//box/inner/box"},
+		{"a dot in the destination", "homes/alice/box", "homes/alice/./box/inner/box"},
+		{"a doubled slash in the source", "homes/alice%2F%2Fbox", "homes/alice/box/inner/box"},
+		{"itself", "homes/alice/box", "homes/alice//box"},
+	} {
+		t.Run("dav/"+tt.name, func(t *testing.T) {
+			d.ops = nil
+			rec := h.dav("MOVE", "/dav/"+tt.from, "rt_all", "", "Destination", "/dav/"+tt.to)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("got %d %s, want 403", rec.Code, rec.Body)
+			}
+			if d.asked(wire.OpRename) {
+				t.Error("the filesystem was asked to do it")
+			}
+		})
+	}
+	if _, err := os.Stat(filepath.Join(h.root, "homes/alice/box/inner")); err != nil {
+		t.Errorf("a refused move must leave the folder intact: %v", err)
+	}
+}
+
+// The helper takes the last component of a path as a name, and after a slash at
+// the end there is none. That is the request's doing, on every route that makes,
+// moves or removes a name.
+func TestAPathEndingInASlashIs400(t *testing.T) {
+	h, _ := filesHarness(t, 0)
+	c := h.login("alice")
+	for _, p := range []string{"homes/alice/box", "homes/alice/other"} {
+		if err := os.Mkdir(filepath.Join(h.root, p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct{ method, target, body string }{
+		{"POST", "/api/move/homes/alice/box/", `{"dir":"homes/alice/other"}`},
+		{"PUT", "/api/files/homes/alice/box/", "x"},
+		{"DELETE", "/api/files/homes/alice/box/", ""},
+		{"POST", "/api/dirs/homes/alice/made/", ""},
+	} {
+		if rec := h.do(tt.method, tt.target, strings.NewReader(tt.body), c); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s %s = %d %s, want 400", tt.method, tt.target, rec.Code, rec.Body)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(h.root, "homes/alice/box")); err != nil {
+		t.Errorf("a refused request must leave the folder intact: %v", err)
+	}
+}

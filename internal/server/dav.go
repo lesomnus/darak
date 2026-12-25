@@ -267,7 +267,8 @@ func (s *Server) davMove(w http.ResponseWriter, r *http.Request) {
 		writeFSError(w, err)
 		return
 	}
-	if dst == p || strings.HasPrefix(dst, p+"/") {
+	// Cleaned to be compared, and sent as they came; see handleMove.
+	if from, at := path.Clean(p), path.Clean(dst); at == from || strings.HasPrefix(at, from+"/") {
 		writeError(w, http.StatusForbidden, "Destination: that is itself, or inside it")
 		return
 	}

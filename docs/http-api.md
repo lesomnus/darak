@@ -452,7 +452,8 @@ mode 는 경로가 정한다 — 홈 0700, 팀 02770(setgid). 본문은 **읽지
 | 피연산자가 빔 (`/api/files/`) | 400 `no path` | |
 | 권한 도메인 밖 (PUT, POST dirs) | 400 | Go 에러 원문이 새어나온다: `vfs: "stray.txt" is not inside a permission domain` |
 | 권한 도메인 밖 (**DELETE**) | **500** `internal error` | 같은 상황인데 답이 다르다. `handleDelete` 가 자체 도메인 검사를 안 한다 |
-| 끝에 `/` (PUT/DELETE/POST dirs) | **500** `internal error` | 헬퍼의 `EINVAL` 이 표에 없어 default 로 떨어진다 |
+| 끝에 `/` (PUT/DELETE/POST dirs/POST move) | 400 `that cannot be done with this path` | 마지막 이름이 비어 헬퍼가 `EINVAL` 로 답한다. 예전엔 500 이었다 |
+| 폴더를 자기 자신 안으로 이동 (POST move) | 400 | 경로를 어떻게 적었든(`a//b`, 끝의 `/`) 같다. WebDAV `MOVE` 는 403 |
 | 권한 도메인을 넘는 이동·이름 바꾸기 (공유 폴더 경계 포함) | 409 | 다른 접근 권한으로 파일을 옮기지 않는다. 예전엔 500 이었다 |
 | 공유 폴더(양쪽 끝)나 그것을 담은 폴더의 삭제·이동·이름 바꾸기 | 409 | 공유는 roster 에서 끝낸다 |
 
