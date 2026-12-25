@@ -275,6 +275,20 @@ func TestAnAppsTokenIsNotBelievedPastItsPerson(t *testing.T) {
 	}
 }
 
+// Why something was refused is for the log, and what a token says is not. An issuer
+// may well write an address as its `sub`, and the service is not asked about one.
+func TestASubjectThatIsNoIdentifierIsNotQuoted(t *testing.T) {
+	for _, sub := range []string{"alice@example.com", "reports", strings.ReplaceAll(alice, "-", "")} {
+		s := newService(t)
+		s.holder = `{"tenant":{}}`
+		v := sso.Access{Subject: sub, Client: "reports", Scopes: []string{ScopeRead}, Issued: time.Now()}
+		_, err := s.apps(t, &issued{v: v}).Check(t.Context(), jwtLike)
+		if !errors.Is(err, ErrRefused) || strings.Contains(err.Error(), sub) {
+			t.Errorf("%q: %v", sub, err)
+		}
+	}
+}
+
 // What is neither goes to nobody: it is as likely as not a password.
 func TestWhatIsNeitherIsHandedToNobody(t *testing.T) {
 	s := newService(t)

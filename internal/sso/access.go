@@ -3,6 +3,7 @@ package sso
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -46,7 +47,7 @@ func (p *Provider) Access(ctx context.Context, raw, audience string) (*Access, e
 		if keys.unreachable() {
 			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
-		return nil, fmt.Errorf("%w: %v", ErrRejected, err)
+		return nil, fmt.Errorf("%w: %s", ErrRejected, whyNot(err))
 	}
 	if len(tok.Audience) != 1 {
 		return nil, fmt.Errorf("%w: it is for %d audiences, and any of them could spend it here; ask for one token for each API", ErrRejected, len(tok.Audience))
@@ -60,7 +61,7 @@ func (p *Provider) Access(ctx context.Context, raw, audience string) (*Access, e
 		Scope string          `json:"scope"`
 	}
 	if err := tok.Claims(&claims); err != nil {
-		return nil, fmt.Errorf("%w: unreadable claims: %v", ErrRejected, err)
+		return nil, fmt.Errorf("%w: it cannot be read as an access token: a claim is of the wrong kind", ErrRejected)
 	}
 	if claims.Client == "" || tok.Subject == "" || tok.IssuedAt.IsZero() {
 		return nil, fmt.Errorf("%w: not an access token: it must say its `client_id`, `sub` and `iat`", ErrRejected)
@@ -74,6 +75,32 @@ func (p *Provider) Access(ctx context.Context, raw, audience string) (*Access, e
 		scopes = append(scopes, strings.Fields(one)...)
 	}
 	return &Access{Subject: tok.Subject, Client: claims.Client, Scopes: scopes, Issued: tok.IssuedAt}, nil
+}
+
+// whyNot is why the library refused a token, in words that have nothing of the
+// token in them.
+//
+// The library's own quote it: an `aud` or an `iss` that is not the one wanted, and
+// whatever stands in a header nobody has verified. This error is logged, and what
+// a token says is its person's. The library tells most of these apart only by what
+// it writes, so this goes by how each begins. One it comes to write otherwise is
+// called unreadable, which says less and gives nothing away.
+func whyNot(err error) string {
+	if _, ok := errors.AsType[*oidc.TokenExpiredError](err); ok {
+		return "it has expired"
+	}
+	for _, v := range []struct{ begins, why string }{
+		{"oidc: malformed jwt: unexpected signature algorithm", "it is signed with an algorithm the issuer does not announce"},
+		{"failed to verify signature", "its signature is by no key of the issuer's"},
+		{"oidc: id token issued by a different provider", "it says another issuer made it"},
+		{"oidc: expected audience", "it is not for this API"},
+		{"oidc: current time", "it is not valid yet"},
+	} {
+		if strings.HasPrefix(err.Error(), v.begins) {
+			return v.why
+		}
+	}
+	return "it cannot be read as a token"
 }
 
 // heard is a key set that remembers why it said no. The verifier answers a

@@ -122,8 +122,20 @@ func TestAnIssuerThatIsDownIsNotABadToken(t *testing.T) {
 		}
 	}
 	i.keys = nil
-	if _, err := p.Access(t.Context(), raw, api); err != nil {
-		t.Errorf("once it is back: %v", err)
+	// Asked until it is past, and not once. The library wakes whoever waited for a
+	// fetch of the keys before it puts that fetch away (go-oidc, jwks.go), so
+	// somebody asking in the moment between is handed the failure that has just
+	// been. That is one "cannot be reached" too many in a gap nobody can aim at,
+	// and on a busy machine it is wide enough to fail this for nothing.
+	var back error
+	for range 200 {
+		if _, back = p.Access(t.Context(), raw, api); !errors.Is(back, ErrUnavailable) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if back != nil {
+		t.Errorf("once it is back: %v", back)
 	}
 	i.Close()
 	// Keys it has are enough: the issuer is not asked about each token.
@@ -238,5 +250,46 @@ func TestWhatIsNoSignatureIsNotTakenAtTheIssuersWord(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Why a token was refused is for the log, and a token is somebody's: what it says
+// is not. The library's own words quote it, claims and header both.
+func TestARefusedAccessTokenIsNotQuoted(t *testing.T) {
+	part := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base64.RawURLEncoding.EncodeToString(b)
+	}
+	const said = "alice@example.com"
+	i, other := newIssuer(t), newIssuer(t)
+	p := i.provider(t)
+	good := i.access(t, map[string]any{"sub": said})
+	rest := good[strings.Index(good, "."):]
+	for why, raws := range map[string][]string{
+		"an algorithm the issuer does not announce": {part(map[string]any{"alg": said}) + rest, part(map[string]any{"alg": "HS256"}) + rest},
+		"no key of the issuer's":                    {other.access(t, map[string]any{"iss": i.URL, "sub": said})},
+		"another issuer":                            {i.access(t, map[string]any{"iss": said})},
+		"not for this API":                          {i.access(t, map[string]any{"aud": said})},
+		"it has expired":                            {i.access(t, map[string]any{"sub": said, "exp": time.Now().Add(-time.Minute).Unix()})},
+		"not valid yet":                             {i.access(t, map[string]any{"sub": said, "nbf": time.Now().Add(time.Hour).Unix()})},
+		"cannot be read": {
+			part(map[string]any{"alg": "RS256", "kid": []string{said}}) + rest,
+			i.access(t, map[string]any{"iat": said}),
+			i.access(t, map[string]any{"client_id": []string{said}}),
+			"ey." + said + ".ey",
+		},
+	} {
+		for _, raw := range raws {
+			_, err := p.Access(t.Context(), raw, api)
+			if !errors.Is(err, ErrRejected) || !strings.Contains(err.Error(), why) {
+				t.Errorf("%v; want that %q", err, why)
+			}
+			if err != nil && strings.Contains(err.Error(), said) {
+				t.Errorf("%q: the token is quoted: %v", why, err)
+			}
+		}
 	}
 }

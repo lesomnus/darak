@@ -26,28 +26,46 @@ const mod: RendererModule = {
     note.textContent =
       '샌드박스에서 렌더합니다 — 스크립트와 외부 요청은 차단됩니다(레이아웃·인라인 CSS만).'
 
-    const frame = document.createElement('iframe')
-    frame.className = 'preview-frame'
-    // Empty sandbox: no scripts, no same-origin, no top navigation, no forms.
-    frame.setAttribute('sandbox', '')
-    frame.setAttribute('referrerpolicy', 'no-referrer')
-
     let blobUrl: string | null = null
-    if (html.length <= SRCDOC_MAX) {
-      frame.srcdoc = html
-    } else {
+    if (html.length > SRCDOC_MAX) {
       // The charset is said because a blob: document without one takes whatever
       // the file declares, and in another encoding the bytes ahead of the policy
       // need not read as what injectCSP saw.
       blobUrl = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }))
-      frame.src = blobUrl
     }
 
+    const draw = () => {
+      const frame = document.createElement('iframe')
+      frame.className = 'preview-frame'
+      // Empty sandbox: no scripts, no same-origin, no top navigation, no forms.
+      frame.setAttribute('sandbox', '')
+      frame.setAttribute('referrerpolicy', 'no-referrer')
+      if (blobUrl) frame.src = blobUrl
+      else frame.srcdoc = html
+
+      // A link in the page is stopped by the interface's own frame-src
+      // (internal/ui), so no request leaves, but the browser puts its error page
+      // where the preview was. The first load is the file; any other is that, and
+      // the file is drawn again. In a new frame, because the old one's history
+      // would otherwise be in the way of the Back button.
+      let loaded = false
+      frame.addEventListener('load', () => {
+        if (!loaded) {
+          loaded = true
+          return
+        }
+        current = draw()
+        frame.replaceWith(current)
+      })
+      return frame
+    }
+    let current = draw()
+
     ctx.el.appendChild(note)
-    ctx.el.appendChild(frame)
+    ctx.el.appendChild(current)
 
     return () => {
-      frame.remove()
+      current.remove()
       note.remove()
       if (blobUrl) URL.revokeObjectURL(blobUrl)
     }

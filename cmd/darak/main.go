@@ -55,6 +55,25 @@ func main() {
 	}
 }
 
+// logLevels are what -log-level takes, from the most that is written to the least.
+var logLevels = []slog.Level{slog.LevelDebug, slog.LevelInfo, slog.LevelWarn, slog.LevelError}
+
+// setLogLevel has the log written from this level up. It is the level of the
+// logger slog starts with and not another logger, so a line looks as it always
+// has. Only these names: slog reads others, such as info+2, which nothing here
+// writes anything at.
+func setLogLevel(name string) error {
+	names := make([]string, len(logLevels))
+	for i, v := range logLevels {
+		names[i] = strings.ToLower(v.String())
+		if name == names[i] {
+			slog.SetLogLoggerLevel(v)
+			return nil
+		}
+	}
+	return fmt.Errorf("-log-level %q: want one of %s", name, strings.Join(names, ", "))
+}
+
 func realMain() error {
 	var (
 		addr          = flag.String("addr", ":8080", "listen address")
@@ -64,13 +83,18 @@ func realMain() error {
 		smbpasswdBin  = flag.String("smbpasswd", "smbpasswd", "path to smbpasswd, used when somebody changes their own password")
 		sessionTTL    = flag.Duration("session-ttl", 12*time.Hour, "how long a login lasts")
 		secureCookies = flag.Bool("secure-cookies", true, "mark the session cookie Secure (turn off only for plain-HTTP development)")
+		hsts          = flag.Duration("hsts", 0, "send Strict-Transport-Security with this max-age, e.g. 24h, telling browsers to open this host over HTTPS only; 0 sends none. While they remember it, an expired or replaced certificate locks everybody out with no way past the warning, and taking the flag away does not make them forget. Not sent with -secure-cookies=false unless -tls-cert is set")
 		idleTimeout   = flag.Duration("helper-idle-timeout", helperpool.DefaultIdleTimeout, "how long an unused helper is kept")
 		maxHelpers    = flag.Int("max-helpers", helperpool.DefaultMaxHelpers, "cap on concurrently running helpers")
 		credsTTL      = flag.Duration("creds-ttl", helperpool.DefaultCredsTTL, "how long a credential lookup is reused; also the delay before a group change takes effect")
 		maxUpload     = flag.Int64("max-upload", 64<<30, "largest accepted request body in bytes")
+		uploadIdle    = flag.Duration("upload-idle-timeout", 5*time.Minute, "how long an upload may go without a byte of it arriving before it is given up; not a limit on the whole upload. 0 is no limit, and a client that stops then holds a helper for as long as it likes")
 		sharesFile    = flag.String("shares", "/var/lib/darak/shares.json", "where share links are kept; must NOT be on the data volume")
-		cookieKeyFile = flag.String("cookie-key-file", "", "file holding the session-cookie signing key (HMAC); empty uses a random per-process key — single replica only")
-		epochsFile    = flag.String("session-epochs", "/var/lib/darak/session-epochs.json", "shared file of per-user session not-before times, which is how sessions are closed; must NOT be on the data volume. Empty keeps them in memory: for a single replica only, and forgotten on restart. While the file cannot be read every session is refused; repair it or delete it (deleting forgets which sessions were closed; they still end at their own expiry)")
+		freeFailures  = flag.Int("password-free-failures", server.DefaultFreeFailures, "how many times in a row a password may be wrong, on signing in, on changing it and on a share link's form, before the next attempt has to wait: 1s, doubling with each further failure up to -password-max-wait. Counted per account (or link) and client address, in memory, by each replica for itself. 0 turns the limit off")
+		maxWait       = flag.Duration("password-max-wait", server.DefaultMaxWait, "the longest an attempt at a password has to wait after failures; 0 turns the limit off")
+		forwardedFor  = flag.Bool("forwarded-for", false, "take a client's address from the last entry of X-Forwarded-For, the one the reverse proxy appends, instead of from the connection. Only for a server that nothing but its reverse proxy can reach: anybody else could put any address there and never have to wait")
+		cookieKeyFile = flag.String("cookie-key-file", "", "file holding the session-cookie signing key (HMAC), from which the one for share-unlock cookies is derived; empty uses a random per-process key — single replica only")
+		epochsFile    = flag.String("session-epochs", "/var/lib/darak/session-epochs.json", "shared file of which sessions were closed: per-user not-before times, and the sessions that were signed out of; must NOT be on the data volume. Empty keeps them in memory: for a single replica only, and forgotten on restart. While the file cannot be read every session is refused; repair it or delete it (deleting forgets which sessions were closed; they still end at their own expiry)")
 		uiDir         = flag.String("ui-dir", "", "the built interface, served by `darak ui` started as -ui-user; empty serves none unless -ui-upstream")
 		uiUser        = flag.String("ui-user", "65533:65533", "who the interface process runs as: a name, or uid:gid; never root, and not -anonymous-user's uid. The default is not nobody because nobody is the usual -anonymous-user")
 		uiUpstream    = flag.String("ui-upstream", "", "URL of a `darak ui` deployed separately, proxied at /; exclusive with -ui-dir")
@@ -85,6 +109,8 @@ func realMain() error {
 		activityDir   = flag.String("activity", "/var/lib/darak/activity", "where the who-changed-what record is kept; empty disables it")
 		activityKeep  = flag.Duration("activity-keep", activity.DefaultKeep, "how long to keep activity records (permanent retention is a backup's job)")
 		smbLog        = flag.String("smb-log", "/var/log/samba/audit.log", "smbd's log, read for full_audit records; empty disables the SMB half")
+		logLevel      = flag.String("log-level", "info", "the least that is written to the log: debug, info, warn or error. debug adds why each key that does not work was refused; anybody can send those, so it is for finding something out and not for every day. warn and error leave out records of who changed or was shown a password")
+		trusted       []string
 		brandName     = flag.String("brand-name", server.DefaultBrandName, "what the interface calls this installation, in the corner and in the page title")
 		brandLogo     = flag.String("brand-logo", "", "image file to draw in the corner instead of the built-in mark (svg, png, jpg, webp, gif, avif, ico; read once at startup)")
 
@@ -105,7 +131,18 @@ func realMain() error {
 		journalFile    = flag.String("identity-journal", "/var/lib/darak/identity-journal.jsonl", "append-only record of who started signing in to which account; empty disables it")
 		usersyncBin    = flag.String("usersync", "usersync", "the usersync binary, which reads the roster: whose an account is (sso_subject) is asked of it")
 	)
+	flag.Func("trusted-origin", "an origin besides this server's own whose pages may change things here as whoever is signed in, as a browser writes it: https://files.example.com, with the port if it is not the usual one and no path. "+
+		"Repeatable; none by default. Needed only where a proxy in front replaces the Host header: a browser that sends no Sec-Fetch-Site (one from before 2023, or any over plain HTTP) is then judged by comparing its Origin with a Host it never saw, and every change it makes is refused with 403. "+
+		"Passing Host through is the better fix; otherwise give the address people open this server at, and never another service's", func(v string) error {
+		trusted = append(trusted, v)
+		return nil
+	})
 	flag.Parse()
+
+	// First, so that it holds for everything said below.
+	if err := setLogLevel(*logLevel); err != nil {
+		return err
+	}
 
 	// Starting a process as another user needs privilege. Without it every
 	// request would fail at its first file access, which is a confusing way to
@@ -138,6 +175,7 @@ func realMain() error {
 		IdleTimeout: *idleTimeout,
 		MaxHelpers:  *maxHelpers,
 		CredsTTL:    *credsTTL,
+		Settle:      helperpool.DefaultSettle,
 	})
 	if err != nil {
 		return err
@@ -416,9 +454,15 @@ func realMain() error {
 		Gate:             gate,
 		SessionTTL:       *sessionTTL,
 		SecureCookies:    *secureCookies,
+		HSTS:             *hsts,
+		TrustedOrigins:   trusted,
 		CookieKey:        cookieKey,
 		SessionEpochPath: *epochsFile,
 		MaxUpload:        *maxUpload,
+		FreeFailures:     *freeFailures,
+		MaxWait:          *maxWait,
+		ForwardedFor:     *forwardedFor,
+		UploadIdle:       *uploadIdle,
 		AnonymousUser:    *anonymousUser,
 		Evict:            pool.Evict,
 	})
@@ -444,7 +488,7 @@ func realMain() error {
 		Handler: srv.Handler(),
 		// A stalled client must not hold a helper slot open indefinitely, but an
 		// upload can legitimately take a long time — so bound the handshake and
-		// the headers, and leave the body to MaxUpload and the client's patience.
+		// the headers, and leave the body to MaxUpload and UploadIdle.
 		ReadHeaderTimeout: 20 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}

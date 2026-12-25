@@ -230,6 +230,13 @@ func lock(lockPath string) (func(), error) {
 	}, nil
 }
 
+// The steps replace depends on the order of, as variables so that a test can see
+// them. That a sync was left out shows only after a power loss.
+var (
+	syncFile   = (*os.File).Sync
+	renameFile = os.Rename
+)
+
 // replace writes data to path atomically and durably: temp file, fsync, rename,
 // fsync of the directory. A partial write would leave a truncated JSON document
 // that the next start refuses to load, so the file is only ever swapped whole.
@@ -257,14 +264,14 @@ func replace(path string, data []byte) error {
 	}
 	// Durability before visibility: the rename must not publish a name whose
 	// contents are still only in the page cache.
-	if err := tmp.Sync(); err != nil {
+	if err := syncFile(tmp); err != nil {
 		tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(name, path); err != nil {
+	if err := renameFile(name, path); err != nil {
 		return err
 	}
 	return syncDir(dir)
@@ -287,7 +294,7 @@ func syncDir(dir string) error {
 	if err != nil {
 		return fmt.Errorf("statefile: %w", err)
 	}
-	err = d.Sync()
+	err = syncFile(d)
 	if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) {
 		err = nil
 	}

@@ -1,5 +1,6 @@
 import type { Bytes } from './bytes'
 import type { Entry } from '../types'
+import type { ConflictAnswer } from '../lib/saving'
 
 /** The file a preview is asked to render. */
 export interface PreviewFile {
@@ -23,11 +24,20 @@ export interface RenderCtx {
 
   /**
    * An editor calls setSaver with a function that persists the current buffer,
-   * or null to hide the Save button. setDirty toggles whether Save is enabled.
-   * A read-only renderer touches neither.
+   * or null to hide the Save button. A read-only renderer does not.
    */
   setSaver?: (save: (() => Promise<void>) | null) => void
-  setDirty?: (dirty: boolean) => void
+  /**
+   * An editor hands over what answers whether its text differs from what was last
+   * loaded or saved. Leaving goes by that answer at that moment.
+   */
+  setDiffers?: (differs: () => boolean) => void
+  /** And it says so each time the answer may be another, at once: what is drawn
+   *  follows from here, and whether the browser asks. */
+  onEdited?: () => void
+  /** Asks what to do about a save over a version the editor has not seen, which
+   *  `openable` says may still be opened instead. */
+  askConflict: (openable: boolean) => Promise<ConflictAnswer>
 }
 
 export type Cleanup = () => void

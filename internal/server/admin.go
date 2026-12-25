@@ -10,6 +10,7 @@ import (
 
 	"github.com/lesomnus/darak/internal/activity"
 	"github.com/lesomnus/darak/internal/admin"
+	"github.com/lesomnus/darak/internal/auth"
 )
 
 // adminOnly gates a handler on membership in the admin group.
@@ -108,21 +109,30 @@ func (s *Server) handleAdminAudit(w http.ResponseWriter, r *http.Request) {
 // an NT hash; there is nothing to show. For somebody who has changed theirs the
 // only route is a reset, which is the button next to this one.
 func (s *Server) handleAdminInitialPassword(w http.ResponseWriter, r *http.Request, name string) {
+	// Before it is worked out, which starts processes as checking it does.
+	done, ok := turn(r.Context(), s.reveals)
+	if !ok {
+		return
+	}
+	defer done()
+
 	password, err := s.cfg.Admin.InitialPassword(r.Context(), name)
 	if err != nil {
 		if errors.Is(err, admin.ErrUnknownUser) {
-			writeError(w, http.StatusNotFound, "관리 대상 계정이 아닙니다")
+			notManaged(w)
 			return
 		}
-		writeError(w, http.StatusServiceUnavailable, "초기 비밀번호를 계산할 수 없습니다: "+err.Error())
+		initialUnknown(r.Context(), name, err)
+		passwordError(w, http.StatusServiceUnavailable, "initial-password-unknown", "초기 비밀번호를 계산할 수 없습니다. 이유는 서버 로그에 있습니다.")
 		return
 	}
 
-	ok, err := s.cfg.Auth.Authenticate(r.Context(), name, password)
+	ok, err = s.cfg.Auth.Authenticate(r.Context(), name, password)
 	if err != nil {
 		// Unverifiable. Showing it anyway would be showing something that may
 		// already be wrong, which is the failure this check exists to prevent.
-		writeError(w, http.StatusServiceUnavailable, "지금 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
+		passwordUnchecked(r.Context(), name, err)
+		passwordError(w, http.StatusServiceUnavailable, "password-unchecked", "지금 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
 		return
 	}
 
@@ -205,7 +215,10 @@ func (s *Server) handleAdminUserOp(w http.ResponseWriter, r *http.Request) {
 		}
 		err = s.cfg.Admin.SetSMBEnabled(r.Context(), name, *body.Enabled)
 	case "password":
-		err = s.cfg.Admin.SetSMBPassword(r.Context(), name, body.Password)
+		if err := s.cfg.Admin.SetSMBPassword(r.Context(), name, body.Password); err != nil {
+			resetRefused(w, r, name, err)
+			return
+		}
 	case "suspend":
 		s.handleSuspend(w, r, name, body.Suspended, body.Reason)
 		return
@@ -225,6 +238,31 @@ func (s *Server) handleAdminUserOp(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.shutOut(w, r, name, op)
 	}
+}
+
+// resetRefused answers a password reset that was not done. Why a command failed is
+// for the log, where whoever is at this page can look for it.
+func resetRefused(w http.ResponseWriter, r *http.Request, name string, err error) {
+	switch {
+	case errors.Is(err, admin.ErrUnknownUser):
+		notManaged(w)
+	case errors.Is(err, auth.ErrWeakPassword):
+		// The caller's mistake, as it is where somebody changes their own, and found
+		// before smbpasswd was run (auth.PasswordStore.Set). Asking again as it is
+		// would get the same answer, which a 503 does not say.
+		passwordError(w, http.StatusBadRequest, "password-rule", passwordRuleText(err))
+	default:
+		if !left(r.Context(), err) {
+			slog.Error("could not reset a password", "by", userOf(r), "user", name, "err", err)
+		}
+		passwordError(w, http.StatusServiceUnavailable, "password-not-changed", "비밀번호를 재설정하지 못했습니다. 이유는 서버 로그에 있습니다.")
+	}
+}
+
+// notManaged answers about the password of an account this server does not
+// manage. With a code, or the page says of it what it says of a missing file.
+func notManaged(w http.ResponseWriter) {
+	passwordError(w, http.StatusNotFound, "not-managed", "관리 대상 계정이 아닙니다")
 }
 
 // shutOut finishes a password reset or an account lock by ending what the

@@ -171,6 +171,13 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A session nobody could check would be refused on its first use. Before the
+	// record below, because this is not a sign-in.
+	if err := s.sessions.Checkable(); err != nil {
+		s.ssoFailure(w, r, "지금 로그인을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.", err)
+		return
+	}
+
 	// Recorded before the session starts, and a failure to record fails the
 	// sign-in: the record is what a key of this person's is matched by, and a
 	// stale one would let the key of whoever signed in before reach this account.

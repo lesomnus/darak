@@ -25,6 +25,7 @@ type issuer struct {
 	asked  url.Values // the last authorization request
 	sign   func(t *testing.T, claims map[string]any) string
 	keys   http.HandlerFunc // answers for the keys, where a test says
+	token  http.HandlerFunc // answers a code, where a test says
 }
 
 func newIssuer(t *testing.T) *issuer {
@@ -65,6 +66,10 @@ func newIssuer(t *testing.T) *issuer {
 		answer(w, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: key.Public(), KeyID: "k", Algorithm: "RS256", Use: "sig"}}})
 	})
 	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		if i.token != nil {
+			i.token(w, r)
+			return
+		}
 		claims := map[string]any{
 			"iss": i.URL, "aud": "client", "sub": "new-alice", "nonce": i.asked.Get("nonce"),
 			"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
@@ -120,8 +125,9 @@ func TestOnlyTheStandardScopesAreAsked(t *testing.T) {
 	}
 }
 
-// An address nobody proved is what somebody typed. Entra never says either way,
-// which is not a no.
+// An address nobody proved is what somebody typed, whichever claim it came in: a
+// person can edit preferred_username at some providers as easily as email. Entra
+// never says either way, which is not a no.
 func TestAnAddressTheProviderSaysIsUnprovedIsNotRead(t *testing.T) {
 	for name, tc := range map[string]struct {
 		verified any
@@ -130,20 +136,22 @@ func TestAnAddressTheProviderSaysIsUnprovedIsNotRead(t *testing.T) {
 		"proved": {true, true}, "proved, in a string": {"true", true}, "not said": {nil, true},
 		"unproved": {false, false}, "unproved, in a string": {"false", false},
 	} {
-		t.Run(name, func(t *testing.T) {
-			i := newIssuer(t)
-			i.claims = map[string]any{"email": "alice@example.com"}
-			if tc.verified != nil {
-				i.claims["email_verified"] = tc.verified
-			}
-			got, err := i.signIn(t, Config{})
-			if tc.ok && (err != nil || !slices.Equal(got.Emails, []string{"alice@example.com"})) {
-				t.Errorf("signIn = %+v, %v", got, err)
-			}
-			if !tc.ok && !errors.Is(err, ErrNoAddress) {
-				t.Errorf("err = %v; want ErrNoAddress", err)
-			}
-		})
+		for _, claim := range []string{"email", "upn", "preferred_username"} {
+			t.Run(name+", "+claim, func(t *testing.T) {
+				i := newIssuer(t)
+				i.claims = map[string]any{claim: "alice@example.com"}
+				if tc.verified != nil {
+					i.claims["email_verified"] = tc.verified
+				}
+				got, err := i.signIn(t, Config{})
+				if tc.ok && (err != nil || !slices.Equal(got.Emails, []string{"alice@example.com"})) {
+					t.Errorf("signIn = %+v, %v", got, err)
+				}
+				if !tc.ok && !errors.Is(err, ErrNoAddress) {
+					t.Errorf("signIn = %+v, %v; want ErrNoAddress", got, err)
+				}
+			})
+		}
 	}
 }
 

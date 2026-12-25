@@ -55,13 +55,19 @@ func Proxy(target *url.URL, ready func() bool) http.Handler {
 			// The server puts these on every response, and so does `darak ui`, for
 			// when it is reached by itself. A proxy adds what it is told to what is
 			// there, so the interface's copy goes. The server's is the one that
-			// stays because an older interface has none.
+			// stays because an older interface has none. Strict-Transport-Security
+			// goes too: it is about the whole host, which is the server's to decide,
+			// and of two a browser takes the first.
 			resp.Header.Del("X-Content-Type-Options")
 			resp.Header.Del("Referrer-Policy")
 			resp.Header.Del("X-Frame-Options")
-			// A policy that says more than the server's is not a copy of it. A
-			// browser holds a page to both, so it goes through beside it.
-			if resp.Header.Get("Content-Security-Policy") == "frame-ancestors 'none'" {
+			resp.Header.Del("Strict-Transport-Security")
+			// Of the policy, only the directive that is the server's: a browser holds
+			// a page to both policies, so whatever else the interface says goes
+			// through beside it.
+			if own := withoutDirective(resp.Header.Get("Content-Security-Policy"), "frame-ancestors 'none'"); own != "" {
+				resp.Header.Set("Content-Security-Policy", own)
+			} else {
 				resp.Header.Del("Content-Security-Policy")
 			}
 			return nil
@@ -79,6 +85,18 @@ func Proxy(target *url.URL, ready func() bool) http.Handler {
 		}
 		rp.ServeHTTP(w, r)
 	})
+}
+
+// withoutDirective is a Content-Security-Policy with every directive that reads
+// exactly as drop does left out.
+func withoutDirective(policy, drop string) string {
+	var kept []string
+	for d := range strings.SplitSeq(policy, ";") {
+		if d = strings.TrimSpace(d); d != "" && d != drop {
+			kept = append(kept, d)
+		}
+	}
+	return strings.Join(kept, "; ")
 }
 
 // Creds is who the child runs as.

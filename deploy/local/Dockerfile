@@ -3,7 +3,7 @@
 #
 # Build context is the repository root, so that web/ is in it: the interface is
 # built in its own stage and served by `darak ui`, not compiled into the binary.
-FROM golang:1.27-trixie AS build
+FROM golang:1.27-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS build
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -19,19 +19,19 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/darak ./cmd/darak \
 # The live layer (config/usersync.yaml `overlay:`) needs usersync#36 or later.
 #
 # Follows USERSYNC_PIN in deploy/prod/Dockerfile: bump the two together.
-FROM golang:1.27-trixie AS usersync
+FROM golang:1.27-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS usersync
 ARG USERSYNC_VERSION=35fa7185e4af28c39b1cf7c374a7c2bec3174177
 RUN CGO_ENABLED=0 go install -trimpath github.com/lesomnus/usersync@${USERSYNC_VERSION}
 
 # The interface, as in deploy/prod.
-FROM node:26-bookworm-slim AS web
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # samba      — smbd, so the SMB path is real and not just described
 # winbind    — ntlm_auth, which the web path uses to check passwords; it is a

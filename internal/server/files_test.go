@@ -374,3 +374,61 @@ func TestValidatorsAreOfTheVersionThatIsSent(t *testing.T) {
 		})
 	}
 }
+
+// A file that changed is a different one to every way of asking about the copy a
+// client holds. None of them may be answered with a piece of the new file that
+// passes for the whole of it, and where a piece is what was asked for, the answer
+// says of how much.
+func TestARangeOfAFileThatChangedSaysSo(t *testing.T) {
+	h, _ := filesHarness(t, 0)
+	c := h.login("alice")
+	const before, after = "0123456789", "0123456789abcdef"
+	get := func(headers ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/api/files/homes/alice/f.txt", nil)
+		req.AddCookie(c)
+		for i := 0; i+1 < len(headers); i += 2 {
+			req.Header.Set(headers[i], headers[i+1])
+		}
+		rec := httptest.NewRecorder()
+		h.srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	filesPut(h, "/api/files/homes/alice/f.txt", before, false, c)
+	first := get("Range", "bytes=0-9")
+	old := first.Header().Get("ETag")
+	if first.Code != http.StatusPartialContent || first.Body.String() != before {
+		t.Fatalf("before: %d %q", first.Code, first.Body)
+	}
+	filesPut(h, "/api/files/homes/alice/f.txt", after, false, c)
+	now, _ := filesValidators(t, filepath.Join(h.root, "homes/alice/f.txt"))
+
+	for _, tt := range []struct {
+		name       string
+		headers    []string
+		code       int
+		body, span string
+	}{
+		{"the same range, if it is the same file", []string{"Range", "bytes=0-9", "If-Range", old}, 200, after, ""},
+		{"the rest, if it is the same file", []string{"Range", "bytes=10-", "If-Range", old}, 200, after, ""},
+		{"the whole, unless it is the same file", []string{"If-None-Match", old}, 200, after, ""},
+		{"the range of whatever is there", []string{"Range", "bytes=0-9"}, 206, before, "bytes 0-9/16"},
+		// What Chromium sends for the whole of a file it holds a range of. It is
+		// told that there is more.
+		{"the range, unless it is the same file", []string{"Range", "bytes=0-9", "If-None-Match", old}, 206, before, "bytes 0-9/16"},
+	} {
+		rec := get(tt.headers...)
+		if rec.Code != tt.code || rec.Body.String() != tt.body {
+			t.Errorf("%s: %d %q, want %d %q", tt.name, rec.Code, rec.Body, tt.code, tt.body)
+		}
+		if got := rec.Header().Get("Content-Range"); got != tt.span {
+			t.Errorf("%s: Content-Range = %q, want %q", tt.name, got, tt.span)
+		}
+		if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(tt.body)) {
+			t.Errorf("%s: Content-Length = %s, want %d", tt.name, got, len(tt.body))
+		}
+		if got := rec.Header().Get("ETag"); got != now || got == old {
+			t.Errorf("%s: ETag = %s, want the new one, %s", tt.name, got, now)
+		}
+	}
+}

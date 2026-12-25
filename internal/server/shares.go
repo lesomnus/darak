@@ -2,11 +2,13 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"html/template"
 	"io"
 	"net/http"
@@ -17,16 +19,31 @@ import (
 	"github.com/lesomnus/darak/internal/share"
 )
 
-// unlockSecret authenticates the cookie that says "this browser already gave the
-// password". It is per process, so a restart asks again — which is the right
-// trade for not having yet another thing to persist.
-var unlockSecret = func() []byte {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		panic("server: no entropy for the unlock secret: " + err.Error())
+// unlockKey is what authenticates the cookie that says "this browser already gave
+// the password", from the key the session cookies are signed with.
+//
+// It has to be the same on every replica, because the answer to the right
+// password is a redirect, and the replica it is followed to would otherwise ask
+// again. The session key is already shared for the same reason, so there is
+// nothing more to deploy. It is derived and not used as it is, so that a cookie
+// of one kind is never the other: the label is not something a session's
+// signature is ever made of (a session's message has two '|' in it), and the
+// result says nothing about the key it came from.
+//
+// With no shared key it is this server's own, as the sessions' is, and a restart
+// asks for the password again.
+func unlockKey(cookieKey []byte) []byte {
+	if len(cookieKey) == 0 {
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			panic("server: no entropy for the unlock key: " + err.Error())
+		}
+		return b
 	}
-	return b
-}()
+	m := hmac.New(sha256.New, cookieKey)
+	m.Write([]byte("darak share unlock v1"))
+	return m.Sum(nil)
+}
 
 func unlockCookieName(token string) string {
 	// The token is base64url, which is already a legal cookie name.
@@ -38,18 +55,18 @@ func unlockCookieName(token string) string {
 // It has to be unforgeable, not merely present: whoever holds the link already
 // has the token, so a cookie they could set themselves would make the password
 // decorative.
-func unlockValue(token string) string {
-	m := hmac.New(sha256.New, unlockSecret)
+func (s *Server) unlockValue(token string) string {
+	m := hmac.New(sha256.New, s.unlockKey)
 	m.Write([]byte(token))
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
 
-func hasUnlock(r *http.Request, token string) bool {
+func (s *Server) hasUnlock(r *http.Request, token string) bool {
 	c, err := r.Cookie(unlockCookieName(token))
 	if err != nil {
 		return false
 	}
-	return hmac.Equal([]byte(c.Value), []byte(unlockValue(token)))
+	return hmac.Equal([]byte(c.Value), []byte(s.unlockValue(token)))
 }
 
 // --- owner-facing API ---
@@ -220,17 +237,34 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 		password = r.PostFormValue("password")
 	}
 
-	l, err := s.cfg.Shares.Resolve(token, password)
+	// A browser that has given the password already is not guessing at it, and
+	// learns nothing from another: any answer here is the same to it.
+	var l *share.Link
+	var err error
+	if r.Method == http.MethodPost && !s.hasUnlock(r, token) {
+		var wait time.Duration
+		l, wait, err = s.guessShare(r, token, password)
+		if wait > 0 {
+			n := retryAfter(w, wait)
+			http.Error(w, fmt.Sprintf("too many wrong passwords; try again in %d s", n), http.StatusTooManyRequests)
+			return
+		}
+	} else {
+		l, err = s.cfg.Shares.Resolve(token, password)
+	}
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// Whoever it was has gone.
+		return
 	case errors.Is(err, share.ErrNotFound):
 		// Expired, revoked and never-existed all look the same from here.
 		http.NotFound(w, r)
 		return
 	case errors.Is(err, share.ErrPassword):
 		// A browser that already answered gets straight through. Get skips the
-		// password check, which is safe only because the cookie is an HMAC this
-		// process issued — see unlockValue.
-		if hasUnlock(r, token) {
+		// password check, which is safe only because the cookie is an HMAC only a
+		// server with the key can make — see unlockValue.
+		if s.hasUnlock(r, token) {
 			if l2, err2 := s.cfg.Shares.Get(token); err2 == nil {
 				l = l2
 				break
@@ -248,7 +282,7 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 		// manager or a Range request does not have to re-post the form.
 		http.SetCookie(w, &http.Cookie{
 			Name:     unlockCookieName(token),
-			Value:    unlockValue(token),
+			Value:    s.unlockValue(token),
 			Path:     "/s/" + token,
 			HttpOnly: true,
 			Secure:   s.cfg.SecureCookies,
@@ -260,6 +294,42 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.serveShared(w, r, l)
+}
+
+// guessShare is Resolve for somebody who has not given the link's password yet,
+// or how long they have to wait before it is looked at.
+//
+// Only a few are looked at at a time, though looking costs next to nothing: it is
+// what makes the count hold. The first look at the wait lets through everything
+// sent at once, before any of it has failed, so each is looked at again when its
+// turn comes, and what its turn finds is counted before the turn is given up.
+func (s *Server) guessShare(r *http.Request, token, password string) (*share.Link, time.Duration, error) {
+	if _, err := s.cfg.Shares.Get(token); err != nil {
+		// Before the wait, so that a link that is gone looks the same to somebody
+		// who was waiting for it as to everybody else.
+		return nil, 0, err
+	}
+	key := attemptKey(token, s.clientAddr(r))
+	if wait := s.unlocks.wait(key); wait > 0 {
+		return nil, wait, nil
+	}
+	select {
+	case s.guesses <- struct{}{}:
+		defer func() { <-s.guesses }()
+	case <-r.Context().Done():
+		return nil, 0, r.Context().Err() // and not a wrong password
+	}
+	if wait := s.unlocks.wait(key); wait > 0 {
+		return nil, wait, nil
+	}
+	l, err := s.cfg.Shares.Resolve(token, password)
+	switch {
+	case err == nil:
+		s.unlocks.passed(key)
+	case errors.Is(err, share.ErrPassword):
+		s.unlocks.failed(key)
+	}
+	return l, 0, err
 }
 
 // renderUnlock asks for the link's password.

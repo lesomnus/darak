@@ -47,10 +47,10 @@ c.upload_sync(remote_path="teams/design/a.txt", local_path="a.txt")
 | `OPTIONS` | 로그인 없이 답한다. `DAV:` 헤더는 없다 — 일부만 있으므로 어느 등급이라고 말하지 않는다 |
 | `PROPFIND` | `Depth: 0` 과 `1` 만. 없거나 `infinity` 면 403 `propfind-finite-depth` |
 | `GET`·`HEAD` | Range 와 ETag 가 된다 |
-| `PUT` | 다 받은 뒤에 한 번에 바꾼다. 새 파일은 201, 있던 파일은 204 이고 옛것은 휴지통으로 간다. `Content-Range` 는 400 |
+| `PUT` | 다 받은 뒤에 한 번에 바꾼다. 새 파일은 201, 있던 파일은 204 이고 옛것은 휴지통으로 간다. 저장한 판의 `ETag` 를 돌려준다. `If-Match` 를 보내면 그 판일 때만 바꾸고 아니면 412 다([http-api §4.4](http-api.md)). 심볼릭 링크에 쓰면 링크가 일반 파일로 바뀌고 링크는 휴지통으로 가며, 가리키던 파일은 그대로다. `If` 헤더는 보지 않는다. `Content-Range` 는 400 |
 | `MKCOL` | 부모가 없으면 409, 이미 있으면 405 |
 | `MOVE` | 대상이 이미 있으면 `Overwrite` 와 상관없이 412. 다른 팀이나 다른 사람의 폴더로는 403 |
-| `DELETE` | 휴지통으로 |
+| `DELETE` | 휴지통으로. 휴지통(`.trash`) 바로 안의 것은 완전히 지우고, 폴더면 안에 있는 것까지 지운다. 도중에 끊기면 다시 보내 이어서 지운다. 일부를 못 지웠을 때 207 이 아니라 403 이나 409 하나로 답한다([§4.3](http-api.md)) |
 
 없는 것은 `LOCK`, `UNLOCK`, `PROPPATCH`, `COPY` 이고 405 다.
 

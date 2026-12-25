@@ -1,6 +1,6 @@
 # 로컬 테스트 스택
 
-배포된 것처럼 구는 스택입니다 — 인터페이스는 바이너리에 박힌 **커밋된 빌드**입니다. 화면을 고치는 중이라면 [`deploy/dev`](../dev/README.md) 쪽이 맞습니다(Vite, 핫 리로드). 포트가 겹치니 둘 중 하나만 띄우세요.
+배포된 것처럼 구는 스택입니다 — 인터페이스는 이미지를 만들 때 `web/`에서 **빌드한 것**이고, 바이너리에 들어 있지 않고 `/usr/share/darak/ui`에 놓여 `darak ui` 프로세스가 냅니다. 화면을 고치는 중이라면 [`deploy/dev`](../dev/README.md) 쪽이 맞습니다(Vite, 핫 리로드). 포트가 겹치니 둘 중 하나만 띄우세요.
 
 ```sh
 docker compose -f deploy/local/docker-compose.yaml up --build
@@ -66,14 +66,21 @@ docker compose -f deploy/local/docker-compose.yaml down -v
 
 [`config/roster.yaml`](./config/roster.yaml)를 편집하고 다시 올리면 됩니다.
 
-```
-group team-c 10003
-user erin 3005 team-a,team-c
+```yaml
+groups:
+  - name: team-c
+    gid: 10003
+    members: [gina]
+
+users:
+  - name: gina
+    uid: 3007
+    full_name: Gina Han
 ```
 
 uid/gid는 예약 대역 안이어야 합니다 — 사용자 `3000`–`9999`, 팀 그룹 `10000`–`19999`. **이미 쓴 번호를 재사용하지 마세요.** 볼륨에 그 번호로 된 파일이 남아 있으면 새 사람이 그걸 물려받습니다. 이 스택에서는 그저 헷갈리는 정도지만, 실서버에서는 그게 사고입니다.
 
-> 실환경에서는 이 파일이 `roster.yaml`이고 [usersync](https://github.com/lesomnus/usersync)가 적용합니다. usersync는 은퇴한 사용자를 `status: reserved` 무덤돌로 남겨 번호 재사용을 아예 막습니다. 여기서는 두 번째 저장소를 요구하지 않으려고 작은 스크립트가 그 자리를 대신합니다 — 둘이 어긋나면 usersync가 맞습니다.
+> 실환경과 같은 파일이고, 적용하는 것도 같은 [usersync](https://github.com/lesomnus/usersync)입니다. 은퇴한 사용자는 지우지 말고 `status: reserved` 무덤돌로 남기세요 — 그러면 usersync가 번호 재사용을 아예 막습니다.
 
 ## 확인해볼 만한 것
 
@@ -109,7 +116,6 @@ cd web && npm run dev     # :5173, /api 와 /s 를 :8080 으로 프록시
 
 | | 여기 | `deploy/prod/` |
 |---|---|---|
-| 계정 관리 | 대역 스크립트 | **usersync**(무덤돌, 범위 가드, 감사) |
 | TLS | 없음, `-secure-cookies=false` | 필수 — 없으면 기동 거부 |
 | 비밀번호 | 시드 파생. 시드를 스스로 만들고 로그에 출력 | 시드 파생. 시드는 운영자가 두고 출력하지 않음 |
 | 데이터 | docker 볼륨 | 실제 데이터셋(bind) |
@@ -171,6 +177,7 @@ bob으로 로그인하면 **팀** 버튼이 보이고 team-a의 구성원만 바
 페이지의 나머지도 404입니다. alice는 `admin` 그룹이라 모든 팀을 바꿀 수 있지만 소유자는 아닙니다.
 dave는 둘 다 아니라 버튼 자체가 없습니다.
 
-구성원을 바꾸면 `roster.yaml`이 그 자리에서 편집되고(한 줄), `usersync apply`가 바로 돌아
-`id dave`와 SMB 접근에 즉시 반영됩니다. `docker compose` 사용 시 `deploy/local/config/`는 쓰기
-가능하게 마운트되므로 호스트의 파일이 실제로 바뀝니다 — 편집 결과를 그대로 확인할 수 있습니다.
+구성원을 바꿔도 `roster.yaml`은 **바뀌지 않습니다.** `deploy/local/config/`는 읽기 전용으로
+마운트됩니다. 변경은 `state` 볼륨의 live 레이어(`/var/lib/darak/live/roster.live.json`)에 기록되고,
+같은 컨테이너에서 도는 `usersync watch`가 roster 위에 합쳐 몇 초 안에 `id dave`와 SMB 접근에
+반영합니다. 볼륨에 있으므로 재시작해도 남고, `down -v`로 지우면 `roster.yaml`대로 돌아갑니다.

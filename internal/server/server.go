@@ -11,12 +11,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/lesomnus/darak/internal/activity"
@@ -55,9 +55,10 @@ type Config struct {
 	// conceal: the caller is already an administrator.
 	Activity *activity.Store
 
-	// SSO signs people in through an identity provider. Nil makes every /api/sso
-	// route a 404 and the login page draw no button — the password path is the
-	// one that is always there.
+	// SSO signs people in through an identity provider. Nil makes /api/sso/login
+	// and /api/sso/callback a 404 and the login page draw no button — the password
+	// path is the one that is always there. /api/sso/notice is 200 all the same,
+	// and has nothing to say.
 	SSO *sso.Provider
 	// Ledger says whose an account is where the roster declares it
 	// (`sso_subject`). Required when SSO is set: a sign-in to such an account
@@ -112,20 +113,46 @@ type Config struct {
 	// deployment say which it is.
 	SecureCookies bool
 
-	// CookieKey signs the session cookie (HMAC-SHA256). It MUST be the same on
+	// HSTS is how long a browser is told to reach this host over HTTPS and nothing
+	// else. Zero, the default, tells it nothing; see secured for why that is not
+	// decided here. It is sent only where the server is reached over HTTPS, which
+	// is where it ends TLS itself or SecureCookies says something in front does.
+	HSTS time.Duration
+
+	// TrustedOrigins are origins, as a browser writes them (scheme://host[:port]),
+	// whose pages may have a signed-in browser change things here besides this
+	// server's own. Empty is right unless a proxy rewrites Host; see sameOrigin.
+	TrustedOrigins []string
+
+	// CookieKey signs the session cookie (HMAC-SHA256), and the key for a share
+	// link's unlock cookie is derived from it (unlockKey). It MUST be the same on
 	// every replica, or a cookie one pod issued will not verify on another. Empty
 	// means "no shared key": a random per-process key is used, which works for a
 	// single replica but drops every session on restart and cannot be shared —
 	// so active-active needs this set (from a mounted secret).
 	CookieKey []byte
 
-	// SessionEpochPath is a small shared file holding each user's session
-	// not-before time, bumped on a password change to close their other sessions.
+	// SessionEpochPath is a small shared file holding which sessions were closed:
+	// each user's not-before time, bumped on a password change to close their
+	// other sessions, and the single sessions that were signed out of.
 	// Empty keeps them in memory: sessions are still closed, but by this process
 	// alone (so for a single replica) and only until it restarts. Put it on the
 	// same shared volume as the other state so both replicas read one file. While
 	// the file is there and cannot be read, no session is accepted.
 	SessionEpochPath string
+
+	// FreeFailures is how many times in a row a password may be wrong, on signing
+	// in, on changing it and on a share link's form, before the next attempt has
+	// to wait, and MaxWait is as long as the wait gets (attempts). Either at zero
+	// is no limit; the command's defaults are DefaultFreeFailures and
+	// DefaultMaxWait.
+	FreeFailures int
+	MaxWait      time.Duration
+	// ForwardedFor takes a client's address from the last entry of
+	// X-Forwarded-For rather than from the connection. Only for a server that
+	// nothing but its reverse proxy can reach: anybody else could write there
+	// whatever address they like, and never have to wait.
+	ForwardedFor bool
 
 	// AnonymousUser is the OS account file requests without a session are served
 	// as. Empty (the default) disables anonymous access entirely: no session,
@@ -138,6 +165,10 @@ type Config struct {
 	AnonymousUser string
 	// MaxUpload caps a single request body.
 	MaxUpload int64
+	// UploadIdle is how long an upload that has been taken may go without a byte
+	// of it arriving before it is given up with a 408. It is not a limit on how
+	// long one takes. Zero is no limit.
+	UploadIdle time.Duration
 }
 
 const defaultMaxUpload = 64 << 30 // 64 GiB
@@ -150,6 +181,23 @@ type Server struct {
 	notices  *notices
 	gates    *gates
 	asks     *asks
+	origins  *http.CrossOriginProtection
+
+	// Failures in a row: of an account's password on signing in or changing it,
+	// and of a share link's on its form.
+	signins *attempts
+	unlocks *attempts
+	// unlockKey signs the cookie a share link's password is exchanged for.
+	unlockKey []byte
+	// checks holds one entry for each password somebody typed that is being
+	// checked.
+	checks chan struct{}
+	// reveals is the same for the initial passwords, which this server works out
+	// itself. Apart, so that asking for one in a loop holds up nobody's sign-in.
+	reveals chan struct{}
+	// guesses is the same for the passwords tried on share links. Apart, so that
+	// a flood of those, which only takes a link, holds up nobody's sign-in.
+	guesses chan struct{}
 }
 
 func New(cfg Config) (*Server, error) {
@@ -168,6 +216,10 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Keyring != nil && cfg.Tokens == nil {
 		return nil, errors.New("server: Keyring needs Tokens, which says whose a key is")
 	}
+	// Under a second it would be sent as none, which tells a browser to forget.
+	if cfg.HSTS != 0 && cfg.HSTS < time.Second {
+		return nil, fmt.Errorf("server: HSTS of %v: want at least a second, or 0 for none", cfg.HSTS)
+	}
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = 12 * time.Hour
 	}
@@ -177,6 +229,10 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Brand.Name == "" {
 		cfg.Brand.Name = DefaultBrandName
 	}
+	origins, err := newOrigins(cfg.TrustedOrigins)
+	if err != nil {
+		return nil, err
+	}
 	return &Server{
 		cfg:      cfg,
 		sessions: NewSessions(cfg.SessionTTL, cfg.CookieKey, newEpochStore(cfg.SessionEpochPath)),
@@ -184,6 +240,14 @@ func New(cfg Config) (*Server, error) {
 		notices:  newNotices(),
 		gates:    newGates(cfg.Gate),
 		asks:     newAsks(),
+		origins:  origins,
+		signins:  newAttempts(cfg.FreeFailures, cfg.MaxWait),
+		unlocks:  newAttempts(cfg.FreeFailures, cfg.MaxWait),
+		checks:   make(chan struct{}, checksMost),
+		reveals:  make(chan struct{}, revealsMost),
+		guesses:  make(chan struct{}, guessesMost),
+
+		unlockKey: unlockKey(cfg.CookieKey),
 	}, nil
 }
 
@@ -228,7 +292,7 @@ func (s *Server) Handler() http.Handler {
 	// write/create/delete only where world-writable — i.e. the public folders).
 	// They are also the routes a person's key reaches, and all of them.
 	mux.HandleFunc("GET /api/files/", s.keyed(reading, s.handleGet))
-	mux.HandleFunc("PUT /api/files/", s.keyed(writing, s.handlePut))
+	mux.HandleFunc("PUT /api/files/", s.keyed(writing, s.patient(s.handlePut)))
 	mux.HandleFunc("DELETE /api/files/", s.keyed(writing, s.handleDelete))
 	mux.HandleFunc("POST /api/dirs/", s.keyed(writing, s.handleMkdir))
 	mux.HandleFunc("POST /api/rename/", s.keyed(writing, s.handleRename))
@@ -242,7 +306,7 @@ func (s *Server) Handler() http.Handler {
 	// The same files for tools that speak WebDAV (dav.go). Its own way in: a key,
 	// and neither a session nor a visitor.
 	mux.HandleFunc("/dav", s.handleDav)
-	mux.HandleFunc("/dav/", s.handleDav)
+	mux.HandleFunc("/dav/", s.patient(s.handleDav))
 
 	mux.HandleFunc("POST /api/shares", s.authed(s.handleShareCreate))
 	mux.HandleFunc("GET /api/shares", s.authed(s.handleShareList))
@@ -305,8 +369,14 @@ func (s *Server) Handler() http.Handler {
 	// Compress is outside every handler, so it sees the Content-Type each settled
 	// on and can decide from that rather than from the route.
 	//
-	// punctual is outside it, so that it has the connection's own writer.
-	return secured(punctual(Compress(mux)))
+	// sameOrigin is outside every route, so nothing has been done when it refuses.
+	// It is inside punctual, because the server reads what a refused request had
+	// left to send, and that has to end; and inside secured, whose headers a refusal
+	// carries too. What it goes by is as the client sent it: neither changes a
+	// request but for its body.
+	//
+	// punctual is outside them, so that it has the connection's own writer.
+	return s.secured(punctual(s.sameOrigin(Compress(mux))))
 }
 
 // secured puts the security headers on every response, whoever writes it: a
@@ -323,20 +393,31 @@ func (s *Server) Handler() http.Handler {
 //     server's either — it fetches a file's bytes and draws them from a blob: or
 //     srcdoc document — so no preview depends on being let through.
 //
-// Strict-Transport-Security is not among them: on an internal host it turns an
-// expired certificate into a server nobody can open, which is for whoever
-// deploys it to choose.
+// Strict-Transport-Security is among them only where the deployment asked for it
+// (Config.HSTS): on an internal host it turns an expired certificate into a
+// server nobody can open, with no way past the warning, until the certificate or
+// the browser's memory is replaced. It has no includeSubDomains and no preload.
+// Those are about hosts other than this one, and this server cannot say that they
+// have certificates. Nor is it sent where nothing says this server is reached
+// over HTTPS, which would be promising what it does not have.
 //
 // They are set before the handler runs, so one that sets the same header takes
 // its place. A handler with a Content-Security-Policy of its own therefore has to
 // say frame-ancestors again, as handleBrandingLogo does.
-func secured(next http.Handler) http.Handler {
+func (s *Server) secured(next http.Handler) http.Handler {
+	hsts := ""
+	if s.cfg.HSTS > 0 {
+		hsts = "max-age=" + strconv.FormatInt(int64(s.cfg.HSTS/time.Second), 10)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "same-origin")
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
 		h.Set("X-Frame-Options", "DENY")
+		if hsts != "" && (s.cfg.SecureCookies || r.TLS != nil) {
+			h.Set("Strict-Transport-Security", hsts)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -423,6 +504,11 @@ func (s *Server) isAnon(r *http.Request) bool {
 	return s.cfg.AnonymousUser != "" && userOf(r) == s.cfg.AnonymousUser
 }
 
+// handleLogin starts a session for an account and its password.
+//
+// The order matters. What costs nothing to refuse is refused first, and a process
+// is started for a password only when nothing else stands in the way of the
+// answer.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		User     string `json:"user"`
@@ -433,15 +519,45 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ok, err := s.cfg.Auth.Authenticate(r.Context(), body.User, body.Password)
-	if err != nil {
+	addr := s.clientAddr(r)
+	if !auth.ValidName(body.User) {
+		// No account can have this name, so there is nobody to ask. Counted for
+		// the address alone, since names made up to be impossible have no end, and
+		// apart from the real names tried from there.
+		key := attemptKey("", addr)
+		if wait := s.signins.wait(key); wait > 0 {
+			signInMustWait(w, wait)
+			return
+		}
+		s.signins.failed(key)
+		writeError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+	key := attemptKey(body.User, addr)
+	if wait := s.signins.wait(key); wait > 0 {
+		signInMustWait(w, wait)
+		return
+	}
+
+	// Before the password is asked about: that starts a process, for a sign-in
+	// that could not be honoured whatever it said.
+	if err := s.sessions.Checkable(); err != nil {
+		sessionUnknown(w)
+		return
+	}
+
+	ok, wait, err := s.guessPassword(r.Context(), key, body.User, body.Password)
+	switch {
+	case err != nil:
 		// The credential store could not be asked. Answering "wrong password"
 		// would make every user look like they had forgotten theirs at once and
 		// send whoever is on call to the wrong system.
 		writeError(w, http.StatusServiceUnavailable, "cannot verify credentials right now")
 		return
-	}
-	if !ok {
+	case wait > 0:
+		signInMustWait(w, wait)
+		return
+	case !ok:
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
@@ -455,11 +571,27 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"user": body.User})
 }
 
+// handleLogout ends the session a request came with, and no other of the
+// account's.
+//
+// The cookie goes whatever happens: the person asked this browser to forget them,
+// and it can. Whether the session has ended as well is a separate matter, and the
+// answer is about that. A request with no session has nothing to end and is
+// answered as if it had.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(CookieName); err == nil {
-		s.sessions.Delete(c.Value)
-	}
 	clearCookie(w, s.cfg.SecureCookies)
+	if c, err := r.Cookie(CookieName); err == nil {
+		if err := s.sessions.Delete(c.Value); err != nil {
+			// While the record cannot be read the store has said so already. Its
+			// not being writable is only ever found out by somebody closing
+			// something.
+			if !errors.Is(err, errCannotTell) {
+				slog.Error("somebody signed out but the session could not be ended", "err", err)
+			}
+			signOutNotDone(w)
+			return
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -631,34 +763,9 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, user, p strin
 	http.ServeContent(w, r, path.Base(p), modTime, f)
 }
 
-// statOpened is the state of the file that was opened, which is what the headers
-// about its content are made from.
-//
-// Not the state of the path, asked for beforehand: a write replaces the file by
-// a rename, and one that lands between the two requests leaves the old version's
-// ETag on the new version's bytes. A client resuming with If-Range would then
-// join pieces of both. A descriptor stays with the version it was opened on,
-// whatever becomes of the name.
-func statOpened(f *os.File) (*wire.Stat, error) {
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return nil, fmt.Errorf("server: no stat for %q", f.Name())
-	}
-	return &wire.Stat{
-		Mode:      st.Mode,
-		UID:       st.Uid,
-		GID:       st.Gid,
-		Size:      st.Size,
-		MtimeSec:  st.Mtim.Sec,
-		MtimeNsec: uint32(st.Mtim.Nsec),
-		Ino:       st.Ino,
-		Nlink:     uint64(st.Nlink),
-	}, nil
-}
+// statOpened is vfs.StatOpened: what a download says of itself and what a write
+// says it stored have to be read the same way, or the two tags would differ.
+func statOpened(f *os.File) (*wire.Stat, error) { return vfs.StatOpened(f) }
 
 // etagOf identifies a specific version of a file.
 //
@@ -731,18 +838,88 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if s.tooLong(w, r) {
+	if s.tooLong(w, r) || !s.mayReplace(w, r, user, p) {
 		return
 	}
 	mode = s.inheritOtherBits(r.Context(), user, p, mode, false)
 
 	body := http.MaxBytesReader(w, r.Body, s.cfg.MaxUpload)
 	defer body.Close()
-	if err := s.cfg.FS.Write(r.Context(), user, p, body, mode); err != nil {
+	st, err := s.cfg.FS.Write(r.Context(), user, p, body, mode)
+	if err != nil {
 		writeFSError(w, err)
 		return
 	}
+	// The next save can say what it replaces without asking for it first.
+	w.Header().Set("ETag", etagOf(st))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// mayReplace answers a write whose If-Match does not name what is at p now, and
+// reports whether the caller should carry on. A write without the header always
+// may: the last one wins (nas-design.md ADR-6), and one that would rather not
+// overwrite what it has not seen has to ask.
+//
+// The question and the write are two steps, with the whole of the body arriving
+// between them. A change that lands there is still overwritten, and is in the
+// trash like any other. Closing that would take the helper comparing as it
+// renames.
+func (s *Server) mayReplace(w http.ResponseWriter, r *http.Request, user, p string) bool {
+	match := r.Header.Values("If-Match")
+	if len(match) == 0 {
+		return true
+	}
+	// Opened, as GET opens it, and not asked of the path: that is answered about a
+	// link itself, where the tag the client holds is of the file it leads to.
+	var st *wire.Stat
+	f, err := s.cfg.FS.Open(r.Context(), user, p)
+	if err == nil {
+		st, err = statOpened(f)
+		f.Close()
+	}
+	var gone *vfs.Errno
+	switch {
+	case errors.As(err, &gone) && (gone.Err == unix.ENOENT || gone.Err == unix.ENOTDIR):
+		// Not a version of anything, so "*" does not match it either.
+	case err != nil:
+		writeFSError(w, err)
+		return false
+	case st.Mode&unix.S_IFMT == unix.S_IFDIR:
+		// GET gives a folder no tag, so there is none that could be its.
+	case matchesETag(strings.Join(match, ","), etagOf(st)):
+		return true
+	}
+	writeError(w, http.StatusPreconditionFailed, "the file is not the version this was to replace")
+	return false
+}
+
+// matchesETag reports whether an If-Match value is "*" or lists tag, as RFC 9110
+// §13.1.1 has it: compared strongly, so a weak tag matches nothing, not even
+// itself. Our own are strong, and one that comes back weak was made so by a proxy
+// on the way.
+//
+// It reads up to the first thing that is not a tag and no further. What cannot be
+// read does not match, which is the answer that overwrites nothing.
+func matchesETag(list, tag string) bool {
+	if strings.TrimSpace(list) == "*" {
+		return true
+	}
+	for {
+		list = strings.TrimLeft(list, " \t,")
+		opaque, weak := strings.CutPrefix(list, "W/")
+		if !strings.HasPrefix(opaque, `"`) {
+			return false
+		}
+		// Up to the closing quote rather than the next comma, which a tag may hold.
+		end := strings.IndexByte(opaque[1:], '"')
+		if end < 0 {
+			return false
+		}
+		if !weak && opaque[:end+2] == tag {
+			return true
+		}
+		list = opaque[end+2:]
+	}
 }
 
 // tooLong refuses an upload that says up front it is over the limit, and reports
@@ -1076,6 +1253,13 @@ func writeFSError(w http.ResponseWriter, err error) {
 			fmt.Sprintf("larger than the %d bytes an upload may be", tooBig.Limit))
 		return
 	}
+	// Or how long it may go without arriving. The connection is no use after: what
+	// is left of the body could still come on it.
+	if errors.Is(err, errStalled) {
+		w.Header().Set("Connection", "close")
+		writeError(w, http.StatusRequestTimeout, errStalled.Error())
+		return
+	}
 	var e *vfs.Errno
 	if !errors.As(err, &e) {
 		writeError(w, http.StatusInternalServerError, "internal error")
@@ -1097,6 +1281,15 @@ func writeFSError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "is a directory")
 	case unix.ENOTEMPTY:
 		writeError(w, http.StatusConflict, "directory is not empty")
+	case unix.EBUSY:
+		// Something is mounted there: a folder shared with another team, inside one
+		// that is being removed for good. Not to be answered as a fault, since what
+		// it takes is to end the share.
+		writeError(w, http.StatusConflict, "something in it is mounted from elsewhere")
+	case unix.ELOOP:
+		// Links that lead round in a circle, or any link at all on the way to
+		// something that is to be removed for good.
+		keyError(w, http.StatusBadRequest, "through-a-link", "the path goes through a link")
 	case unix.EXDEV:
 		// RESOLVE_BENEATH answers this way when a path would leave the root.
 		writeError(w, http.StatusBadRequest, "path is outside the served tree")
@@ -1118,7 +1311,9 @@ func writeFSError(w http.ResponseWriter, err error) {
 		// it never gets this far.
 		writeError(w, http.StatusBadRequest, "not supported for this kind of file")
 	case unix.ENAMETOOLONG:
-		writeError(w, http.StatusBadRequest, "name too long")
+		// A name, or a path as a whole: under AppArmor the kernel refuses one of some
+		// 8 KB, even where every name in it is short and used by itself.
+		keyError(w, http.StatusBadRequest, "name-too-long", "name too long")
 	default:
 		writeError(w, http.StatusInternalServerError, "internal error")
 	}

@@ -59,6 +59,9 @@ type ask struct {
 	done        chan struct{}
 	secret, key string
 	err         error
+	// ended is whether a key approved by somebody else had been ended by then. It is
+	// what the page is told and not whether it was ended since.
+	ended bool
 
 	// over is closed when it was shown, or was given up on.
 	over  chan struct{}
@@ -375,7 +378,7 @@ func (s *Server) await(id string, v *ask) {
 	ctx, cancel := context.WithDeadline(context.Background(), v.asked.Expires.Add(s.asks.collect))
 	defer cancel()
 
-	owner, ended := "", false
+	owner := ""
 	v.secret, v.err = s.cfg.Keyring.Wait(ctx, v.asked)
 	if v.err == nil {
 		// Whoever said yes is whose key it is, and only now is there anybody to
@@ -402,9 +405,9 @@ func (s *Server) await(id string, v *ask) {
 	}
 	// Whatever the page does, this one is nobody's to have, and it works until it
 	// is ended. So it is ended now and not when the page has asked, which may be
-	// never; and before there is an answer, because the answer says it was.
+	// never; and before there is an answer, because the answer says whether it was.
 	if errors.Is(v.err, errSomebodyElse) && owner != "" {
-		ended = s.endUnseen(v, owner)
+		v.ended = s.endUnseen(v, owner)
 	}
 	close(v.done)
 
@@ -426,7 +429,7 @@ func (s *Server) await(id string, v *ask) {
 			s.asks.end(id, false)
 		}
 	}
-	if ended {
+	if v.ended {
 		return
 	}
 	if owner == "" {
@@ -489,6 +492,11 @@ func (s *Server) handleKeyAsked(w http.ResponseWriter, r *http.Request) {
 	case v.err == nil:
 		slog.Info("a key was made", "account", v.account, "key", v.key)
 		writeJSON(w, http.StatusOK, map[string]string{"key": v.secret, "id": v.key})
+	case errors.Is(v.err, errSomebodyElse) && !v.ended:
+		// It still works, and is in the list of whoever approved it. They are who can
+		// end it if the second try fails too.
+		slog.Warn("a key asked for here was approved by somebody else, and could not be ended yet", "account", v.account, "key", v.key)
+		keyError(w, http.StatusForbidden, "somebody-else-not-ended", "it was approved with another company account than this one, and the key could not be ended just now; it will be tried once more, and whoever approved it can end it from their own list of keys if it is still there")
 	case errors.Is(v.err, errSomebodyElse):
 		slog.Warn("a key asked for here was approved by somebody else, and ended", "account", v.account)
 		keyError(w, http.StatusForbidden, "somebody-else", "it was approved with another company account than this one, so the key was ended")

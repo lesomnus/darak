@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api } from '../api'
+import { useNotice } from '../lib/useNotice'
 import type { Entry } from '../types'
 
 /**
@@ -20,7 +21,7 @@ export function ModeDialog({
   entry,
   onClose,
   onDone,
-  onError,
+  onError: onPageError,
 }: {
   path: string
   entry: Entry
@@ -28,6 +29,8 @@ export function ModeDialog({
   onDone: () => void
   onError: (message: string) => void
 }) {
+  const [notice, onError] = useNotice(onPageError, { stays: true })
+  const inputRef = useRef<HTMLInputElement>(null)
   const inTeam = path.startsWith('teams/')
   const [mode, setMode] = useState(entry.mode ?? (entry.dir ? '0700' : '0600'))
   const [busy, setBusy] = useState(false)
@@ -77,12 +80,15 @@ export function ModeDialog({
   async function submit(e: FormEvent) {
     e.preventDefault()
     setBusy(true)
+    onError('')
     try {
       await api.chmod(path, mode)
       onDone()
       onClose()
     } catch (err) {
       onError(err instanceof Error ? err.message : '바꾸지 못했습니다.')
+      // The button lost the focus by being disabled.
+      inputRef.current?.focus()
     } finally {
       setBusy(false)
     }
@@ -90,7 +96,7 @@ export function ModeDialog({
 
   return (
     <dialog ref={ref} onClose={onClose} onCancel={onClose}>
-      <form onSubmit={(e) => void submit(e)}>
+      <form onSubmit={(e) => void submit(e)} onChange={() => onError('')}>
         <h3>권한 변경</h3>
         <p className="muted small">
           {entry.name} · 현재 <code>{entry.mode ?? '—'}</code>
@@ -102,7 +108,10 @@ export function ModeDialog({
               key={value}
               type="button"
               className={mode === value ? '' : 'ghost'}
-              onClick={() => setMode(value)}
+              onClick={() => {
+                setMode(value)
+                onError('')
+              }}
             >
               {label} <code>{value}</code>
             </button>
@@ -112,6 +121,7 @@ export function ModeDialog({
         <label>
           8진수로 직접
           <input
+            ref={inputRef}
             value={mode}
             onChange={(e) => setMode(e.target.value)}
             autoCapitalize="none"
@@ -120,6 +130,11 @@ export function ModeDialog({
             inputMode="numeric"
           />
         </label>
+        {notice && (
+          <p className="error small" role="alert">
+            {notice}
+          </p>
+        )}
 
         {/* Two things that are not obvious and that people hit. */}
         {entry.dir && inTeam && (

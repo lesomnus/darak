@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/lesomnus/darak/internal/sso"
 )
@@ -42,7 +43,12 @@ func (c *Checker) access(ctx context.Context, raw string) (Caller, error) {
 	}
 
 	// An app calling as itself has no person, and its `sub` is its own name. That
-	// is no identifier of the service's, so it is refused as one.
+	// is no identifier of the service's, so it is refused as one. The service's
+	// client would refuse it too, quoting it, and at an issuer that is not the
+	// service's a `sub` may be somebody's address: this error is logged.
+	if id, err := parseID(v.Subject); err != nil || !strings.EqualFold(formatID(id), v.Subject) {
+		return Caller{}, fmt.Errorf("%w: its `sub` is no identifier of the service's, as an app's own name is not", ErrRefused)
+	}
 	who, err := c.callers.Subject(ctx, v.Subject, v.Issued)
 	if err != nil {
 		return Caller{}, asked(err)

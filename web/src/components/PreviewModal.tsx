@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { filesUrl } from '../api'
 import { useDialogs } from '../lib/dialogs'
+import { conflictQuestion } from '../lib/saving'
+import { useNotice } from '../lib/useNotice'
+import { useUnsaved } from '../lib/useUnsaved'
 import { fetchBytes, resolveTheme } from '../preview/bytes'
 import { renderersFor, toPreviewFile, type Cleanup } from '../preview/registry'
 import type { Entry } from '../types'
@@ -22,7 +25,7 @@ export function PreviewModal({
   path,
   entry,
   onClose,
-  onError,
+  onError: onPageError,
 }: {
   path: string
   entry: Entry
@@ -30,6 +33,7 @@ export function PreviewModal({
   onError: (message: string) => void
 }) {
   const dialogs = useDialogs()
+  const [notice, onError] = useNotice(onPageError)
   const ref = useRef<HTMLDialogElement>(null)
   const hostRef = useRef<HTMLDivElement>(null)
 
@@ -40,8 +44,12 @@ export function PreviewModal({
   const [activeId, setActiveId] = useState(renderers[0]?.id ?? '')
   const [loading, setLoading] = useState(true)
   const [saver, setSaver] = useState<(() => Promise<void>) | null>(null)
+  // For drawing only, and behind the editor by as long as that takes.
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
+  // Asked by another view as well: it takes the editor away as surely as closing
+  // does.
+  const { unsaved, mayLeave } = useUnsaved()
 
   useEffect(() => {
     ref.current?.showModal()
@@ -71,7 +79,10 @@ export function PreviewModal({
           fetchBytes: (max) => fetchBytes(path, max),
           onError,
           setSaver: (fn) => !cancelled && setSaver(() => fn),
-          setDirty: (d) => !cancelled && setDirty(d),
+          setDiffers: (differs) => !cancelled && unsaved.watch(path, differs),
+          onEdited: () => !cancelled && setDirty(unsaved.changed(path)),
+          askConflict: async (openable) =>
+            (await dialogs.choose(conflictQuestion(entry.name, openable))) ?? 'cancel',
         }),
       )
       .then((c) => {
@@ -90,6 +101,7 @@ export function PreviewModal({
 
     return () => {
       cancelled = true
+      unsaved.watch(path, null)
       cleanup?.()
       host.replaceChildren()
     }
@@ -108,28 +120,27 @@ export function PreviewModal({
     }
   }
 
-  // A dirty editor should not vanish on a stray Escape/backdrop click.
+  async function requestView(id: string) {
+    if (id !== activeId && (await mayLeave())) setActiveId(id)
+  }
+
   async function requestClose() {
-    if (
-      dirty &&
-      !(await dialogs.confirm({
-        title: '닫을까요?',
-        message: '저장하지 않은 변경이 사라집니다.',
-        danger: true,
-        confirmLabel: '닫기',
-      }))
-    )
-      return
-    onClose()
+    if (await mayLeave()) onClose()
   }
 
   return (
     <dialog
       ref={ref}
       className="preview-dialog"
-      onClose={onClose}
       onCancel={(e) => {
         e.preventDefault()
+        // A browser lets a page refuse Escape only so often: a second one with
+        // nothing done in between arrives as one that cannot be prevented, and
+        // the dialog is closed whatever is answered. That is onClose's.
+        if (e.nativeEvent.cancelable) void requestClose()
+      }}
+      onClose={() => {
+        if (unsaved.paths().length > 0) ref.current?.showModal()
         void requestClose()
       }}
     >
@@ -146,7 +157,7 @@ export function PreviewModal({
                 type="button"
                 className={r.id === activeId ? '' : 'ghost'}
                 aria-selected={r.id === activeId}
-                onClick={() => setActiveId(r.id)}
+                onClick={() => void requestView(r.id)}
               >
                 {r.label}
               </button>
@@ -160,7 +171,9 @@ export function PreviewModal({
               {saving ? '저장 중…' : '저장'}
             </button>
           )}
-          <a className="button ghost" href={filesUrl(path)}>
+          {/* A plain link is a way off the page until the answer turns out to be a
+              file, and would be asked about as one. */}
+          <a className="button ghost" href={filesUrl(path)} download={file.name}>
             다운로드
           </a>
           <button type="button" className="icon" aria-label="닫기" onClick={() => void requestClose()}>
@@ -168,6 +181,12 @@ export function PreviewModal({
           </button>
         </span>
       </header>
+
+      {notice && (
+        <p className="error bar" role="alert">
+          {notice}
+        </p>
+      )}
 
       <div className="preview-body">
         {loading && <p className="muted preview-loading">불러오는 중…</p>}

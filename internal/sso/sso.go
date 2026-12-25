@@ -23,7 +23,8 @@
 //   - The domain allow-list, which is required. An address's local part is the
 //     name of the account it signs in to, so an address from a domain this
 //     organisation does not control must never be read at all.
-//   - `email_verified`: an address the provider says nobody proved is dropped.
+//   - `email_verified`: where the provider says nobody proved it, no address in
+//     the token is read, whichever claim it is in.
 package sso
 
 import (
@@ -316,7 +317,10 @@ type Identity struct {
 //
 // Every failure here is one of two kinds and they are kept apart: ErrUnavailable
 // means the question could not be asked, anything else means the answer did not
-// hold up. Collapsing them would report an unreachable IdP as a rejected person.
+// hold up. Collapsing them would report an unreachable IdP as a rejected person,
+// or tell somebody whose code was refused that the IdP is down. A provider that
+// refuses anything but the code never came to the question: that is the first
+// kind (see refused).
 func (p *Provider) Exchange(ctx context.Context, code string, f Flow) (*Identity, error) {
 	oc, verifier, err := p.ready(ctx)
 	if err != nil {
@@ -326,9 +330,11 @@ func (p *Provider) Exchange(ctx context.Context, code string, f Flow) (*Identity
 
 	tok, err := oc.Exchange(ctx, code, oauth2.VerifierOption(f.PKCE))
 	if err != nil {
-		// This is the provider talking to us, not the browser, so a failure is
-		// far more likely to be a misconfigured secret than a forged code.
-		return nil, fmt.Errorf("%w: code exchange: %v", ErrUnavailable, err)
+		kind := ErrUnavailable
+		if refused(err) {
+			kind = ErrRejected
+		}
+		return nil, fmt.Errorf("%w: code exchange: %v", kind, err)
 	}
 	raw, ok := tok.Extra("id_token").(string)
 	if !ok || raw == "" {
@@ -346,6 +352,21 @@ func (p *Provider) Exchange(ctx context.Context, code string, f Flow) (*Identity
 		return nil, fmt.Errorf("%w: nonce does not match this browser's sign-in", ErrRejected)
 	}
 	return ident, nil
+}
+
+// refused reports whether a failed code exchange is the provider saying no to the
+// code: one that is not valid, has lapsed or was used already (RFC 6749 §5.2), or
+// one another browser's verifier came with (RFC 7636 §4.6). All of those are
+// invalid_grant, and nothing else is.
+//
+// The other answers are about this server or about the moment: a wrong secret, a
+// client that may not do this, a request it does not understand, too many of
+// them. Those fail everybody's sign-in alike, and their password is what works
+// meanwhile. An answer that does not say is taken for one of them, since a
+// misconfiguration is far more likely than a forged code.
+func refused(err error) bool {
+	e, ok := errors.AsType[*oauth2.RetrieveError](err)
+	return ok && e.ErrorCode == "invalid_grant"
 }
 
 // assertToken verifies a raw id_token and turns it into an Identity. The
@@ -371,9 +392,11 @@ func (p *Provider) assertToken(ctx context.Context, verifier *oidc.IDTokenVerifi
 	}
 
 	// An address the provider itself says nobody proved is what somebody typed,
-	// and an address here names an account.
+	// and an address here names an account. The claim is about `email`, but a
+	// provider that lets people type that may well let them type the other two,
+	// and says nothing about those. So a no is taken for all of them.
 	if v := claims.EmailVerified; v == false || v == "false" {
-		claims.Email = ""
+		claims.UPN, claims.Pref, claims.Email = "", "", ""
 	}
 
 	// upn and preferred_username name the directory account itself; email is

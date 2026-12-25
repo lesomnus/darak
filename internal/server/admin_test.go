@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/lesomnus/darak/internal/admin"
@@ -17,13 +18,17 @@ import (
 
 // scriptRunner answers the backend tools from a table.
 type scriptRunner struct {
-	out   map[string]string
-	err   map[string]error
+	out map[string]string
+	err map[string]error
+
+	mu    sync.Mutex
 	calls []string
 }
 
 func (s *scriptRunner) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
 	key := strings.TrimSpace(name + " " + strings.Join(args, " "))
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.calls = append(s.calls, key)
 	return s.out[key], s.err[key]
 }

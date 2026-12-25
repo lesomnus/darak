@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -314,5 +315,72 @@ func TestSyncDirWhereDirectoriesCannotBeSynced(t *testing.T) {
 	}
 	if err := syncDir(dir); err != nil {
 		t.Errorf("syncDir = %v; want the refusal passed over", err)
+	}
+}
+
+// watchSteps records what a write syncs and renames, in order, by the paths it
+// does it to, and has syncing the directory fail with dirErr.
+func watchSteps(t *testing.T, path string, dirErr error) *[]string {
+	t.Helper()
+	steps := &[]string{}
+	realSync, realRename := syncFile, renameFile
+	t.Cleanup(func() { syncFile, renameFile = realSync, realRename })
+
+	what := func(name string) string {
+		switch {
+		case name == path:
+			return "the state file"
+		case name == filepath.Dir(path):
+			return "the directory"
+		case strings.HasPrefix(name, path+".tmp-"):
+			return "the new file"
+		}
+		return name
+	}
+	syncFile = func(f *os.File) error {
+		*steps = append(*steps, "sync "+what(f.Name()))
+		if f.Name() == filepath.Dir(path) && dirErr != nil {
+			return dirErr
+		}
+		return realSync(f)
+	}
+	renameFile = func(from, to string) error {
+		*steps = append(*steps, "rename "+what(from)+" to "+what(to))
+		return realRename(from, to)
+	}
+	return steps
+}
+
+// What makes a write last is an order: the content is on disk before the name
+// points at it, and the name is before anybody is told. A directory synced before
+// the rename has nothing in it yet to keep, and one that is not synced lets a
+// power loss bring back a share link whose owner was told it is revoked.
+func TestAWriteIsReportedOnceItsRenameIsOnDisk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	steps := watchSteps(t, path, nil)
+
+	if err := newStore(path).set("k", "v"); err != nil {
+		t.Fatal(err)
+	}
+	*steps = append(*steps, "report")
+
+	want := []string{
+		"sync the new file",
+		"rename the new file to the state file",
+		"sync the directory",
+		"report",
+	}
+	if !slices.Equal(*steps, want) {
+		t.Errorf("the write did:\n  %s\nwant:\n  %s", strings.Join(*steps, "\n  "), strings.Join(want, "\n  "))
+	}
+}
+
+// A directory that could not be synced is a change that may not last, and whoever
+// asked for it is told.
+func TestAWriteWhoseRenameMayNotLastIsAnError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	watchSteps(t, path, syscall.EIO)
+	if err := newStore(path).set("k", "v"); !errors.Is(err, syscall.EIO) {
+		t.Errorf("err = %v; want %v", err, syscall.EIO)
 	}
 }

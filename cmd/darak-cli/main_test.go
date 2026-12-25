@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +30,9 @@ type nas struct {
 	// refuse answers a request instead, where it says so.
 	refuse func(w http.ResponseWriter, r *http.Request) bool
 	made   map[string]any
-	answer string // what the account app's poll answers
+	names  map[string]string // of the keys that are good, by the key
+	signed int               // how many keys sign-ins have been given
+	answer string            // what the account app's poll answers, where that is not a key
 }
 
 const dir = "\x00dir"
@@ -35,9 +40,9 @@ const dir = "\x00dir"
 func newNas(t *testing.T) *nas {
 	t.Helper()
 	n := &nas{
-		keys:   map[string]bool{"rt_good": true},
-		files:  map[string]string{"homes": dir, "homes/alice": dir, "homes/alice/a.txt": "hello", "homes/alice/sub": dir, "teams": dir, "teams/design": dir},
-		answer: `{"token":"rt_new"}`,
+		keys:  map[string]bool{"rt_good": true},
+		names: map[string]string{"rt_good": "x"},
+		files: map[string]string{"homes": dir, "homes/alice": dir, "homes/alice/a.txt": "hello", "homes/alice/sub": dir, "teams": dir, "teams/design": dir},
 	}
 	no := func(w http.ResponseWriter, status int, msg string) {
 		w.WriteHeader(status)
@@ -56,12 +61,22 @@ func newNas(t *testing.T) *nas {
 	})
 	mux.HandleFunc("POST /device/poll", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if strings.Contains(n.answer, "error") {
-			w.WriteHeader(http.StatusBadRequest)
-		} else {
-			n.keys["rt_new"] = true
+		answer, name := n.answer, n.made["name"].(string)
+		// Said here and not at the beginning, which is how the account app has it.
+		if answer == "" && slices.Contains(slices.Collect(maps.Values(n.names)), name) {
+			answer = `{"error":"refused","error_description":"you already have a key called that"}`
 		}
-		_, _ = io.WriteString(w, n.answer)
+		if answer != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, answer)
+			return
+		}
+		key := "rt_new"
+		if n.signed++; n.signed > 1 {
+			key += strconv.Itoa(n.signed)
+		}
+		n.keys[key], n.names[key] = true, name
+		_ = json.NewEncoder(w).Encode(map[string]string{"token": key})
 	})
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -92,6 +107,7 @@ func newNas(t *testing.T) *nas {
 				t.Errorf("ended %q", p)
 			}
 			delete(n.keys, key)
+			delete(n.names, key)
 			w.WriteHeader(http.StatusNoContent)
 		case "GET files":
 			v, ok := n.files[p]
@@ -199,7 +215,7 @@ func TestSigningInAndOut(t *testing.T) {
 		t.Errorf("the key was shown: %q %q", s.out.String(), s.err.String())
 	}
 	ends, _ := time.Parse(time.RFC3339, n.made["date_expired"].(string))
-	if n.made["name"] != "alice-s-macbook-pro-local" || n.made["app"] != "nas" || len(n.made["allow"].([]any)) != 2 || time.Until(ends) < 89*24*time.Hour {
+	if !called(n, "alice-s-macbook-pro-local") || n.made["app"] != "nas" || len(n.made["allow"].([]any)) != 2 || time.Until(ends) < 89*24*time.Hour {
 		t.Errorf("asked for %v", n.made)
 	}
 	st, err := os.Stat(s.env.keep)
@@ -231,7 +247,7 @@ func TestSigningInAgain(t *testing.T) {
 	n, other, s := newNas(t), newNas(t), newShell(t)
 	s.signIn(n, "rt_good")
 	s.must("login", "-read-only", "-days=7", "-name", "Read Only!")
-	if n.keys["rt_good"] || n.made["name"] != "read-only" || len(n.made["allow"].([]any)) != 1 {
+	if n.keys["rt_good"] || !called(n, "read-only") || len(n.made["allow"].([]any)) != 1 {
 		t.Errorf("keys %v, asked for %v", n.keys, n.made)
 	}
 	s.must("login", other.URL)
@@ -240,6 +256,138 @@ func TestSigningInAgain(t *testing.T) {
 	}
 	if slices.Contains(other.asked, "DELETE /api/keys/this") {
 		t.Error("a key was sent to a server it is not for")
+	}
+}
+
+// called is whether the last key asked for was named after `v`.
+func called(n *nas, v string) bool {
+	name, _ := n.made["name"].(string)
+	return regexp.MustCompile("^" + v + "-[a-z0-9]{5}$").MatchString(name)
+}
+
+// Whatever comes between asking for a key and keeping it, this machine is signed
+// in as it was: the same file, and the key in it still good.
+func TestASignInThatFailsLeavesTheOneBeforeIt(t *testing.T) {
+	answers := func(v string) func(*nas, *shell, context.CancelFunc) {
+		return func(n *nas, _ *shell, _ context.CancelFunc) { n.answer = v }
+	}
+	at := func(path string, do func(w http.ResponseWriter) bool) func(http.ResponseWriter, *http.Request) bool {
+		return func(w http.ResponseWriter, r *http.Request) bool { return r.URL.Path == path && do(w) }
+	}
+	for name, breaks := range map[string]func(*nas, *shell, context.CancelFunc){
+		"declined":     answers(`{"error":"access_denied"}`),
+		"timed out":    answers(`{"error":"expired_token"}`),
+		"not allowed":  answers(`{"error":"refused","error_description":"a terminal cannot be allowed more than you hold"}`),
+		"name is used": answers(`{"error":"refused","error_description":"you already have a key called that"}`),
+		"not started": func(n *nas, _ *shell, _ context.CancelFunc) {
+			n.refuse = at("/device/begin", func(w http.ResponseWriter) bool {
+				http.Error(w, "too many terminals are waiting", http.StatusServiceUnavailable)
+				return true
+			})
+		},
+		"Ctrl-C": func(n *nas, _ *shell, stop context.CancelFunc) {
+			n.answer = `{"error":"authorization_pending"}`
+			n.refuse = at("/device/poll", func(http.ResponseWriter) bool { stop(); return false })
+		},
+		// The folder is moved aside once somebody has said yes, with a file where it
+		// was: the new key has nowhere to go, and what the old one is in can still be
+		// looked at.
+		"not kept": func(n *nas, s *shell, _ context.CancelFunc) {
+			dir := filepath.Dir(s.env.keep)
+			n.refuse = at("/device/poll", func(http.ResponseWriter) bool {
+				if err := errors.Join(os.Rename(dir, dir+".was"), os.WriteFile(dir, nil, 0o600)); err != nil {
+					t.Error(err)
+				}
+				return false
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n, s := newNas(t), newShell(t)
+			s.signIn(n, "rt_good")
+			before, err := os.ReadFile(s.env.keep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			breaks(n, s, stop)
+			if err := run(ctx, s.env, []string{"login", n.URL}); err == nil {
+				t.Error("signed in")
+			}
+			if !n.keys["rt_good"] {
+				t.Error("the key from before was ended")
+			}
+			if len(n.keys) != 1 {
+				t.Errorf("a key was left that nobody has: %v", n.keys)
+			}
+			keep := s.env.keep
+			if name == "not kept" {
+				keep = filepath.Join(filepath.Dir(keep)+".was", filepath.Base(keep))
+			}
+			if after, err := os.ReadFile(keep); err != nil || !bytes.Equal(before, after) {
+				t.Errorf("kept %q, %v; was %q", after, err, before)
+			}
+		})
+	}
+}
+
+// The key from before is ended when the new one is in its place, and not sooner.
+func TestTheKeyBeforeIsEndedOnceTheNewOneIsKept(t *testing.T) {
+	n, s := newNas(t), newShell(t)
+	s.signIn(n, "rt_good")
+	ended := false
+	n.refuse = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodDelete {
+			ended = true
+			if v, err := s.env.remembered(); err != nil || v.Token != "rt_new" || r.Header.Get("Authorization") != "Bearer rt_good" {
+				t.Errorf("ended %q with %+v kept, %v", r.Header.Get("Authorization"), v, err)
+			}
+		}
+		return false
+	}
+	s.must("login")
+	if !ended || n.keys["rt_good"] || !n.keys["rt_new"] {
+		t.Errorf("asked to: %v; keys %v", ended, n.keys)
+	}
+}
+
+// One that cannot be ended is named, for whoever has to do it, and the sign-in is
+// one all the same. One that had ended already is nothing to be told about.
+func TestAKeyThatCannotBeEndedIsNamed(t *testing.T) {
+	for status, told := range map[int]bool{http.StatusServiceUnavailable: true, http.StatusUnauthorized: false} {
+		n, s := newNas(t), newShell(t)
+		s.signIn(n, "rt_good")
+		n.refuse = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(status)
+				return true
+			}
+			return false
+		}
+		s.must("login")
+		if got := strings.Contains(s.err.String(), "이전 토큰 x "); got != told {
+			t.Errorf("%d: named it: %v; said %q", status, got, s.err.String())
+		}
+		if v, err := s.env.remembered(); err != nil || v.Token != "rt_new" {
+			t.Errorf("%d: kept %+v, %v", status, v, err)
+		}
+		s.must("whoami")
+	}
+}
+
+// The key before is still good when the next is approved, so they cannot have one
+// name: not the machine's, and not one that was asked for twice.
+func TestOneSignInAfterAnotherDoesNotWantItsName(t *testing.T) {
+	for _, args := range [][]string{{"login"}, {"login", "-name", "build-server"}} {
+		n, s := newNas(t), newShell(t)
+		s.vars["DARAK_SERVER"] = n.URL
+		for range 3 {
+			s.must(args...)
+		}
+		if !n.keys["rt_new3"] || n.keys["rt_new2"] || n.keys["rt_new"] {
+			t.Errorf("%v: keys %v", args, n.keys)
+		}
 	}
 }
 
@@ -456,6 +604,15 @@ func TestNamesForAKey(t *testing.T) {
 	for in, want := range map[string]string{"laptop": "laptop", "DESKTOP-4F2": "desktop-4f2", "한글": "cli", "2nd": "cli-2nd", "": "cli", strings.Repeat("ab-", 40): "ab-ab-ab-ab-ab-ab-ab-ab-ab-ab-ab-ab-ab-a"} {
 		if got := nameOf(in); got != want {
 			t.Errorf("%q = %q; want %q", in, got, want)
+		}
+		// What a key is called is that and a little more, and still what both the
+		// service (payday's slug) and the web page (token.Name, token.MaxName) take.
+		got := freshName(in, "")
+		if !strings.HasPrefix(got, want+"-") || len(got) > 48 || !regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`).MatchString(got) {
+			t.Errorf("%q is called %q", in, got)
+		}
+		if again := freshName(in, got); again == got {
+			t.Errorf("%q is called %q twice", in, got)
 		}
 	}
 }

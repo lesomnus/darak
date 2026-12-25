@@ -249,6 +249,10 @@ reasonable because losing work is always undoable: the replaced version is in th
 trash, and so is anything deleted. That guarantee covers the web path only —
 SMB writes in place, and the people who mount it are the ones who chose to.
 
+A `PUT` may carry `If-Match` to say which version it means to replace, and is
+answered 412 if the file is another one by now. The web editor does, and asks
+before it overwrites; a request without the header is last-write-wins as ever.
+
 ## Share links
 
 A link is a capability: the URL grants a fetch of one file until it expires or is

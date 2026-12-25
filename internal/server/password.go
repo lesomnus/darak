@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/lesomnus/darak/internal/auth"
 )
@@ -22,6 +24,10 @@ import (
 // leaks would otherwise be enough to take the account away from the person who
 // owns it. Proving knowledge of the current password is what makes the change
 // an act of the account holder rather than of whoever has the cookie.
+//
+// Which makes this a second place to guess at it, for exactly that somebody. So a
+// guess here is a guess on signing in: the same count, for the account and the
+// address it comes from, and the same few looked at at once (guessPassword).
 func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Passwords == nil {
 		http.NotFound(w, r)
@@ -48,19 +54,27 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ok, err := s.cfg.Auth.Authenticate(r.Context(), user, body.Current)
-	if err != nil {
-		// The store could not be asked. Reporting that as a wrong password would
-		// send somebody hunting for a password they have not forgotten.
-		writeError(w, http.StatusServiceUnavailable, "지금 비밀번호를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
+	key := attemptKey(user, s.clientAddr(r))
+	if wait := s.signins.wait(key); wait > 0 {
+		passwordMustWait(w, wait)
 		return
 	}
-	if !ok {
+	ok, wait, err := s.guessPassword(r.Context(), key, user, body.Current)
+	switch {
+	case err != nil:
+		// The store could not be asked. Reporting that as a wrong password would
+		// send somebody hunting for a password they have not forgotten.
+		passwordError(w, http.StatusServiceUnavailable, "password-unchecked", "지금 비밀번호를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
+		return
+	case wait > 0:
+		passwordMustWait(w, wait)
+		return
+	case !ok:
 		// Deliberately the same shape as a failed login. A disabled account also
 		// lands here, because ntlm_auth refuses it — which is correct: somebody
 		// who may not sign in may not set a new password either.
 		slog.Warn("password change refused: current password did not verify", "user", user)
-		writeError(w, http.StatusUnauthorized, "지금 쓰는 비밀번호가 맞지 않습니다.")
+		passwordError(w, http.StatusUnauthorized, "wrong-password", "지금 쓰는 비밀번호가 맞지 않습니다.")
 		return
 	}
 
@@ -70,7 +84,7 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		slog.Error("could not change a password", "user", user, "err", err)
-		writeError(w, http.StatusServiceUnavailable, "비밀번호를 바꾸지 못했습니다. 관리자에게 알려주세요.")
+		passwordError(w, http.StatusServiceUnavailable, "password-not-changed", "비밀번호를 바꾸지 못했습니다. 관리자에게 알려주세요.")
 		return
 	}
 
@@ -99,6 +113,21 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"sessions_closed": closeErr == nil})
 }
 
+// passwordError answers about a password where the status would be taken for
+// something else. Without a code the page puts its own words to a status, and to
+// a 401 or a 503 they are about the session: that nobody is signed in, or that
+// nobody can tell. With one it shows this sentence.
+func passwordError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg, "code": code})
+}
+
+// passwordMustWait answers a change that came too early. Not in the words of a
+// sign-in, which is not what somebody at this form was doing, and they may have
+// got none wrong here: a failure to sign in counts too.
+func passwordMustWait(w http.ResponseWriter, wait time.Duration) {
+	mustWait(w, wait, "비밀번호를 여러 번 틀렸습니다.")
+}
+
 // handleMyInitialPassword shows the CALLER their own seed-derived initial
 // password — but only while it is still the initial one.
 //
@@ -119,15 +148,24 @@ func (s *Server) handleMyInitialPassword(w http.ResponseWriter, r *http.Request)
 		http.NotFound(w, r)
 		return
 	}
+	// Before it is worked out, which starts processes as checking it does.
+	done, ok := turn(r.Context(), s.reveals)
+	if !ok {
+		return
+	}
+	defer done()
+
 	user := userOf(r)
 	password, err := s.cfg.Admin.InitialPassword(r.Context(), user)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "초기 비밀번호를 계산할 수 없습니다: "+err.Error())
+		initialUnknown(r.Context(), user, err)
+		passwordError(w, http.StatusServiceUnavailable, "initial-password-unknown", "초기 비밀번호를 계산할 수 없습니다. 관리자에게 알려주세요.")
 		return
 	}
-	ok, err := s.cfg.Auth.Authenticate(r.Context(), user, password)
+	ok, err = s.cfg.Auth.Authenticate(r.Context(), user, password)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "지금 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
+		passwordUnchecked(r.Context(), user, err)
+		passwordError(w, http.StatusServiceUnavailable, "password-unchecked", "지금 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
 		return
 	}
 	// Disclosure of a credential — logged, like the admin reveal, since it hands
@@ -140,6 +178,17 @@ func (s *Server) handleMyInitialPassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"still_initial": true, "password": password})
+}
+
+// initialUnknown says in the log why an initial password could not be worked out.
+// The answer does not: what a failed usersync wrote names files on this machine,
+// and whoever asked can do nothing about any of them. The error has the command
+// and what it wrote to stderr, and not its output, which is where the password
+// would be (run.Exec).
+func initialUnknown(ctx context.Context, user string, err error) {
+	if !left(ctx, err) {
+		slog.Error("an initial password could not be worked out", "user", user, "err", err)
+	}
 }
 
 // passwordRuleText turns a rule into something worth reading.

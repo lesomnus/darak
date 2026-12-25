@@ -292,9 +292,13 @@ func (s *Store) Tail(done <-chan struct{}, logPath, root string, onErr func(erro
 }
 
 // follow is Tail without its clock.
+//
+// What it learns of the log's format is the follower's, across every file that
+// takes the name.
 func (s *Store) follow(logPath, root string, onErr func(error)) *follower {
+	var log framing
 	return &follower{path: logPath, line: func(line string) {
-		payload, ok := ExtractPayload(line)
+		payload, ok := log.payload(line)
 		if !ok {
 			return
 		}

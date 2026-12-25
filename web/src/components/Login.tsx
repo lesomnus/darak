@@ -1,13 +1,17 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { api } from '../api'
 import type { Branding, Me, SSONotice } from '../types'
+import { signInFailure } from '../lib/session'
 
 export function Login({
   brand,
+  failure,
   onSignedIn,
   onCancel,
 }: {
   brand: Branding
+  /** What went wrong on the way here: a sign-out that did not take. */
+  failure?: string
   onSignedIn: (me: Me) => void
   /** When set, the page offers a way back — for an anonymous visitor who opened
    *  it from the public folders and decided not to sign in after all. */
@@ -52,7 +56,7 @@ export function Login({
         await api.login(String(form.get('user') ?? ''), String(form.get('password') ?? '')),
       )
     } catch (e) {
-      setError(e instanceof Error ? e.message : '로그인하지 못했습니다.')
+      setError(signInFailure(e))
     } finally {
       setBusy(false)
     }
@@ -75,6 +79,12 @@ export function Login({
         )}
         <h1>{brand.name}</h1>
         <p className="muted">회사 계정으로 로그인하세요.</p>
+
+        {failure && (
+          <p className="error" role="alert">
+            {failure}
+          </p>
+        )}
 
         {/* What the sign-on attempt ended in. Having no account here is not an
             error — the person did nothing wrong and there is something they can

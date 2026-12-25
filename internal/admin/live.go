@@ -202,6 +202,11 @@ func listOf(g DeclaredGroup, f live.Field) []string {
 // every pod and closes its SMB sessions. The caller closes its web sessions and
 // helper — this records the decision, and the rest of darak acts on it too.
 // Administrators only.
+//
+// An account may be suspended already: asking again is how the caller tries once
+// more to close its sessions. When it was stopped, and by whom, stays as it was,
+// and so does why unless another reason is given. If none of it changes nothing
+// is written, and the generation is the one there is.
 func (a *Admin) Suspend(ctx context.Context, actor, user, reason string) (uint64, error) {
 	if err := a.mayEditLive(ctx, actor); err != nil {
 		return 0, err
@@ -219,7 +224,15 @@ func (a *Admin) Suspend(ctx context.Context, actor, user, reason string) (uint64
 		return d.liveGeneration(), nil
 	}
 	gen, err := a.cfg.Live.Update(func(o *live.Overlay) (bool, error) {
-		o.Suspend(live.User{Name: user, By: actor, At: a.now(), Reason: strings.TrimSpace(reason)})
+		u := live.User{Name: user, By: actor, At: a.now(), Reason: strings.TrimSpace(reason)}
+		if i := slices.IndexFunc(o.Users, func(x live.User) bool { return x.Name == user }); i >= 0 {
+			was := o.Users[i]
+			if u.Reason == "" || u.Reason == was.Reason {
+				return false, nil
+			}
+			u.By, u.At = was.By, was.At
+		}
+		o.Suspend(u)
 		return true, nil
 	})
 	a.forgetDeclaration()

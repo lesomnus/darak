@@ -88,6 +88,11 @@ func (s *Server) admit(need access, unknown string, next http.HandlerFunc) func(
 		switch {
 		case err == nil:
 		case errors.Is(err, token.ErrRefused):
+			// Whoever sent it is told one thing whatever the reason. Which it was is
+			// for an operator, and at a level that has to be asked for: anybody can
+			// send what is no key, as often as they like. The error says why and has
+			// nothing of the key in it (see sso.whyNot).
+			slog.Debug("a key was refused", "err", err)
 			w.Header().Set("WWW-Authenticate", unknown)
 			writeError(w, http.StatusUnauthorized, "this key does not work: it was never one, has ended, or is for something else")
 			return

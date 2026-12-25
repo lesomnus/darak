@@ -178,3 +178,172 @@ func TestLedgerKeepsTheFailureOfAReadThatTimedOut(t *testing.T) {
 		t.Errorf("ran %d times once the failure was old; want it tried again", r.calls)
 	}
 }
+
+// ledgerHeld is a roster command that does not answer until it is told how.
+type ledgerHeld struct {
+	begun  chan struct{}
+	answer chan error
+}
+
+func (r *ledgerHeld) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	r.begun <- struct{}{}
+	select {
+	case err := <-r.answer:
+		return ledgerRoster, err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// newHeldLedger returns a Ledger whose reads are held, and what tells that a
+// caller is about to wait for one of them.
+func newHeldLedger() (*Ledger, *ledgerHeld, chan struct{}) {
+	r := &ledgerHeld{begun: make(chan struct{}, 16), answer: make(chan error, 16)}
+	l := NewLedger(r, "")
+	waiting := make(chan struct{}, 16)
+	l.waiting = func() { waiting <- struct{}{} }
+	return l, r, waiting
+}
+
+type ledgerAnswer struct {
+	subject string
+	err     error
+}
+
+func askLedger(ctx context.Context, l *Ledger) <-chan ledgerAnswer {
+	c := make(chan ledgerAnswer, 1)
+	go func() {
+		s, err := l.Subject(ctx, "alice")
+		c <- ledgerAnswer{s, err}
+	}()
+	return c
+}
+
+// ledgerWithin receives from c. The limit, well under the read's own, is only
+// there so that a caller that is stuck fails the test.
+func ledgerWithin[T any](t *testing.T, c <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-c:
+		return v
+	case <-time.After(ledgerTimeout / 2):
+		t.Fatalf("timed out: %s", what)
+		panic("unreachable")
+	}
+}
+
+// Whoever waits for a read that somebody else is making can go when their client
+// has. The read is not theirs: it goes on, and its answer is there for the next.
+func TestLedgerWaiterLeavesWhenItsRequestEnds(t *testing.T) {
+	l, r, waiting := newHeldLedger()
+	first := askLedger(t.Context(), l)
+	ledgerWithin(t, r.begun, "the roster is not being read")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	second := askLedger(ctx, l)
+	ledgerWithin(t, waiting, "the second caller does not wait for the read")
+	cancel()
+	if got := ledgerWithin(t, second, "a caller whose request is over still waits"); !errors.Is(got.err, context.Canceled) {
+		t.Errorf("a caller whose request is over: %q, %v; want %v", got.subject, got.err, context.Canceled)
+	}
+
+	r.answer <- nil
+	if got := ledgerWithin(t, first, "the read does not end"); got.err != nil || got.subject != "s-alice" {
+		t.Errorf("the caller that reads: %q, %v; want s-alice", got.subject, got.err)
+	}
+	if got := ledgerWithin(t, askLedger(t.Context(), l), "the answer was not kept"); got.err != nil || got.subject != "s-alice" {
+		t.Errorf("the next caller: %q, %v; want s-alice", got.subject, got.err)
+	}
+	if n := len(r.begun); n != 0 {
+		t.Errorf("read the roster %d more times; want the first read kept", n)
+	}
+}
+
+// However long the read took, and however it ended, it is the answer for all who
+// waited: one that is already too old to be reused is no reason for each of them
+// to make another.
+func TestLedgerCallersDuringAReadShareIt(t *testing.T) {
+	broken := errors.New("roster does not load")
+	for name, end := range map[string]error{"that succeeds": nil, "that fails": broken} {
+		t.Run(name, func(t *testing.T) {
+			l, r, waiting := newHeldLedger()
+			clock := make(chan time.Time, 1)
+			clock <- time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+			l.now = func() time.Time {
+				now := <-clock
+				clock <- now
+				return now
+			}
+
+			callers := []<-chan ledgerAnswer{askLedger(t.Context(), l)}
+			ledgerWithin(t, r.begun, "the roster is not being read")
+			for range 5 {
+				callers = append(callers, askLedger(t.Context(), l))
+				ledgerWithin(t, waiting, "a caller does not wait for the read")
+			}
+			clock <- (<-clock).Add(ledgerTTL + time.Second)
+			r.answer <- end
+			for _, c := range callers {
+				got := ledgerWithin(t, c, "a caller got no answer from the read it waited for")
+				if !errors.Is(got.err, end) || (end == nil && got.subject != "s-alice") {
+					t.Errorf("got %q, %v; want s-alice or %v", got.subject, got.err, end)
+				}
+			}
+			if n := len(r.begun); n != 0 {
+				t.Errorf("read the roster %d more times for callers that waited for the first", n)
+			}
+		})
+	}
+}
+
+// The last good answer stands in for a roster that cannot be read. While it is
+// being read that is not known yet, so a caller waits, and gets the new one.
+func TestLedgerCallerDuringAReadWaitsForTheNewAnswer(t *testing.T) {
+	l, r, waiting := newHeldLedger()
+	l.subjects, l.at = map[string]string{"alice": "s-before"}, time.Now().Add(-ledgerTTL)
+	first := askLedger(t.Context(), l)
+	ledgerWithin(t, r.begun, "the roster is not being read")
+	second := askLedger(t.Context(), l)
+	ledgerWithin(t, waiting, "a caller with an old answer does not wait for the read")
+	r.answer <- nil
+	for _, c := range []<-chan ledgerAnswer{first, second} {
+		if got := ledgerWithin(t, c, "the read does not end"); got.err != nil || got.subject != "s-alice" {
+			t.Errorf("got %q, %v; want s-alice", got.subject, got.err)
+		}
+	}
+}
+
+// A read that a panic broke off is over like any other, for those who wait and
+// for the next. net/http recovers a handler's panic, so the server goes on.
+func TestLedgerReadThatPanicsIsOver(t *testing.T) {
+	l, _, waiting := newHeldLedger()
+	begun, proceed := make(chan struct{}), make(chan struct{})
+	l.runner = ledgerPanics{begun, proceed}
+	recovered := make(chan any, 1)
+	go func() {
+		defer func() { recovered <- recover() }()
+		_, _ = l.Subjects(t.Context())
+	}()
+	ledgerWithin(t, begun, "the roster is not being read")
+	second := askLedger(t.Context(), l)
+	ledgerWithin(t, waiting, "the second caller does not wait for the read")
+	close(proceed)
+	if ledgerWithin(t, recovered, "the read does not end") == nil {
+		t.Error("the panic was swallowed")
+	}
+	if got := ledgerWithin(t, second, "a caller waits for a read that nobody makes"); got.err == nil {
+		t.Errorf("a read that was broken off answered %q", got.subject)
+	}
+	l.runner = &ledgerRunner{}
+	if got := ledgerWithin(t, askLedger(t.Context(), l), "the next caller waits for a read that nobody makes"); got.err != nil {
+		t.Errorf("the next caller: %v", got.err)
+	}
+}
+
+type ledgerPanics struct{ begun, proceed chan struct{} }
+
+func (r ledgerPanics) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	r.begun <- struct{}{}
+	<-r.proceed
+	panic("boom")
+}

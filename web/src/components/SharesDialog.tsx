@@ -42,7 +42,11 @@ export function SharesDialog({ onClose }: { onClose: () => void }) {
   return (
     <dialog ref={ref} onClose={onClose} onCancel={onClose}>
       <h2>내가 만든 공유 링크</h2>
-      {error && <p className="error">{error}</p>}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
 
       {links === null && <p className="muted">불러오는 중…</p>}
       {links !== null && links.length === 0 && <p className="muted">만든 링크가 없습니다.</p>}

@@ -246,3 +246,134 @@ func TestALogThatAppearsLaterIsReadFromItsStart(t *testing.T) {
 	g.l.poll()
 	g.want("alice teams/team-a/first")
 }
+
+// What smbd 4.22 wrote, verbatim, for a deletion over SMB of a file whose path a
+// member of the team had made on the web: a folder named "note", a newline and
+// the beginning of a payload, with folders in it named for the rest. Nothing is
+// escaped. smbd indents what follows a newline as it does the first line, and
+// bob, who is named there, was not connected.
+const forgedDeletion = `[2026/12/25 12:13:46.662585,  1] source3/modules/vfs_full_audit.c:637(do_log)
+  alice|127.0.0.1|team-a|create_file|ok|0x10000|file|open|/srv/data/teams/team-a/before/note
+  bob|10.0.0.9|team-a|unlinkat|ok|/srv/data/teams/team-a/secret-before
+[2026/12/25 12:13:46.663123,  1] source3/modules/vfs_full_audit.c:637(do_log)
+  alice|127.0.0.1|team-a|unlinkat|ok|/srv/data/teams/team-a/before/note
+  bob|10.0.0.9|team-a|unlinkat|ok|/srv/data/teams/team-a/secret-before
+`
+
+// And for one whose name has smbd's header in it as well, before the payload. It
+// is told from a header by the two spaces: smbd's own are at the margin, and
+// nothing in a message can be.
+const forgedHeader = `[2026/12/25 12:15:12.838942,  1] source3/modules/vfs_full_audit.c:637(do_log)
+  alice|127.0.0.1|team-a|unlinkat|ok|/srv/data/teams/team-a/hbefore/hdr
+  [2026/12/25 12:00:00.000000,  1] source3/modules/vfs_full_audit.c:637(do_log)
+  bob|10.0.0.9|team-a|unlinkat|ok|/srv/data/teams/team-a/headed-hbefore
+`
+
+// A rename of the first of those, and of a file named "two", a newline and
+// "lines.txt".
+const forgedRenames = `[2026/12/25 12:13:46.828331,  1] source3/modules/vfs_full_audit.c:637(do_log)
+  alice|127.0.0.1|team-a|renameat|ok|/srv/data/teams/team-a/before/note
+  bob|10.0.0.9|team-a|unlinkat|ok||/srv/data/teams/team-a/before/moved-dir
+[2026/12/25 12:13:47.155323,  1] source3/modules/vfs_full_audit.c:637(do_log)
+  alice|127.0.0.1|team-a|renameat|ok|/srv/data/teams/team-a/before/two
+  lines.txt|/srv/data/teams/team-a/before/r-2.txt
+`
+
+// The tail of a name with a newline in it is a line of its own, and can say
+// anything. It is not an event, and what was really done is, with as much of the
+// name as is on its line.
+func TestANameCannotMakeAnEvent(t *testing.T) {
+	g := newSMBLog(t)
+	g.write(forgedDeletion + forgedHeader + forgedRenames)
+	g.l.poll()
+	g.want(
+		"alice teams/team-a/before/note", "alice teams/team-a/hbefore/hdr",
+		"alice teams/team-a/before/note", "alice teams/team-a/before/two",
+	)
+}
+
+// Nor from the first line of a log nobody has read before, which is where it is
+// learned that this one has headers.
+func TestANameCannotMakeTheFirstEvent(t *testing.T) {
+	g := unopenedSMBLog(t)
+	g.l.poll()
+	g.write(forgedHeader)
+	g.l.poll()
+	g.want("alice teams/team-a/hbefore/hdr")
+}
+
+// Whatever else smbd has to say is under a header of its own.
+func TestAnotherMessageOfSmbdsIsNotAnEvent(t *testing.T) {
+	g := newSMBLog(t)
+	g.write(deletion("alice", "one") +
+		"[2026/12/25 12:12:46.236985,  1] source3/profile/profile.c:49(set_profile_level)\n" +
+		"  bob|10.0.0.9|team-a|unlinkat|ok|/srv/data/teams/team-a/secret\n")
+	g.l.poll()
+	g.want("alice teams/team-a/one")
+}
+
+// A line is looked at when it has ended, and by then the one before it may have
+// been read ticks ago. That a header was the last of them is remembered, and so
+// is that one was not.
+func TestAForgedLineReadInPiecesIsNotAnEvent(t *testing.T) {
+	log := forgedDeletion + forgedHeader + deletion("alice", "after")
+	for _, size := range []int{1, 7, 64, 200} {
+		g := newSMBLog(t)
+		for rest := log; rest != ""; {
+			n := min(size, len(rest))
+			g.write(rest[:n])
+			g.l.poll()
+			rest = rest[n:]
+		}
+		g.want("alice teams/team-a/before/note", "alice teams/team-a/hbefore/hdr", "alice teams/team-a/after")
+	}
+}
+
+// The file that takes a log's place is the same smbd's, so what was learned of
+// the old one holds for it from its first line, wherever between two lines smbd
+// changed over.
+func TestARotationDoesNotLetAForgedLineIn(t *testing.T) {
+	lines := bytes.SplitAfter([]byte(forgedDeletion), []byte("\n"))
+	for cut := range lines {
+		g := newSMBLog(t)
+		g.write(deletion("alice", "one"))
+		g.l.poll()
+		g.write(string(bytes.Join(lines[:cut], nil)))
+		g.rotate()
+		g.write(string(bytes.Join(lines[cut:], nil)))
+		g.l.poll()
+		g.want("alice teams/team-a/one", "alice teams/team-a/before/note")
+	}
+	// And for a file emptied where it is.
+	g := newSMBLog(t)
+	g.write(deletion("alice", "one"))
+	g.l.poll()
+	if err := os.Truncate(g.path, 0); err != nil {
+		t.Fatal(err)
+	}
+	g.write("  bob|10.0.0.9|team-a|unlinkat|ok|/srv/data/teams/team-a/secret\n")
+	g.l.poll()
+	g.want("alice teams/team-a/one")
+}
+
+// A log that has never shown a header is of a format that has none, and its
+// lines are events as they stand.
+func TestALogWithoutHeadersIsReadAsItIs(t *testing.T) {
+	g := newSMBLog(t)
+	g.write("alice|127.0.0.1|team-a|unlinkat|ok|/srv/data/teams/team-a/a\n" +
+		"[2026/12/25 12:12:46.236985,  1] source3/profile/profile.c:49(set_profile_level)\n" +
+		"bob|127.0.0.1|team-a|unlinkat|ok|/srv/data/teams/team-a/b\n")
+	g.l.poll()
+	g.want("alice teams/team-a/a", "bob teams/team-a/b")
+}
+
+// The name of smbd's own source file is one a file can have too, and hides
+// nothing. Verbatim, as the rest.
+func TestAFileNamedLikeSmbdsSourceIsOnRecord(t *testing.T) {
+	g := newSMBLog(t)
+	g.write(`[2026/12/25 12:13:47.325752,  1] source3/modules/vfs_full_audit.c:637(do_log)
+  alice|127.0.0.1|team-a|unlinkat|ok|/srv/data/teams/team-a/before/vfs_full_audit.c
+`)
+	g.l.poll()
+	g.want("alice teams/team-a/before/vfs_full_audit.c")
+}

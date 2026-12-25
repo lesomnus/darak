@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, filesUrl } from '../api'
 import { useDialogs } from '../lib/dialogs'
+import { conflictQuestion } from '../lib/saving'
+import { useNotice } from '../lib/useNotice'
+import type { Unsaved } from '../lib/unsaved'
+import { useUnsaved } from '../lib/useUnsaved'
 import { fetchBytes, resolveTheme } from '../preview/bytes'
 import { renderersFor, toPreviewFile, type Cleanup, type Renderer } from '../preview/registry'
 import type { Entry } from '../types'
-import { iconFor } from '../lib/format'
+import { baseName, iconFor } from '../lib/format'
 import { Icon } from './Icon'
 
 /**
@@ -23,7 +27,7 @@ import { Icon } from './Icon'
  */
 export function Workspace({
   root,
-  onError,
+  onError: onPageError,
   onClose,
 }: {
   /** The directory this workspace is rooted at, e.g. "teams/design". */
@@ -31,13 +35,14 @@ export function Workspace({
   onError: (message: string) => void
   onClose: () => void
 }) {
-  const dialogs = useDialogs()
+  const [notice, onError] = useNotice(onPageError)
   const [tabs, setTabs] = useState<Tab[]>([])
   const [active, setActive] = useState<string | null>(null)
   // path -> whether that tab has unsaved changes. Kept here, not in the tab
   // list, so a FilePane can report its own dirtiness up without the parent
-  // re-mounting it.
+  // re-mounting it. For drawing only: leaving goes by what the editors answer.
   const [dirty, setDirty] = useState<Record<string, boolean>>({})
+  const { unsaved, mayLeave } = useUnsaved()
 
   const open = useCallback((path: string, entry: Entry) => {
     setTabs((cur) => (cur.some((t) => t.path === path) ? cur : [...cur, { path, entry }]))
@@ -50,16 +55,7 @@ export function Workspace({
 
   const close = useCallback(
     async (path: string) => {
-      if (
-        dirty[path] &&
-        !(await dialogs.confirm({
-          title: '이 탭을 닫을까요?',
-          message: '저장하지 않은 변경이 사라집니다.',
-          danger: true,
-          confirmLabel: '닫기',
-        }))
-      )
-        return
+      if (!(await mayLeave(path))) return
       setTabs((cur) => {
         const next = cur.filter((t) => t.path !== path)
         // Closing the active tab moves focus to its neighbour, not to nothing.
@@ -71,28 +67,18 @@ export function Workspace({
         return rest
       })
     },
-    [dirty, dialogs],
+    [mayLeave],
   )
 
-  const anyDirty = Object.values(dirty).some(Boolean)
   const requestClose = useCallback(async () => {
-    if (
-      anyDirty &&
-      !(await dialogs.confirm({
-        title: '편집기를 닫을까요?',
-        message: '저장하지 않은 변경이 있는 탭이 있습니다.',
-        danger: true,
-        confirmLabel: '닫기',
-      }))
-    )
-      return
-    onClose()
-  }, [anyDirty, dialogs, onClose])
+    if (await mayLeave()) onClose()
+  }, [mayLeave, onClose])
 
   // Escape closes the workspace (with the dirty guard), matching the modal.
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
+      // With a dialog open Escape is an answer to it, and only that.
+      if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
         e.preventDefault()
         void requestClose()
       }
@@ -113,6 +99,12 @@ export function Workspace({
         </button>
       </header>
 
+      {notice && (
+        <p className="error bar" role="alert">
+          {notice}
+        </p>
+      )}
+
       <div className="ws-body">
         <aside className="ws-tree" aria-label="파일 트리">
           <Tree root={root} depth={0} onOpen={open} onError={onError} activePath={active} />
@@ -131,9 +123,14 @@ export function Workspace({
                     role="tab"
                     aria-selected={t.path === active}
                   >
-                    <button type="button" className="ws-tab-name" onClick={() => setActive(t.path)}>
+                    <button
+                      type="button"
+                      className="ws-tab-name"
+                      title={baseName(t.path)}
+                      onClick={() => setActive(t.path)}
+                    >
                       {dirty[t.path] && <span className="ws-dot" aria-label="저장 안 됨">●</span>}
-                      {baseName(t.path)}
+                      <span className="ws-tab-label">{baseName(t.path)}</span>
                     </button>
                     <button
                       type="button"
@@ -156,6 +153,7 @@ export function Workspace({
                     path={t.path}
                     entry={t.entry}
                     onError={onError}
+                    unsaved={unsaved}
                     onDirty={(d) => setPaneDirty(t.path, d)}
                   />
                 </div>
@@ -171,11 +169,6 @@ export function Workspace({
 interface Tab {
   path: string
   entry: Entry
-}
-
-function baseName(path: string): string {
-  const i = path.lastIndexOf('/')
-  return i < 0 ? path : path.slice(i + 1)
 }
 
 /**
@@ -302,13 +295,16 @@ function FilePane({
   path,
   entry,
   onError,
+  unsaved,
   onDirty,
 }: {
   path: string
   entry: Entry
   onError: (message: string) => void
+  unsaved: Unsaved
   onDirty: (dirty: boolean) => void
 }) {
+  const dialogs = useDialogs()
   const hostRef = useRef<HTMLDivElement>(null)
   const [loading, setLoading] = useState(true)
   const [saver, setSaver] = useState<(() => Promise<void>) | null>(null)
@@ -350,7 +346,10 @@ function FilePane({
           fetchBytes: (max) => fetchBytes(path, max),
           onError,
           setSaver: (fn) => !cancelled && setSaver(() => fn),
-          setDirty: (d) => !cancelled && setDirty(d),
+          setDiffers: (differs) => !cancelled && unsaved.watch(path, differs),
+          onEdited: () => !cancelled && setDirty(unsaved.changed(path)),
+          askConflict: async (openable) =>
+            (await dialogs.choose(conflictQuestion(entry.name, openable))) ?? 'cancel',
         }),
       )
       .then((c) => {
@@ -369,6 +368,7 @@ function FilePane({
 
     return () => {
       cancelled = true
+      unsaved.watch(path, null)
       cleanup?.()
       host.replaceChildren()
     }
@@ -399,7 +399,9 @@ function FilePane({
             {saving ? '저장 중…' : '저장'}
           </button>
         )}
-        <a className="button ghost" href={filesUrl(path)}>
+        {/* A plain link is a way off the page until the answer turns out to be a
+            file, and would be asked about as one. */}
+        <a className="button ghost" href={filesUrl(path)} download={entry.name}>
           다운로드
         </a>
       </div>

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -14,10 +15,13 @@ type fakeRunner struct {
 
 	out string
 	err error
+
+	bounded bool // whether it was given a time to be done by
 }
 
-func (f *fakeRunner) Run(_ context.Context, stdin, name string, args ...string) (string, error) {
+func (f *fakeRunner) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
 	f.stdin, f.name, f.args = stdin, name, args
+	_, f.bounded = ctx.Deadline()
 	return f.out, f.err
 }
 
@@ -30,8 +34,10 @@ func TestAuthenticate(t *testing.T) {
 	}{
 		"accepted":              {out: "OK\n", want: true},
 		"accepted with message": {out: "OK user=alice\n", want: true},
-		"rejected":              {out: "ERR\n", want: false},
-		"rejected with message": {out: "ERR Wrong password\n", want: false},
+		// A no without a reason is what an outage looks like; see
+		// TestWhatNtlmAuthSays for the ones that have one.
+		"rejected":              {out: "ERR\n", wantErr: true},
+		"rejected with message": {out: "ERR Wrong password\n", wantErr: true},
 		// A helper that cannot run is not a wrong password. Reporting it as one
 		// would make every user look like they had forgotten theirs at once, and
 		// send whoever is debugging it to the wrong place.
@@ -71,6 +77,82 @@ func TestAuthenticate(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// What ntlm_auth of Samba 4.22.11 (Debian trixie) wrote, asked as NTLM asks it and
+// copied as it came but for the lines about reading smb.conf, of which one case
+// keeps its four. It exited with 0 every time it answered at all.
+const (
+	saidRight  = ":  (0x0)\nOK\n"
+	saidWrong  = "NT_STATUS_WRONG_PASSWORD: When trying to update a password, this return status indicates that the value provided as the current password is not correct. (0xc000006a)\nERR\n"
+	saidNobody = "NT_STATUS_NO_SUCH_USER: The specified account does not exist. (0xc0000064)\nERR\n"
+	saidOff    = "NT_STATUS_ACCOUNT_DISABLED: The referenced account is currently disabled and cannot be logged on to. (0xc0000072)\nERR\n"
+	saidLocked = "NT_STATUS_ACCOUNT_LOCKED_OUT: The user account has been automatically locked because too many invalid logon attempts or password change attempts have been requested. (0xc0000234)\nERR\n"
+	saidEnded  = "NT_STATUS_ACCOUNT_EXPIRED: The user account has expired. (0xc0000193)\nERR\n"
+	saidOld    = "NT_STATUS_PASSWORD_EXPIRED: The user account password has expired. (0xc0000071)\nERR\n"
+	saidChange = "NT_STATUS_PASSWORD_MUST_CHANGE: The user password must be changed before logging on the first time. (0xc0000224)\nERR\n"
+	// Not recorded, unlike the rest: it is a domain controller's, and is written
+	// here from Samba's own table of statuses.
+	saidEither = "NT_STATUS_LOGON_FAILURE: The attempted logon is invalid. This is either due to a bad username or authentication information. (0xc000006d)\nERR\n"
+	// The same for a right password and a wrong one, with winbindd killed and in
+	// the moment before one that was just started listens.
+	saidGone = "could not obtain winbind domain name!\nReading winbind reply failed! (0x01)\n:  (0x0)\nERR\n"
+
+	readingConf = "lp_load_ex: refreshing parameters\nInitialising global parameters\nProcessing section \"[global]\"\nadded interface eth0 ip=172.16.0.5 bcast=172.16.0.255 netmask=255.255.255.0\n"
+)
+
+// Only an answer about the person is a wrong password. That nobody could be asked
+// is not, though ntlm_auth says ERR to that as well.
+func TestWhatNtlmAuthSays(t *testing.T) {
+	for name, tt := range map[string]struct {
+		out     string
+		err     error
+		want    bool
+		wantErr bool
+	}{
+		"a right password":                  {out: saidRight, want: true},
+		"a wrong password":                  {out: saidWrong},
+		"after what it says of smb.conf":    {out: readingConf + saidWrong},
+		"a name with no account":            {out: saidNobody},
+		"either, by a domain controller":    {out: saidEither},
+		"a disabled account":                {out: saidOff},
+		"a locked account":                  {out: saidLocked},
+		"an account past its end":           {out: saidEnded},
+		"a password past its end":           {out: saidOld},
+		"a password that is to be changed":  {out: saidChange},
+		"winbindd killed, or not ready yet": {out: saidGone, wantErr: true},
+		// It says nothing at all, and is ended.
+		"winbindd stopped": {err: errors.New("signal: killed"), wantErr: true},
+
+		// Not seen, and so not known to be about the person.
+		"a status that is not known": {out: "NT_STATUS_NO_LOGON_SERVERS: No logon servers are currently available to service the logon request. (0xc000005e)\nERR\n", wantErr: true},
+		"a known one, in prose":      {out: "could not tell NT_STATUS_WRONG_PASSWORD: from the rest (0xc000006a)\nERR\n", wantErr: true},
+		"a reason and no verdict":    {out: "NT_STATUS_WRONG_PASSWORD: Wrong. (0xc000006a)\n", wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &fakeRunner{out: tt.out, err: tt.err}
+			got, err := NTLM{Runner: r}.Authenticate(context.Background(), "alice", "hunter2")
+			if got != tt.want || (err != nil) != tt.wantErr || (err != nil && !errors.Is(err, ErrUnavailable)) {
+				t.Errorf("= %v, %v; want %v, an error: %v", got, err, tt.want, tt.wantErr)
+			}
+			if !r.bounded {
+				t.Error("it may take for ever")
+			}
+		})
+	}
+}
+
+// At debug level 10 ntlm_auth writes the line it was sent. Nothing it wrote is
+// repeated, and the level is said whatever smb.conf has.
+func TestWhatNtlmAuthWroteIsNotRepeated(t *testing.T) {
+	r := &fakeRunner{out: "Got 'alice hunter2' from squid (length: 13).\n"}
+	_, err := NTLM{Runner: r}.Authenticate(context.Background(), "alice", "hunter2")
+	if err == nil || strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("= %v", err)
+	}
+	if !slices.Contains(r.args, "--debuglevel=3") {
+		t.Errorf("asked with %q", r.args)
 	}
 }
 

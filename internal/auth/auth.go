@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // ErrUnavailable means the credential store could not be asked. It is
@@ -139,6 +140,24 @@ type NTLM struct {
 	Path string
 }
 
+// ntlmTimeout is how long ntlm_auth is given. It answers in a tenth of a second,
+// and one asking a winbindd that is there and does nothing waits for minutes: a
+// sign-in would hang for as long as its browser did, where there is a perfectly
+// good answer to give, which is that nobody can be asked.
+const ntlmTimeout = 10 * time.Second
+
+// ntlmArgs ask for the plaintext helper and for the reason behind its verdict.
+//
+// The verdict is ERR for a wrong password and ERR for a winbindd that is not
+// running, with an exit status of zero for both. What tells them apart is the
+// status ntlm_auth got, and it says that only as a debug message of level 3 --
+// here on stdout, which is what a Runner gives back.
+//
+// Three and no more, and said here whatever smb.conf says: at ten, it writes the
+// line it was sent, password and all, and what a command that fails has written
+// to stderr ends up in an error.
+var ntlmArgs = []string{"--helper-protocol=squid-2.5-basic", "--debug-stdout", "--debuglevel=3"}
+
 func (a NTLM) bin() string {
 	if a.Path == "" {
 		return "ntlm_auth"
@@ -179,34 +198,85 @@ func (a NTLM) Authenticate(ctx context.Context, user, password string) (bool, er
 
 	stdin := escape(user) + " " + escape(password) + "\n"
 
-	out, err := a.Runner.Run(ctx, stdin, a.bin(), "--helper-protocol=squid-2.5-basic")
+	ctx, cancel := context.WithTimeout(ctx, ntlmTimeout)
+	defer cancel()
+
+	out, err := a.Runner.Run(ctx, stdin, a.bin(), ntlmArgs...)
 	if err != nil {
 		// The helper exits zero and reports its verdict in the output, so a
-		// non-zero exit means the helper itself failed. winbindd not running is
-		// the usual cause: ntlm_auth is a winbind client even on a standalone
-		// server.
+		// non-zero exit means the helper itself failed, or was ended for taking
+		// too long. winbindd not running is NOT this: that is an ERR like any
+		// other, and parseVerdict's to tell.
 		return false, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	return parseVerdict(out)
 }
 
-// parseVerdict reads the helper's answer: OK, or ERR with an optional message.
+// refusals are the statuses that are an answer about the person: this name or this
+// password does not open anything here. Each but one was seen from Samba 4.22, by
+// asking it the question that has it (auth_test.go has the answers as they came).
 //
-// Anything else — including squid's BH, "broken helper" — is an error rather
-// than a denial. A format this does not recognise means the assumption about
-// what is being asked no longer holds, and guessing "denied" would hide that
-// behind what looks like ordinary user error. That is not hypothetical: the
-// first version of this code spoke the wrong protocol, and every login would
-// have been reported as a wrong password.
+// The one is NT_STATUS_LOGON_FAILURE, which a standalone server did not give. It
+// means that the name or the password is wrong, without saying which, and is what a
+// domain controller may answer to either. Left out, a wrong password in a domain
+// could be a 503 that is counted against nobody.
+//
+// A list of what is a no, and not of what is an outage, because of which mistake
+// is the worse. A refusal missing from it says "cannot verify" to somebody who
+// mistyped; an outage taken for a refusal says "wrong password" to everybody at
+// once, and counts it against them.
+//
+// A domain controller may have others. Check this list against one before joining
+// its domain.
+var refusals = map[string]bool{
+	"NT_STATUS_WRONG_PASSWORD":       true,
+	"NT_STATUS_LOGON_FAILURE":        true,
+	"NT_STATUS_NO_SUCH_USER":         true, // also an account of the system's with no SMB one
+	"NT_STATUS_ACCOUNT_DISABLED":     true,
+	"NT_STATUS_ACCOUNT_LOCKED_OUT":   true,
+	"NT_STATUS_ACCOUNT_EXPIRED":      true,
+	"NT_STATUS_PASSWORD_EXPIRED":     true,
+	"NT_STATUS_PASSWORD_MUST_CHANGE": true,
+}
+
+// statusLine is a status as ntlm_auth writes one: its name, its words, its number.
+// The whole line, since the words are prose, and prose may mention anything.
+var statusLine = regexp.MustCompile(`^(NT_STATUS_[A-Z0-9_]+): .* \(0x[0-9a-f]{8}\)$`)
+
+// parseVerdict reads the helper's answer: the last line is OK, or ERR with an
+// optional message, and an ERR is a denial only where a line above it says why and
+// the why is one of `refusals`.
+//
+// Anything else — an ERR with no reason, which is what a winbindd that is not
+// there makes, or a reason that is not known, or squid's BH, "broken helper" — is
+// an error rather than a denial. A format this does not recognise means the
+// assumption about what is being asked no longer holds, and guessing "denied"
+// would hide that behind what looks like ordinary user error. That is not
+// hypothetical: the first version of this code spoke the wrong protocol, and every
+// login would have been reported as a wrong password; and the second took every ERR
+// for one.
+//
+// What was written is not quoted in the error, beyond the name of a status: it is
+// the output of a program that was given a password.
 func parseVerdict(out string) (bool, error) {
-	line, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
-	switch {
-	case line == "OK" || strings.HasPrefix(line, "OK "):
-		return true, nil
-	case line == "ERR" || strings.HasPrefix(line, "ERR "):
-		return false, nil
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	verdict, reason := lines[len(lines)-1], ""
+	for _, line := range lines[:len(lines)-1] {
+		if m := statusLine.FindStringSubmatch(line); m != nil {
+			reason = m[1]
+		}
 	}
-	return false, fmt.Errorf("%w: unrecognised ntlm_auth answer %q", ErrUnavailable, line)
+	switch {
+	case verdict == "OK" || strings.HasPrefix(verdict, "OK "):
+		return true, nil
+	case verdict != "ERR" && !strings.HasPrefix(verdict, "ERR "):
+		return false, fmt.Errorf("%w: ntlm_auth gave no verdict", ErrUnavailable)
+	case reason == "":
+		return false, fmt.Errorf("%w: ntlm_auth refused and gave no reason; is winbindd running?", ErrUnavailable)
+	case !refusals[reason]:
+		return false, fmt.Errorf("%w: ntlm_auth: %s", ErrUnavailable, reason)
+	}
+	return false, nil
 }
 
 // escape percent-encodes a credential field.

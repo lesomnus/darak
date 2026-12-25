@@ -26,15 +26,18 @@ import (
 // TrashDir is the directory name used at the root of every permission domain.
 const TrashDir = ".trash"
 
-// tmpPrefix marks a partial upload. A crash leaves one behind, and a cron sweep
-// removes them; the name has to be recognisable for that to be possible.
+// tmpPrefix marks a partial upload. One that fails is removed by the request it
+// was for, but a crash leaves it behind, and nothing removes it after that: there
+// is no sweep of these yet, nor of the trash (deploy/prod/README.md). The name has
+// to be recognisable so that the server can hide them, and so that an operator,
+// or a sweep once there is one, can tell what they are.
 const tmpPrefix = ".upload-"
 
 // cleanupTimeout bounds removing the temp file of an upload that failed. It is
 // done after the request it was for may be over, so nothing else would end it:
 // a helper that does not answer would hold the handler for good. An unlink is
-// immediate when it works at all, and one that is not leaves the file to the
-// sweep.
+// immediate when it works at all, and giving up on one that is not may leave the
+// file there for good, since nothing comes for it later.
 const cleanupTimeout = 5 * time.Second
 
 // Errno is a kernel verdict, passed through so callers can map it to a status
@@ -182,6 +185,29 @@ func (f *FS) Domain(ctx context.Context, p string) (string, error) {
 	return f.domainRoot(ctx, p)
 }
 
+// isTrash reports whether p is the trash of the domain it is in, and not some
+// other folder of that name. `.trash` is a name anybody can give a folder, over
+// SMB or by copying a tree in, and going by the name alone made a delete inside
+// one of those final without saying so and hid what was in it from a search.
+//
+// Outside every domain the name is all there is to go by. That is a reader's view
+// (views/<reader>/<team>, internal/admin/views.go), which is a team's folder at
+// another path: where views are is for the roster to say, so nothing here can tell
+// which .trash in one is the team's, and a team's deleted files turning up is worse
+// than a folder of that name being passed over. Nothing is deleted there, so it is
+// only ever a search that this answers.
+//
+// p is cleaned for the comparison only: the helper is still sent a path as it
+// came.
+func (f *FS) isTrash(ctx context.Context, p string) bool {
+	p = path.Clean(p)
+	domain, err := f.domainRoot(ctx, p)
+	if err != nil {
+		return path.Base(p) == TrashDir
+	}
+	return p == path.Join(domain, TrashDir)
+}
+
 // guardShares refuses to move or delete p when it is a share root or holds one.
 func (f *FS) guardShares(ctx context.Context, p string) error {
 	if f.Shares == nil {
@@ -220,6 +246,35 @@ func (f *FS) do(ctx context.Context, user string, req *wire.Request) (*wire.Resp
 		req = &r
 	}
 	return f.Pool.Do(ctx, user, req)
+}
+
+// StatOpened is the state of a file that has been opened, which is what anything
+// said about its content is made from.
+//
+// Not the state of the path, asked for separately: a write replaces the file by
+// a rename, and one that lands between the two requests leaves the old version's
+// ETag on the new version's bytes. A client resuming with If-Range would then
+// join pieces of both. A descriptor stays with the version it was opened on,
+// whatever becomes of the name.
+func StatOpened(f *os.File) (*wire.Stat, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, fmt.Errorf("vfs: no stat for %q", f.Name())
+	}
+	return &wire.Stat{
+		Mode:      st.Mode,
+		UID:       st.Uid,
+		GID:       st.Gid,
+		Size:      st.Size,
+		MtimeSec:  st.Mtim.Sec,
+		MtimeNsec: uint32(st.Mtim.Nsec),
+		Ino:       st.Ino,
+		Nlink:     uint64(st.Nlink),
+	}, nil
 }
 
 // Open opens a path for reading.
@@ -471,19 +526,24 @@ func (f *FS) trashName(p string) string {
 // the way first would leave a window where the name does not exist at all, and a
 // reader in that window gets ENOENT rather than either version — so "readers see
 // the old file or the new one, never an in-between" would simply not be true.
-func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint32) (err error) {
+//
+// It returns the state of what it stored, taken from the descriptor it was
+// written through: by the time the rename is done the name may already be
+// somebody else's version, and to report that one as this write's would have its
+// author replace it unseen.
+func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint32) (st *wire.Stat, err error) {
 	dir := path.Dir(p)
 	if dir == "." || dir == "/" {
-		return fmt.Errorf("vfs: %q has no parent directory", p)
+		return nil, fmt.Errorf("vfs: %q has no parent directory", p)
 	}
 	domain, err := f.domainRoot(ctx, p)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	suffix, err := randomSuffix()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tmp := path.Join(dir, tmpPrefix+suffix)
 
@@ -497,10 +557,10 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 		// No reply is not a refusal: the request may have been sent, and the file
 		// made, before the wait for it was given up.
 		f.discard(ctx, user, tmp)
-		return err
+		return nil, err
 	}
 	if !resp.OK() {
-		return errnoOf("create", tmp, resp.Errno)
+		return nil, errnoOf("create", tmp, resp.Errno)
 	}
 	defer func() {
 		// Any failure from here on leaves the target untouched; the temp file is
@@ -514,36 +574,39 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 	// 2. Content, then fsync: a rename that publishes a name whose data is not on
 	// disk turns a crash into a zero-length file where the old one used to be.
 	if _, err = io.Copy(file, src); err != nil {
-		return contentError(p, err)
+		return nil, contentError(p, err)
 	}
 	if err = file.Sync(); err != nil {
-		return contentError(p, err)
+		return nil, contentError(p, err)
+	}
+	if st, err = StatOpened(file); err != nil {
+		return nil, contentError(p, err)
 	}
 	if err = file.Close(); err != nil {
-		return contentError(p, err)
+		return nil, contentError(p, err)
 	}
 
 	// 3. Pin the current version in the trash. The target keeps existing.
 	if err = f.linkToTrash(ctx, user, p, domain); err != nil {
-		return err
+		return nil, err
 	}
 
 	// 4. One atomic rename.
 	resp, _, err = f.do(ctx, user, &wire.Request{Op: wire.OpRename, Path: tmp, Path2: p})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err = errnoOf("rename", p, resp.Errno); err != nil {
-		return err
+		return nil, err
 	}
 
 	// 5. Durability of the name itself. Without this a crash can lose the
 	// directory entry even though the data was synced.
 	if err := f.syncDir(ctx, user, dir); err != nil {
-		return err
+		return nil, err
 	}
 	f.note(ctx, user, "write", p, "")
-	return nil
+	return st, nil
 }
 
 // discard removes the temp file of an upload that failed.
@@ -640,17 +703,13 @@ func (f *FS) Remove(ctx context.Context, user, p string) error {
 	if err := f.guardShares(ctx, p); err != nil {
 		return err
 	}
-	// This domain's trash and no other folder of that name. `.trash` is a name
-	// anybody can give a folder, over SMB or by copying a tree in, and going by
-	// the name alone made a delete inside one of those final without saying so.
-	// Cleaned for the comparison only: the helper is still sent p as it came.
-	//
 	// A file in a folder inside the trash is not directly in it, and is moved to
 	// the top of the trash like any other delete, which errs on the side of
 	// keeping it.
-	if path.Dir(path.Clean(p)) == path.Join(domain, TrashDir) {
+	if f.isTrash(ctx, path.Dir(path.Clean(p))) {
 		// Already in the trash: emptying it has to actually remove things.
-		if err := f.unlink(ctx, user, p); err != nil {
+		// A folder goes with everything in it.
+		if err := f.purge(ctx, user, p); err != nil {
 			return err
 		}
 		f.note(ctx, user, "delete", p, "")
@@ -721,6 +780,43 @@ func (f *FS) unlink(ctx context.Context, user, p string) error {
 		return err
 	}
 	return errnoOf("unlink", p, resp.Errno)
+}
+
+// purge removes p for good, and a folder with everything in it.
+//
+// Remove is its only caller, for what is directly in the trash. The helper does
+// not know what a trash is, so that condition is all that stands between this and
+// somebody's home.
+//
+// The helper does it in pieces and says after each whether there is more. Going
+// back to the pool for every one is what lets a removal end: when the client has
+// gone, and when the user has been taken out of the team since, whose next
+// helper no longer has its group. What has been removed by then stays removed,
+// and deleting the folder again goes on from there.
+func (f *FS) purge(ctx context.Context, user, p string) error {
+	// The path isTrash was asked about is the cleaned one, so that is what is sent:
+	// with a `..` after a link in it, the one that came may lead somewhere else.
+	// Cleaning must not make a name of a path that does not end in one, though,
+	// which the helper refuses in any other request.
+	_, last := path.Split(p)
+	if p = path.Clean(p); last != path.Base(p) {
+		return errnoOf("purge", p, uint32(unix.EINVAL))
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		resp, _, err := f.do(ctx, user, &wire.Request{Op: wire.OpPurge, Path: p})
+		if err != nil {
+			return err
+		}
+		if !resp.OK() {
+			return errnoOf("purge", p, resp.Errno)
+		}
+		if resp.Has&wire.HasMore == 0 {
+			return nil
+		}
+	}
 }
 
 // syncDir flushes a directory so a newly published name survives a crash.

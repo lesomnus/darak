@@ -115,16 +115,52 @@ func TestFailedOperationsAreNotRecorded(t *testing.T) {
 	}
 }
 
-// Paths are reported the way the interface addresses them. An absolute
-// container path is meaningless to a reader and discloses the layout.
-func TestPathsOutsideTheRootAreDropped(t *testing.T) {
+// A path in the served tree is reported the way the interface addresses it, from
+// the root. One that is not in it is still something somebody did, and is told
+// with the path as smbd wrote it: it begins with a slash, which no path in the
+// tree does, so the two are never taken for each other.
+func TestAPathOutsideTheRootIsRecordedAsItIs(t *testing.T) {
+	const at = "alice|127.0.0.1|x|"
+	for _, c := range []struct {
+		line string
+		want Event
+	}{
+		{at + `unlinkat|ok|/etc/shadow`, Event{Action: Deleted, Path: "/etc/shadow"}},
+		{at + `unlinkat|ok|/srv/dataother/f|g.txt`, Event{Action: Deleted, Path: "/srv/dataother/f|g.txt"}},
+		{at + `unlinkat|ok|/srv/data`, Event{Action: Deleted, Path: "/srv/data"}},
+		{at + `mkdirat|ok|/mnt/other/d`, Event{Action: Mkdir, Path: "/mnt/other/d"}},
+		{at + `create_file|ok|0x80|file|create|/mnt/other/a|b`, Event{Action: Created, Path: "/mnt/other/a|b"}},
+		{at + `renameat|ok|/etc/a|/etc/b`, Event{Action: Renamed, Path: "/etc/a|/etc/b"}},
+		{at + `renameat|ok|/etc/a|/srv/data/teams/team-a/b`, Event{Action: Renamed, Path: "/etc/a", To: "teams/team-a/b"}},
+	} {
+		e, ok := ParseAuditLine(c.line, root, time.Now())
+		if !ok || e.Action != c.want.Action || e.Path != c.want.Path || e.To != c.want.To {
+			t.Errorf("%s\n = %v {%s %q %q}, want {%s %q %q}", c.line, ok, e.Action, e.Path, e.To, c.want.Action, c.want.Path, c.want.To)
+		}
+	}
+}
+
+// What is left where a path should be is not always one. Without the slash it
+// would read as a place in the tree, which nobody has said it is; and a file
+// opened, or a directory under its temporary name, is not a change wherever it
+// is.
+func TestWhatIsNotAPathIsNotRecordedAsOne(t *testing.T) {
+	const at = "alice|127.0.0.1|x|"
 	for _, line := range []string{
-		`alice|127.0.0.1|x|unlinkat|ok|/etc/shadow`,
-		`alice|127.0.0.1|x|unlinkat|ok|/srv/dataother/f.txt`,
-		`alice|127.0.0.1|x|unlinkat|ok|/srv/data`,
+		at + `unlinkat|ok`,
+		at + `unlinkat|ok|`,
+		at + `unlinkat|ok|teams/team-a/notes.txt`,
+		at + `mkdirat|ok|teams/team-a/d`,
+		at + `renameat|ok`,
+		at + `renameat|ok|teams/team-a/a|b`,
+		at + `renameat|ok|a|/srv/data/teams/team-a/b`,
+		at + `create_file|ok|0x80|file|create|teams/team-a/f`,
+		at + `create_file|ok|0x80|file|create`,
+		at + `create_file|ok|0x80|file|open|/etc/passwd`,
+		at + `mkdirat|ok|/mnt/other/.::TMPNAME:D:439%4437314150298532744:sub`,
 	} {
 		if e, ok := ParseAuditLine(line, root, time.Now()); ok {
-			t.Errorf("%q was recorded as %s on %q", line, e.Action, e.Path)
+			t.Errorf("%q was recorded as %s on %q to %q", line, e.Action, e.Path, e.To)
 		}
 	}
 }
@@ -284,20 +320,10 @@ func TestAPipeInANameIsPartOfTheName(t *testing.T) {
 }
 
 // Something was renamed, by somebody, and that much is known though where the
-// one path ends and the other begins is not. It is said, with what there is,
-// where that is in the served tree.
+// one path ends and the other begins is not. It is said, with what there is.
 func TestARenameThatCannotBeSplitIsStillRecorded(t *testing.T) {
 	e, ok := ParseAuditLine(`alice|127.0.0.1|team-a|renameat|ok|/srv/data/teams/team-a/a.txt|b.txt`, root, time.Now())
 	if !ok || e.Action != Renamed || e.Path != "teams/team-a/a.txt|b.txt" || e.To != "" || e.User != "alice" {
 		t.Errorf("= %v %+v", ok, e)
-	}
-	for _, line := range []string{
-		`alice|127.0.0.1|team-a|renameat|ok|/etc/a|/etc/b`,
-		`alice|127.0.0.1|team-a|renameat|ok|/etc/a|/srv/data/teams/team-a/b`,
-		`alice|127.0.0.1|team-a|renameat|ok`,
-	} {
-		if e, ok := ParseAuditLine(line, root, time.Now()); ok {
-			t.Errorf("%q was recorded as %+v", line, e)
-		}
 	}
 }

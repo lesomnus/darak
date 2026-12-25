@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -189,12 +190,36 @@ func TestAnAdministratorsResetClosesTheAccountsSessions(t *testing.T) {
 	sessionIs(t, h, cs[0], http.StatusOK, "the administrator after their own reset")
 }
 
-// A reset that was refused changed nothing, and closes nothing.
+// A reset that was refused changed nothing, and closes nothing. One that breaks the
+// rules is the caller's mistake and never gets as far as a command: a 503 would
+// tell a script to send it again.
 func TestAResetThatFailedClosesNoSessions(t *testing.T) {
-	h, _, _ := sessionHarness(t)
+	const target, reset = "/api/admin/users/bob/password", "smbpasswd -s -a bob"
+	h, run := adminHarness(t)
 	alice, bob := h.login("alice"), h.login("bob")
-	sessionPost(t, h, alice, "/api/admin/users/bob/password", `{"password":"short"}`, http.StatusServiceUnavailable)
-	sessionIs(t, h, bob, http.StatusOK, "after a reset that was refused")
+
+	for _, password := range []string{"", "short", `line-one\nline-two`} {
+		rec := sessionPost(t, h, alice, target, `{"password":"`+password+`"}`, http.StatusBadRequest)
+		if got := saidOf(t, rec); got.code != "password-rule" {
+			t.Errorf("%q = %+v, want the code password-rule", password, got)
+		}
+		if containsCall(run.calls, reset) {
+			t.Fatalf("%q got as far as smbpasswd", password)
+		}
+		sessionIs(t, h, bob, http.StatusOK, "after a reset that was refused")
+	}
+
+	run.err[reset] = errors.New("exit status 1")
+	rec := sessionPost(t, h, alice, target, `{"password":"a-new-password"}`, http.StatusServiceUnavailable)
+	if got := saidOf(t, rec); got.code != "password-not-changed" {
+		t.Errorf("one that failed = %+v, want the code password-not-changed", got)
+	}
+	sessionIs(t, h, bob, http.StatusOK, "after a reset that failed")
+
+	// And the one that works does close them, or the above says nothing.
+	delete(run.err, reset)
+	sessionPost(t, h, alice, target, `{"password":"a-new-password"}`, http.StatusNoContent)
+	sessionIs(t, h, bob, http.StatusUnauthorized, "after a reset")
 }
 
 // Locking an account shuts every way in, as suspending it does: the cookies it
@@ -317,9 +342,6 @@ func TestAnUnreadableRecordKeepsTheCookiesItCannotJudge(t *testing.T) {
 			t.Errorf("%s, %s answered %s; want the visitor", when, visitor, rec.Body)
 		}
 	}
-	// A sign-in made meanwhile is one that has not been judged yet, either.
-	during := h.login("alice")
-	ask(signedIn, during, http.StatusServiceUnavailable, "signed in meanwhile")
 	if n := errs.count(); n != 1 {
 		t.Errorf("logged %d errors, want one for the file and none for a request", n)
 	}
@@ -327,6 +349,36 @@ func TestAnUnreadableRecordKeepsTheCookiesItCannotJudge(t *testing.T) {
 	epochWrite(t, epochs, `{}`)
 	for _, path := range []string{signedIn, visitor} {
 		ask(path, good, http.StatusOK, "the same cookie once it can be read")
-		ask(path, during, http.StatusOK, "the one from meanwhile")
+	}
+}
+
+// The retry need not say why again, and what was said the first time stays. The
+// sessions are closed by it all the same, though nothing is written.
+func TestTryingASuspensionAgainClosesSessionsAndKeepsTheReason(t *testing.T) {
+	h, epochs, _ := sessionHarness(t)
+	alice, bob := h.login("alice"), h.login("bob")
+	reason := func() any {
+		t.Helper()
+		var st struct {
+			Overlay struct {
+				Users []struct{ Name, Reason, At string }
+			}
+		}
+		if err := json.Unmarshal(h.do("GET", "/api/admin/live", nil, alice).Body.Bytes(), &st); err != nil || len(st.Overlay.Users) != 1 {
+			t.Fatalf("live = %+v, %v", st, err)
+		}
+		return st.Overlay.Users[0]
+	}
+	const path = "/api/admin/users/bob/suspend"
+	mend := sessionBreak(t, epochs)
+	sessionPost(t, h, alice, path, `{"suspended":true,"reason":"퇴사"}`, http.StatusServiceUnavailable)
+	was := reason()
+	sessionIs(t, h, bob, http.StatusOK, "not closed")
+
+	mend()
+	sessionPost(t, h, alice, path, `{"suspended":true}`, http.StatusOK)
+	sessionIs(t, h, bob, http.StatusUnauthorized, "after the retry")
+	if now := reason(); now != was {
+		t.Errorf("the suspension is %+v after the retry, and was %+v", now, was)
 	}
 }

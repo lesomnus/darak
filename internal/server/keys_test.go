@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -242,12 +244,41 @@ func TestAKeyThatCouldNotBeEndedAtOnceIsEndedLater(t *testing.T) {
 	if left := failing.left.Load(); left != 0 {
 		t.Errorf("nothing was tried before the page was answered")
 	}
-	if status, code, _ := h.said("POST", at, "", alice); status != http.StatusForbidden || code != "somebody-else" {
+	if status, code, _ := h.said("POST", at, "", alice); status != http.StatusForbidden || code != "somebody-else-not-ended" {
 		t.Errorf("the page was told %d %s", status, code)
 	}
 	keysSettled(t, s)
 	if got := r.endings(); !slices.Equal(got, []string{"p-carol k-carol"}) {
 		t.Errorf("ended = %v; want carol's", got)
+	}
+}
+
+// Such a key still works and is in the list of whoever approved it, so the page is
+// not told that it is over, and nor is whoever reads the log.
+func TestAKeyThatCouldNotBeEndedIsNotSaidToBe(t *testing.T) {
+	var log bytes.Buffer
+	was := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(was) })
+
+	h, r, _, s := ringHarness(t)
+	failing := &keysFailing{ring: r}
+	failing.left.Store(2) // and not when it is tried again
+	s.cfg.Keyring = failing
+	at, alice := keysAnswered(t, h, r, s)
+	status, code, v := h.said("POST", at, "", alice)
+	if status != http.StatusForbidden || code != "somebody-else-not-ended" {
+		t.Errorf("the page was told %d %s", status, code)
+	}
+	if said, _ := v["error"].(string); !strings.Contains(said, "could not be ended") {
+		t.Errorf("in words: %q", said)
+	}
+	keysSettled(t, s)
+	if got := r.endings(); len(got) != 0 {
+		t.Fatalf("ended = %v; want nothing, or this says nothing", got)
+	}
+	if got := log.String(); strings.Contains(got, "and ended") || strings.Contains(got, "was ended") || !strings.Contains(got, "could not be ended") {
+		t.Errorf("the log says it was ended: %s", got)
 	}
 }
 

@@ -1,9 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -48,6 +51,7 @@ func passwordServer(t *testing.T, a auth.Authenticator, runner *recordingRunner)
 			Auth:      a,
 			Passwords: &auth.PasswordStore{Runner: runner, Path: "smbpasswd"},
 		},
+		checks:   make(chan struct{}, checksMost),
 		sessions: NewSessions(time.Hour, []byte("test-key-test-key-test-key-test!"), ep),
 	}
 }
@@ -215,5 +219,154 @@ func TestPasswordStoreReportsAFailedCommand(t *testing.T) {
 	store := auth.PasswordStore{Runner: runner}
 	if err := store.Set(context.Background(), "alice", "a-new-password"); err == nil {
 		t.Fatal("a failed smbpasswd was reported as success")
+	}
+}
+
+// said is what an answer tells the page: its status, and the code without which
+// the page puts its own words to a status and not these.
+type said struct {
+	status      int
+	code, words string
+}
+
+func saidOf(t *testing.T, rec *httptest.ResponseRecorder) said {
+	t.Helper()
+	var v struct{ Error, Code string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Errorf("%s: %v", rec.Body, err)
+	}
+	return said{rec.Code, v.Code, v.Error}
+}
+
+// passwordLog is what is logged while a test runs.
+func passwordLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var log bytes.Buffer
+	was := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(was) })
+	return &log
+}
+
+// The page has words of its own for a 401 and a 503, about the session. Somebody
+// who mistyped their password would be told to sign in, and one whose password
+// nobody could look at that their session could not be.
+func TestAPasswordChangeSaysWhichNoItWas(t *testing.T) {
+	var down error
+	runner := &recordingRunner{}
+	h, _, _ := attemptsServer(t, func(c *Config) {
+		c.Auth = authFunc(func(_, password string) (bool, error) { return password == "right", down })
+		c.Passwords = &auth.PasswordStore{Runner: runner, Path: "smbpasswd"}
+	})
+	alice := signinSession(attemptsSignIn(h, "alice", "right", attemptsHere))
+	change := func(c *http.Cookie, current string) said {
+		return saidOf(t, attemptsChange(t.Context(), h, c, current, "a-new-password", attemptsHere))
+	}
+
+	if got, want := change(alice, "wrong"), (said{401, "wrong-password", "지금 쓰는 비밀번호가 맞지 않습니다."}); got != want {
+		t.Errorf("a wrong one = %+v, want %+v", got, want)
+	}
+	runner.err = errors.New("smbpasswd: exit status 1")
+	if got, want := change(alice, "right"), (said{503, "password-not-changed", "비밀번호를 바꾸지 못했습니다. 관리자에게 알려주세요."}); got != want {
+		t.Errorf("one that could not be set = %+v, want %+v", got, want)
+	}
+	down = auth.ErrUnavailable
+	if got, want := change(alice, "right"), (said{503, "password-unchecked", "지금 비밀번호를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요."}); got != want {
+		t.Errorf("one that could not be checked = %+v, want %+v", got, want)
+	}
+	// This one is about the session, and the page's words are the right ones.
+	if got := change(&http.Cookie{Name: CookieName, Value: "over"}, "right"); got.status != 401 || got.code != "" {
+		t.Errorf("without a session = %+v, want a 401 with no code", got)
+	}
+}
+
+// The same for the passwords an administrator sees and sets. What a command wrote
+// when it failed is for the log: it names files and accounts, and the page is not
+// where anybody would look for it.
+func TestWhatFailedIsInTheLogAndNotInTheAnswer(t *testing.T) {
+	const detail = "open /etc/darak/seed.secret: permission denied"
+	for name, tt := range map[string]struct {
+		method, target, body string
+		fails                string // the command that does
+		down                 bool   // the store that checks
+		want                 said
+		logged               string
+	}{
+		"one's own, not worked out": {"GET", "/api/password/initial", "", "usersync passwd alice", false,
+			said{503, "initial-password-unknown", "초기 비밀번호를 계산할 수 없습니다. 관리자에게 알려주세요."}, detail},
+		"one's own, not checked": {"GET", "/api/password/initial", "", "", true,
+			said{503, "password-unchecked", "지금 확인할 수 없습니다. 잠시 후 다시 시도해 주세요."}, "store unavailable"},
+		"somebody's, not worked out": {"GET", "/api/admin/users/bob/initial-password", "", "usersync passwd bob", false,
+			said{503, "initial-password-unknown", "초기 비밀번호를 계산할 수 없습니다. 이유는 서버 로그에 있습니다."}, detail},
+		"somebody's, not checked": {"GET", "/api/admin/users/bob/initial-password", "", "", true,
+			said{503, "password-unchecked", "지금 확인할 수 없습니다. 잠시 후 다시 시도해 주세요."}, "store unavailable"},
+		"nobody's": {"GET", "/api/admin/users/daemon/initial-password", "", "", false,
+			said{404, "not-managed", "관리 대상 계정이 아닙니다"}, ""},
+		"a reset that failed": {"POST", "/api/admin/users/bob/password", `{"password":"a-new-password"}`, "smbpasswd -s -a bob", false,
+			said{503, "password-not-changed", "비밀번호를 재설정하지 못했습니다. 이유는 서버 로그에 있습니다."}, detail},
+		"a reset of nobody's": {"POST", "/api/admin/users/daemon/password", `{"password":"a-new-password"}`, "", false,
+			said{404, "not-managed", "관리 대상 계정이 아닙니다"}, ""},
+		"a reset to one that is too short": {"POST", "/api/admin/users/bob/password", `{"password":"short"}`, "", false,
+			said{400, "password-rule", "비밀번호는 8자 이상이어야 하고, 줄바꿈을 넣을 수 없습니다."}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, run := adminHarnessWith(t, authFunc(func(_, password string) (bool, error) {
+				if tt.down && strings.HasPrefix(password, "Hd-") {
+					return false, auth.ErrUnavailable
+				}
+				return true, nil
+			}))
+			alice := h.login("alice")
+			if tt.fails != "" {
+				run.err[tt.fails] = errors.New(tt.fails + ": exit status 1: " + detail)
+			}
+			log := passwordLog(t)
+			rec := h.do(tt.method, tt.target, strings.NewReader(tt.body), alice)
+			if got := saidOf(t, rec); got != tt.want {
+				t.Errorf("= %+v, want %+v", got, tt.want)
+			}
+			if tt.logged != "" && (!strings.Contains(log.String(), "level=ERROR") || !strings.Contains(log.String(), tt.logged)) {
+				t.Errorf("the log does not say why: %s", log)
+			}
+			if tt.logged == "" && strings.Contains(log.String(), "level=ERROR") {
+				t.Errorf("a no is in the log as a failure: %s", log)
+			}
+			if strings.Contains(log.String(), "Hd-") || strings.Contains(log.String(), "a-new-password") {
+				t.Errorf("a password is in the log: %s", log)
+			}
+		})
+	}
+}
+
+// A command that is ended because its request was answers that it was killed, and
+// says nothing of the request. It is no news about the store all the same.
+func TestACheckWhoseClientLeftIsNotLogged(t *testing.T) {
+	leave := func() {}
+	h, _ := adminHarnessWith(t, authFunc(func(_, password string) (bool, error) {
+		if password == "pw" {
+			return true, nil
+		}
+		leave()
+		return false, fmt.Errorf("%w: ntlm_auth: signal: killed: ", auth.ErrUnavailable)
+	}))
+	alice := h.login("alice")
+	for _, tt := range []struct{ method, target, body string }{
+		{"POST", "/api/login", `{"user":"alice","password":"x"}`},
+		{"GET", "/api/password/initial", ""},
+		{"GET", "/api/admin/users/bob/initial-password", ""},
+	} {
+		log := passwordLog(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		leave = cancel
+		req := httptest.NewRequest(tt.method, tt.target, strings.NewReader(tt.body)).WithContext(ctx)
+		req.AddCookie(alice)
+		h.srv.ServeHTTP(httptest.NewRecorder(), req)
+		if ctx.Err() == nil {
+			t.Errorf("%s: the password was not checked", tt.target)
+		}
+		if log.Len() != 0 {
+			t.Errorf("%s: logged %s", tt.target, log)
+		}
+		cancel()
 	}
 }

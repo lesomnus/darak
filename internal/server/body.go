@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -94,33 +95,99 @@ func isUpload(r *http.Request) bool {
 		(strings.HasPrefix(r.URL.Path, "/api/files/") || strings.HasPrefix(r.URL.Path, "/dav/"))
 }
 
-// uploadBody is an upload's body, which has a deadline until it is read.
+// patient has the uploads next takes given up once they stop arriving, after
+// cfg.UploadIdle. It goes around the routes that take one, directly, since the
+// body is punctual's and what else is around a route may put its own in place of
+// it.
+func (s *Server) patient(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if up, ok := r.Body.(*uploadBody); ok {
+			up.idle = s.cfg.UploadIdle
+		}
+		next(w, r)
+	}
+}
+
+// errStalled is what an upload that stopped arriving ends with. It is an error of
+// its own because a deadline passing says only that one did: the helper's socket
+// has them too, and a client that went away is another matter, with nobody to
+// tell.
+var errStalled = errors.New("the upload stopped arriving")
+
+// uploadBody is an upload's body, which has bodyTimeout until it is read, and
+// from then on as long as it goes on arriving.
 //
 // A handler starts to read once it has decided to take the upload, and from then
 // it may take as long as it takes. Every refusal comes before that, and leaves
 // the deadline for what the server reads of a body that was refused. An upload
 // given up half way is the same from there, so the deadline is put back when the
 // handler is done with one that has not ended.
+//
+// What it may not do is stop. One that did held its connection, a temporary file
+// and a helper for as long as its client liked, and where a folder may be
+// written by anybody that client has said nothing of who it is.
 type uploadBody struct {
 	io.ReadCloser
-	rc     *http.ResponseController
-	lifted bool
-	ended  bool
+	rc      *http.ResponseController
+	idle    time.Duration // the longest it may go without a byte; 0 is no limit
+	reading bool
+	armed   time.Time // when the deadline was last set for idle
+	ended   bool
+	stalled bool
 }
 
 func (b *uploadBody) Read(p []byte) (int, error) {
-	if !b.lifted {
-		b.lifted = true
-		_ = b.rc.SetReadDeadline(time.Time{})
-	}
+	b.expect()
 	n, err := b.ReadCloser.Read(p)
-	b.ended = b.ended || err == io.EOF
+	switch {
+	case err == io.EOF:
+		b.ended = true
+		if b.idle > 0 {
+			// The body is here and what is done with it takes as long as it takes.
+			// Left behind, the deadline would look like the client going away.
+			_ = b.rc.SetReadDeadline(time.Time{})
+		}
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		b.stalled = true
+		err = errStalled
+	}
 	return n, err
 }
 
+// expect moves the deadline on, before a read that may wait.
+//
+// Not before each: over HTTP/2 it is a message to whoever serves the connection,
+// and a fast upload is read thousands of times a second. A quarter of idle has to
+// have passed since the last time, and that quarter is given on top, so that
+// whenever a stall begins it is allowed no less than idle, and at most a quarter
+// more.
+//
+// It is here and not after a read, so that time the handler spends writing what
+// it has is not taken for the client's. Over HTTP/1 that is all there is to it.
+// Over HTTP/2 a deadline that passes ends the body for good even while nobody is
+// reading, so there a disk that takes longer than idle over one piece ends the
+// upload as well. That is accepted: it is minutes.
+func (b *uploadBody) expect() {
+	if b.idle <= 0 {
+		if !b.reading {
+			b.reading = true
+			_ = b.rc.SetReadDeadline(time.Time{})
+		}
+		return
+	}
+	now := time.Now()
+	if b.reading && now.Sub(b.armed) < b.idle/4 {
+		return
+	}
+	b.reading, b.armed = true, now
+	_ = b.rc.SetReadDeadline(now.Add(b.idle + b.idle/4))
+}
+
+// bound is for what is left of an upload nobody will read. One that stalled has
+// had its time: its deadline has passed, and stays so.
 func (b *uploadBody) bound() {
-	if b.lifted && !b.ended {
-		b.lifted = false
+	if b.reading && !b.ended && !b.stalled {
+		b.reading = false
 		_ = b.rc.SetReadDeadline(time.Now().Add(bodyTimeout))
 	}
 }
