@@ -601,7 +601,15 @@ func (f *FS) Remove(ctx context.Context, user, p string) error {
 	if err := f.guardShares(ctx, p); err != nil {
 		return err
 	}
-	if path.Base(path.Dir(p)) == TrashDir {
+	// This domain's trash and no other folder of that name. `.trash` is a name
+	// anybody can give a folder, over SMB or by copying a tree in, and going by
+	// the name alone made a delete inside one of those final without saying so.
+	// Cleaned for the comparison only: the helper is still sent p as it came.
+	//
+	// A file in a folder inside the trash is not directly in it, and is moved to
+	// the top of the trash like any other delete, which errs on the side of
+	// keeping it.
+	if path.Dir(path.Clean(p)) == path.Join(domain, TrashDir) {
 		// Already in the trash: emptying it has to actually remove things.
 		if err := f.unlink(ctx, user, p); err != nil {
 			return err

@@ -283,6 +283,64 @@ func TestRemoveMovesToTrashAndEmptyingActuallyDeletes(t *testing.T) {
 	}
 }
 
+// Only the domain's own trash is where a delete is for good. Anybody can have a
+// folder called `.trash` further down — made over SMB, or carried in with a tree
+// copied from elsewhere — and deleting from that one is deleting a file, which
+// has to be as recoverable as deleting it from anywhere else.
+func TestOnlyADomainsOwnTrashDeletesForGood(t *testing.T) {
+	fs, root := shareFS(t)
+	ctx := context.Background()
+	put := func(p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(root, path.Dir(p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, p), []byte(content), 0o660); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tt := range []struct{ name, p, domain string }{
+		{"a folder that only has the name", "teams/design/sub/.trash/a.txt", "teams/design"},
+		{"one inside a share", "teams/design/proj/sub/.trash/b.txt", "teams/design/proj"},
+		// Not where a deleted file is put, so not a second delete of one either.
+		{"a folder inside the trash", "homes/alice/.trash/old/c.txt", "homes/alice"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			put(tt.p, "kept")
+			if err := fs.Remove(ctx, "alice", tt.p); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(root, tt.p)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s is still there: %v", tt.p, err)
+			}
+			kept, _ := filepath.Glob(filepath.Join(root, tt.domain, TrashDir, "*_"+path.Base(tt.p)))
+			if len(kept) != 1 {
+				t.Fatalf("%s holds %v; want the deleted %s", tt.domain+"/"+TrashDir, trashOf(t, root, tt.domain), tt.p)
+			}
+			if b, err := os.ReadFile(kept[0]); err != nil || string(b) != "kept" {
+				t.Errorf("trashed copy = %q, %v", b, err)
+			}
+		})
+	}
+
+	for _, tt := range []struct{ name, p, domain string }{
+		{"a team's trash", "teams/ops/.trash/a.txt", "teams/ops"},
+		{"however it is spelled", "teams/ops//.trash/./a.txt", "teams/ops"},
+		{"a share's trash", "teams/ops/collab/proj/.trash/b.txt", "teams/ops/collab/proj"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			put(tt.p, "gone")
+			if err := fs.Remove(ctx, "alice", tt.p); err != nil {
+				t.Fatal(err)
+			}
+			if got := trashOf(t, root, tt.domain); len(got) != 0 {
+				t.Errorf("%s = %v; want it empty", tt.domain+"/"+TrashDir, got)
+			}
+		})
+	}
+}
+
 func TestDomainRoot(t *testing.T) {
 	for in, want := range map[string]string{
 		"homes/alice/notes.txt":      "homes/alice",
