@@ -26,15 +26,18 @@ import (
 // TrashDir is the directory name used at the root of every permission domain.
 const TrashDir = ".trash"
 
-// tmpPrefix marks a partial upload. A crash leaves one behind, and a cron sweep
-// removes them; the name has to be recognisable for that to be possible.
+// tmpPrefix marks a partial upload. One that fails is removed by the request it
+// was for, but a crash leaves it behind, and nothing removes it after that: there
+// is no sweep of these yet, nor of the trash (deploy/prod/README.md). The name has
+// to be recognisable so that the server can hide them, and so that an operator,
+// or a sweep once there is one, can tell what they are.
 const tmpPrefix = ".upload-"
 
 // cleanupTimeout bounds removing the temp file of an upload that failed. It is
 // done after the request it was for may be over, so nothing else would end it:
 // a helper that does not answer would hold the handler for good. An unlink is
-// immediate when it works at all, and one that is not leaves the file to the
-// sweep.
+// immediate when it works at all, and giving up on one that is not may leave the
+// file there for good, since nothing comes for it later.
 const cleanupTimeout = 5 * time.Second
 
 // Errno is a kernel verdict, passed through so callers can map it to a status
