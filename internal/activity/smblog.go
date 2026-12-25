@@ -36,6 +36,12 @@ import (
 //  3. create_file FIRES ON PLAIN OPENS TOO, including opening the share's own
 //     root directory. Only the `create` and `overwrite_if` dispositions mean
 //     something was made.
+//
+// And one that is in the format rather than the output: NOTHING ESCAPES A `|`
+// IN A NAME, and one is legal there. So the fields are counted from the front,
+// where none of them can hold one, and a path is all that is left after them.
+// Taking the last field for the path instead loses the event, and lets a
+// deletion be hidden by naming the file for it.
 
 // auditMarker identifies a payload line. Matching on the prefix format rather
 // than on the header keeps this working if Samba's log framing changes.
@@ -66,11 +72,15 @@ func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 	if i < 0 {
 		return Event{}, false
 	}
-	f := strings.Split(strings.TrimSpace(line), "|")
+	f := strings.SplitN(strings.TrimSpace(line), "|", auditFields+1)
 	if len(f) < auditFields {
 		return Event{}, false
 	}
 	user, from, op, result := strings.TrimSpace(f[0]), f[1], f[3], f[4]
+	args := "" // the operation's own, still joined
+	if len(f) > auditFields {
+		args = f[auditFields]
+	}
 	if user == "" || result != "ok" {
 		// A failed operation changed nothing. Recording attempts is a different
 		// feature (and a much noisier one) than recording changes.
@@ -81,7 +91,7 @@ func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 
 	switch op {
 	case "unlinkat":
-		p, ok := rel(root, last(f, 5))
+		p, ok := rel(root, args)
 		if !ok {
 			return Event{}, false
 		}
@@ -89,10 +99,17 @@ func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 
 	case "renameat":
 		// ...|renameat|ok|<from>|<to>
-		if len(f) < 7 {
-			return Event{}, false
+		src, dst, ok := splitPaths(root, args)
+		if !ok {
+			// Somebody renamed something, and which is all that is not clear. That
+			// is said with what there is rather than not at all.
+			p, ok := rel(root, args)
+			if !ok {
+				return Event{}, false
+			}
+			e.Action, e.Path = Renamed, p
+			return e, true
 		}
-		src, dst := f[len(f)-2], f[len(f)-1]
 		to, ok := rel(root, dst)
 		if !ok {
 			return Event{}, false
@@ -110,7 +127,7 @@ func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 
 	case "mkdirat":
 		// Dropped when it is the temp-name half; the rename above reports it.
-		p, ok := rel(root, last(f, 5))
+		p, ok := rel(root, args)
 		if !ok || strings.Contains(base(p), tmpNamePrefix) {
 			return Event{}, false
 		}
@@ -118,16 +135,20 @@ func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 
 	case "create_file":
 		// ...|create_file|ok|<access>|<type>|<disposition>|<path>
-		if len(f) < 8 {
+		//
+		// Without all four there is no telling a file made from one opened, so
+		// there is nothing to say of it.
+		a := strings.SplitN(args, "|", 4)
+		if len(a) < 4 {
 			return Event{}, false
 		}
-		disposition, path := f[len(f)-2], f[len(f)-1]
+		kind, disposition, path := a[1], a[2], a[3]
 		switch disposition {
 		case "create", "overwrite_if", "overwrite", "supersede":
 		default:
 			return Event{}, false // a plain open (case 3)
 		}
-		if f[len(f)-3] == "dir" {
+		if kind == "dir" {
 			// The directory was already reported by the rename out of TMPNAME;
 			// reporting it again would double every mkdir.
 			return Event{}, false
@@ -144,12 +165,19 @@ func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 	return e, true
 }
 
-// last returns the final field, or "" when the line is too short.
-func last(f []string, min int) string {
-	if len(f) < min {
-		return ""
+// splitPaths parts a rename's two paths, `<from>|<to>`.
+//
+// Either may have a `|` in it, so they are parted where the second begins as
+// every path here does, with the root, and at the last such place. That is wrong
+// for a destination with `|<root>/` within it — a folder whose name ends in `|`,
+// and the root's own path made again inside it — and is accepted: nothing in the
+// line tells the two readings apart.
+func splitPaths(root, args string) (from, to string, ok bool) {
+	i := strings.LastIndex(args, "|"+strings.TrimSuffix(root, "/")+"/")
+	if i < 0 {
+		return "", "", false
 	}
-	return f[len(f)-1]
+	return args[:i], args[i+1:], true
 }
 
 func base(p string) string {

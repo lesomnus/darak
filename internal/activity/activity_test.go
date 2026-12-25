@@ -249,3 +249,55 @@ func TestExtractPayloadSkipsTheHeader(t *testing.T) {
 		t.Errorf("payload = %q", got)
 	}
 }
+
+// A `|` is a legal character in a name, and the web lets one be made with it.
+// The format does not escape it, so a reader that takes the last field for the
+// path reports nothing — and a deletion could be hidden by naming the file for
+// it first.
+func TestAPipeInANameIsPartOfTheName(t *testing.T) {
+	const at = "alice|127.0.0.1|team-a|"
+	for _, c := range []struct {
+		line string
+		want Event
+	}{
+		{at + `unlinkat|ok|/srv/data/teams/team-a/a|b.txt`, Event{Action: Deleted, Path: "teams/team-a/a|b.txt"}},
+		{at + `unlinkat|ok|/srv/data/teams/team-a/x|y/a||b|`, Event{Action: Deleted, Path: "teams/team-a/x|y/a||b|"}},
+		{at + `mkdirat|ok|/srv/data/teams/team-a/new|dir`, Event{Action: Mkdir, Path: "teams/team-a/new|dir"}},
+		{at + `create_file|ok|0x40000080|file|overwrite_if|/srv/data/teams/team-a/a|b.txt`, Event{Action: Created, Path: "teams/team-a/a|b.txt"}},
+		// A name that is itself a disposition is not one.
+		{at + `create_file|ok|0x40000080|file|create|/srv/data/teams/team-a/a|open|b`, Event{Action: Created, Path: "teams/team-a/a|open|b"}},
+		{at + `renameat|ok|/srv/data/teams/team-a/a|b.txt|/srv/data/teams/team-a/c.txt`, Event{Action: Renamed, Path: "teams/team-a/a|b.txt", To: "teams/team-a/c.txt"}},
+		{at + `renameat|ok|/srv/data/teams/team-a/c.txt|/srv/data/teams/team-a/a|b.txt`, Event{Action: Renamed, Path: "teams/team-a/c.txt", To: "teams/team-a/a|b.txt"}},
+		{at + `renameat|ok|/srv/data/teams/team-a/a|b|/srv/data/teams/team-a/c|d`, Event{Action: Renamed, Path: "teams/team-a/a|b", To: "teams/team-a/c|d"}},
+		// Samba finishing a mkdir, still.
+		{at + `renameat|ok|/srv/data/teams/team-a/.::TMPNAME:D:4735%114:new|dir|/srv/data/teams/team-a/new|dir`, Event{Action: Mkdir, Path: "teams/team-a/new|dir"}},
+	} {
+		e, ok := ParseAuditLine(c.line, root, time.Now())
+		if !ok || e.Action != c.want.Action || e.Path != c.want.Path || e.To != c.want.To {
+			t.Errorf("%s\n = %v {%s %q %q}, want {%s %q %q}", c.line, ok, e.Action, e.Path, e.To, c.want.Action, c.want.Path, c.want.To)
+		}
+	}
+	// A plain open of such a file is still not a change.
+	if e, ok := ParseAuditLine(at+`create_file|ok|0x80|file|open|/srv/data/teams/team-a/a|create|b`, root, time.Now()); ok {
+		t.Errorf("a plain open was recorded as %s on %s", e.Action, e.Path)
+	}
+}
+
+// Something was renamed, by somebody, and that much is known though where the
+// one path ends and the other begins is not. It is said, with what there is,
+// where that is in the served tree.
+func TestARenameThatCannotBeSplitIsStillRecorded(t *testing.T) {
+	e, ok := ParseAuditLine(`alice|127.0.0.1|team-a|renameat|ok|/srv/data/teams/team-a/a.txt|b.txt`, root, time.Now())
+	if !ok || e.Action != Renamed || e.Path != "teams/team-a/a.txt|b.txt" || e.To != "" || e.User != "alice" {
+		t.Errorf("= %v %+v", ok, e)
+	}
+	for _, line := range []string{
+		`alice|127.0.0.1|team-a|renameat|ok|/etc/a|/etc/b`,
+		`alice|127.0.0.1|team-a|renameat|ok|/etc/a|/srv/data/teams/team-a/b`,
+		`alice|127.0.0.1|team-a|renameat|ok`,
+	} {
+		if e, ok := ParseAuditLine(line, root, time.Now()); ok {
+			t.Errorf("%q was recorded as %+v", line, e)
+		}
+	}
+}
