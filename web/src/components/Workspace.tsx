@@ -133,9 +133,14 @@ export function Workspace({
                     role="tab"
                     aria-selected={t.path === active}
                   >
-                    <button type="button" className="ws-tab-name" onClick={() => setActive(t.path)}>
+                    <button
+                      type="button"
+                      className="ws-tab-name"
+                      title={baseName(t.path)}
+                      onClick={() => setActive(t.path)}
+                    >
                       {dirty[t.path] && <span className="ws-dot" aria-label="저장 안 됨">●</span>}
-                      {baseName(t.path)}
+                      <span className="ws-tab-label">{baseName(t.path)}</span>
                     </button>
                     <button
                       type="button"

@@ -2158,12 +2158,19 @@ dialog menu {
   padding: 0.45rem 0.3rem 0.45rem 0.7rem;
   font-size: var(--t-sm);
   cursor: pointer;
+  display: flex;
+  align-items: center;
+  /* Said, because every button is centred, and what does not fit in a centred
+     one is cut off at both ends. */
+  justify-content: flex-start;
+  gap: 0.3rem;
+  min-width: 0;
+}
+/* An element of its own: text straight in a flex box gets no ellipsis. */
+.ws-tab-label {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  display: flex;
-  align-items: center;
-  gap: 0.3rem;
 }
 .ws-dot {
   color: var(--accent);
@@ -2178,18 +2185,23 @@ dialog menu {
   padding: 0.2rem 0.4rem;
   display: flex;
   align-items: center;
+  flex: none;
 }
 .ws-tab-x:hover {
   color: var(--fg);
 }
-/* A pane fills the main area and holds its own small header + the editor host.
-   [hidden] is honoured by the base reset, so an inactive tab is truly gone from
-   layout while staying mounted. */
+/* A pane fills the main area and holds its own small header + the editor host. */
 .ws-pane {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+/* The browser's own rule for [hidden] gives way to any display said here. An
+   inactive tab stays mounted, and has to be gone from the layout, the pointer and
+   the Tab key alike. */
+.ws-pane[hidden] {
+  display: none;
 }
 .ws-pane-head {
   display: flex;
