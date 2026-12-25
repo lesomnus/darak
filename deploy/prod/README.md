@@ -137,7 +137,7 @@ SSO 설정은 웹에서 바꿀 수 없고, 그럴 라우트도 없습니다. 관
 
 ### 개인 키 — 비밀번호 없이 스크립트에서
 
-사람이 신원 서비스([lesomnus/roster](https://github.com/lesomnus/roster))에서 만든 키로 파일 API를 쓸 수 있게 합니다. darak은 키를 만들지도 보관하지도 않습니다. SSO 발급자가 그 서비스의 것이어야 합니다 — 로그인이 키의 주인을 계정에 연결합니다.
+사람이 신원 서비스([lesomnus/roster](https://github.com/lesomnus/roster))에서 만든 키로 파일 API를 쓸 수 있게 합니다. darak은 키를 만들지도 보관하지도 않습니다. SSO 발급자가 그 서비스의 것이어야 합니다 — 로그인이 키의 주인을 계정에 연결합니다. 그래서 `DARAK_OIDC_ISSUER` 없이 `DARAK_TOKEN_*`를 주면 기동을 거부합니다.
 
 ```
 DARAK_TOKEN_ROSTER=http://roster:8081                 # server.http. allow_web 이 켜져 있어야 합니다

@@ -196,6 +196,21 @@ if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 		-identity-journal "$STATE_DIR/identity-journal.jsonl"
 	)
 
+	# What darak would refuse about the keys' settings, refused here instead: the
+	# flags below are passed only with DARAK_TOKEN_ROSTER, so without it darak
+	# would never hear of the rest and start with keys that do not work.
+	for name in DARAK_TOKEN_ROSTER_APP DARAK_TOKEN_ROSTER_ACCOUNT DARAK_TOKEN_AUDIENCE; do
+		[[ -z ${!name:-} || -n ${DARAK_TOKEN_ROSTER:-} ]] ||
+			die "$name is set but DARAK_TOKEN_ROSTER is not — say where the identity service is, or remove $name"
+	done
+	[[ -z ${DARAK_TOKEN_AUDIENCE:-} || $DARAK_TOKEN_AUDIENCE != "$DARAK_OIDC_CLIENT_ID" ]] ||
+		die "DARAK_TOKEN_AUDIENCE is the same as DARAK_OIDC_CLIENT_ID — the API needs a name of its own, e.g. https://nas.example.com/api, or an ID token would be taken for an access token"
+	if [[ -n ${DARAK_TOKEN_ROSTER_APP:-} && -z ${DARAK_TOKEN_ROSTER_ACCOUNT:-} ]]; then
+		die "DARAK_TOKEN_ROSTER_APP is set but DARAK_TOKEN_ROSTER_ACCOUNT is not — set both, or neither"
+	elif [[ -z ${DARAK_TOKEN_ROSTER_APP:-} && -n ${DARAK_TOKEN_ROSTER_ACCOUNT:-} ]]; then
+		die "DARAK_TOKEN_ROSTER_ACCOUNT is set but DARAK_TOKEN_ROSTER_APP is not — set both, or neither"
+	fi
+
 	# People's keys, checked at the identity service whose issuer this is. The
 	# key file stays where it is mounted: root reads it, and the helpers, which
 	# run as the users, cannot.
@@ -223,6 +238,14 @@ if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 			die "cannot read $DARAK_OIDC_CLIENT_SECRET_FILE"
 		args+=(-oidc-client-secret-file "$DARAK_OIDC_CLIENT_SECRET_FILE")
 	fi
+else
+	# Signing in is what links a key's owner to an account, so without an issuer
+	# none of these does anything.
+	for name in DARAK_TOKEN_ROSTER DARAK_TOKEN_ROSTER_KEY_FILE DARAK_TOKEN_ROSTER_TENANT \
+		DARAK_TOKEN_ROSTER_GROUP DARAK_TOKEN_ROSTER_APP DARAK_TOKEN_ROSTER_ACCOUNT DARAK_TOKEN_AUDIENCE; do
+		[[ -z ${!name:-} ]] ||
+			die "$name is set but DARAK_OIDC_ISSUER is not — people's keys need signing in with the company account; set the issuer, or remove $name"
+	done
 fi
 
 # The roster last: a static check with no system access, so a typo in it is a
