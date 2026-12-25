@@ -218,3 +218,51 @@ func TestPasswordStoreReportsAFailedCommand(t *testing.T) {
 		t.Fatal("a failed smbpasswd was reported as success")
 	}
 }
+
+// said is what an answer tells the page: its status, and the code without which
+// the page puts its own words to a status and not these.
+type said struct {
+	status      int
+	code, words string
+}
+
+func saidOf(t *testing.T, rec *httptest.ResponseRecorder) said {
+	t.Helper()
+	var v struct{ Error, Code string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Errorf("%s: %v", rec.Body, err)
+	}
+	return said{rec.Code, v.Code, v.Error}
+}
+
+// The page has words of its own for a 401 and a 503, about the session. Somebody
+// who mistyped their password would be told to sign in, and one whose password
+// nobody could look at that their session could not be.
+func TestAPasswordChangeSaysWhichNoItWas(t *testing.T) {
+	var down error
+	runner := &recordingRunner{}
+	h, _, _ := attemptsServer(t, func(c *Config) {
+		c.Auth = authFunc(func(_, password string) (bool, error) { return password == "right", down })
+		c.Passwords = &auth.PasswordStore{Runner: runner, Path: "smbpasswd"}
+	})
+	alice := signinSession(attemptsSignIn(h, "alice", "right", attemptsHere))
+	change := func(c *http.Cookie, current string) said {
+		return saidOf(t, attemptsChange(t.Context(), h, c, current, "a-new-password", attemptsHere))
+	}
+
+	if got, want := change(alice, "wrong"), (said{401, "wrong-password", "지금 쓰는 비밀번호가 맞지 않습니다."}); got != want {
+		t.Errorf("a wrong one = %+v, want %+v", got, want)
+	}
+	runner.err = errors.New("smbpasswd: exit status 1")
+	if got, want := change(alice, "right"), (said{503, "password-not-changed", "비밀번호를 바꾸지 못했습니다. 관리자에게 알려주세요."}); got != want {
+		t.Errorf("one that could not be set = %+v, want %+v", got, want)
+	}
+	down = auth.ErrUnavailable
+	if got, want := change(alice, "right"), (said{503, "password-unchecked", "지금 비밀번호를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요."}); got != want {
+		t.Errorf("one that could not be checked = %+v, want %+v", got, want)
+	}
+	// This one is about the session, and the page's words are the right ones.
+	if got := change(&http.Cookie{Name: CookieName, Value: "over"}, "right"); got.status != 401 || got.code != "" {
+		t.Errorf("without a session = %+v, want a 401 with no code", got)
+	}
+}

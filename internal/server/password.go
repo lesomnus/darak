@@ -63,7 +63,7 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		// The store could not be asked. Reporting that as a wrong password would
 		// send somebody hunting for a password they have not forgotten.
-		writeError(w, http.StatusServiceUnavailable, "지금 비밀번호를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
+		passwordError(w, http.StatusServiceUnavailable, "password-unchecked", "지금 비밀번호를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
 		return
 	case wait > 0:
 		passwordMustWait(w, wait)
@@ -73,7 +73,7 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 		// lands here, because ntlm_auth refuses it — which is correct: somebody
 		// who may not sign in may not set a new password either.
 		slog.Warn("password change refused: current password did not verify", "user", user)
-		writeError(w, http.StatusUnauthorized, "지금 쓰는 비밀번호가 맞지 않습니다.")
+		passwordError(w, http.StatusUnauthorized, "wrong-password", "지금 쓰는 비밀번호가 맞지 않습니다.")
 		return
 	}
 
@@ -83,7 +83,7 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		slog.Error("could not change a password", "user", user, "err", err)
-		writeError(w, http.StatusServiceUnavailable, "비밀번호를 바꾸지 못했습니다. 관리자에게 알려주세요.")
+		passwordError(w, http.StatusServiceUnavailable, "password-not-changed", "비밀번호를 바꾸지 못했습니다. 관리자에게 알려주세요.")
 		return
 	}
 
@@ -110,6 +110,14 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("password changed", "user", user)
 	writeJSON(w, http.StatusOK, map[string]any{"sessions_closed": closeErr == nil})
+}
+
+// passwordError answers about a password where the status would be taken for
+// something else. Without a code the page puts its own words to a status, and to
+// a 401 or a 503 they are about the session: that nobody is signed in, or that
+// nobody can tell. With one it shows this sentence.
+func passwordError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg, "code": code})
 }
 
 // passwordMustWait answers a change that came too early. Not in the words of a

@@ -41,3 +41,14 @@ test('a password change that has to wait says how long', async () => {
   const wait = '비밀번호를 여러 번 틀렸습니다. 12초 뒤에 다시 시도해 주세요.'
   assert.equal(await told(429, { error: wait, code: 'wait' }, () => api.changePassword('old', 'a-new-password')), wait)
 })
+
+// A 401 is nearly everywhere that nobody is signed in. This one has a code,
+// because the person is, and mistyped.
+test('a wrong current password is said to be that, and an ended session that one', async () => {
+  const change = () => api.changePassword('old', 'a-new-password')
+  assert.equal(
+    await told(401, { error: '지금 쓰는 비밀번호가 맞지 않습니다.', code: 'wrong-password' }, change),
+    '지금 쓰는 비밀번호가 맞지 않습니다.',
+  )
+  assert.equal(await told(401, { error: 'session expired' }, change), '로그인이 필요합니다.')
+})
