@@ -2151,6 +2151,13 @@ dialog menu {
 .ws-tab.active {
   background: var(--bg);
 }
+/* Of their own, as the tree's rows have: a button's is the accent it is filled
+   with, and these are not filled. */
+.ws-tab-name:hover:not(:disabled),
+.ws-tab-x:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--fg);
+}
 .ws-tab-name {
   border: 0;
   background: none;
@@ -2186,9 +2193,6 @@ dialog menu {
   display: flex;
   align-items: center;
   flex: none;
-}
-.ws-tab-x:hover {
-  color: var(--fg);
 }
 /* A pane fills the main area and holds its own small header + the editor host. */
 .ws-pane {
