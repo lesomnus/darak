@@ -145,7 +145,7 @@ func (s *Server) handleAdminUserRead(w http.ResponseWriter, r *http.Request) {
 	rest := requestPath(r, "/api/admin/users/")
 	name, op, ok := strings.Cut(rest, "/")
 	if !ok || name == "" {
-		writeError(w, http.StatusBadRequest, "expected /api/admin/users/<user>/initial-password")
+		writeError(w, http.StatusBadRequest, "expected /api/admin/users/<user>/<initial-password|keys>")
 		return
 	}
 	switch op {

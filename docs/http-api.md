@@ -8,19 +8,20 @@
 
 ## 1. 형태
 
-- **JSON over HTTP.** WebDAV 가 아니다. `PROPFIND`·`MKCOL`·`COPY`·`MOVE`·`LOCK` 은 없고, 디렉터리 목록은 그냥 그 경로에 `GET` 하면 JSON 으로 온다.
-- **인증은 세션 쿠키, 그리고 파일 라우트에 한해 개인 키.** 쿠키는 `darak_session`, `HttpOnly`, `Path=/`, `SameSite=Lax`, 그리고 배포가 그렇게 설정했으면 `Secure`. 키는 `Authorization: Bearer rt_…` 다(§2.6). Basic 은 없다.
+- **JSON over HTTP.** `/api/` 는 WebDAV 가 아니다. 디렉터리 목록은 그냥 그 경로에 `GET` 하면 JSON 으로 온다. WebDAV 는 같은 파일을 두고 `/dav/` 에 따로 있다(§2.6).
+- **인증은 세션 쿠키, 그리고 파일 라우트에 한해 개인 키.** 쿠키는 `darak_session`, `HttpOnly`, `Path=/`, `SameSite=Lax`, 그리고 배포가 그렇게 설정했으면 `Secure`. 키는 `Authorization: Bearer rt_…` 다(§2.6). Basic 은 `/dav/` 만 받고, 비밀번호 자리에 키를 넣는다.
 - **CSRF 토큰은 없다.** 쿠키의 `SameSite=Lax` 가 유일한 방어다. 브라우저 밖에서 부를 때는 키를 쓴다 — 쿠키가 없으니 해당이 없다.
 - **경로는 절대 경로로 고정.** `/api/…` 를 하드코딩하므로 서브패스 마운트가 안 된다([배포 문서](../deploy/prod/README.md) 참고).
 - **본문은 30 초 안에 다 와야 한다.** 업로드(`PUT /api/files/…`, `PUT /dav/…`)가 아닌 모든 요청이 그렇다. 본문을 쓰지 않는 라우트도, 401 이나 404 로 끝날 요청도 같다. 늦으면 라우트에 닿지 않고 **408** 이며 연결을 닫는다.
   - 업로드는 서버가 받기로 한 뒤에는 기한이 없다. 받지 않기로 한 업로드(401·403 등)는 그 답을 주고, 남은 본문을 30 초까지만 기다렸다가 연결을 닫는다.
   - 업로드가 아닌 본문은 **256 KiB** 까지만 읽는다. 넘으면 연결을 닫고, 답은 라우트가 정한다. 본문을 읽는 라우트는 자기 400 을, 읽지 않는 라우트는 평소의 답을 준다. 인터페이스로 넘어가는 요청은 **502** 다.
 
-세 가지 접두어가 한 포트에 있다.
+네 가지 접두어가 한 포트에 있다.
 
 | 접두어 | 인증 | 무엇 |
 |---|---|---|
 | `/api/…` | 세션 쿠키 | API 전부 |
+| `/dav/…` | 개인 키 | WebDAV |
 | `/s/…` | **없음** — URL 이 곧 자격증명 | 공유 링크의 공개 측 |
 | 그 외 | 없음 | 브라우저 인터페이스 (SPA) |
 
@@ -210,7 +211,9 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 
 ### GET /api/whoami
 
-성공 **200** `{"user": "..."}`. 신원은 **오직 세션에서만** 온다 — `?user=`, `X-User`, `Authorization` 전부 무시된다(테스트가 고정하고 있다).
+성공 **200** `{"user": string, "anonymous": bool}`. `anonymous` 는 세션 없이 익명 계정으로 답했다는 뜻이고, 그때 `user` 는 그 계정이다. 키로 물으면 `key` 나 `app` 이 더 붙는다(§2.6).
+
+신원은 **세션이나 키에서만** 온다 — `?user=`, `X-User` 는 무시된다. 키를 받지 않는 배포에서는 `Authorization` 도 그렇다(테스트가 고정하고 있다).
 
 ### GET /api/public
 
@@ -325,9 +328,11 @@ roster 를 읽을 수 없으면 거부한다(잠시 후 다시). 번호가 적�
 
 ### GET /api/branding
 
-**200** `{"name": string, "logo": bool, "sso": bool}`. `Cache-Control: no-cache`.
+**200** `{"name": string, "logo": bool, "sso": bool, "keys": bool, "terminal"?: {"app": string, "account": string}}`. `Cache-Control: no-cache`.
 
 `sso` 는 제공자가 **설정되어 있는지**이지 **닿는지**가 아니다. IdP가 죽었을 때 버튼을 감추면 플래그가 안 먹은 것처럼 보이고, 버튼을 눌러 나오는 안내가 부재보다 훨씬 많은 것을 말해준다.
+
+`keys` 는 자기 키를 다루는 화면(`/api/keys`)이 있는지, `terminal` 은 터미널이 로그인할 곳이다(§2.6). `terminal` 은 설정되지 않았으면 없다.
 
 `name` 은 `-brand-name` 이고 비어 있을 수 없다 — 설정하지 않으면 `파일 서버` 다. `logo` 는 `/api/branding/logo` 에 내놓을 것이 있는지다. 먼저 물어보고 나서 `<img>` 를 거는 이유는, 기본 설치에서 모든 페이지 구석에 깨진 이미지 아이콘이 뜨지 않게 하기 위해서다.
 
