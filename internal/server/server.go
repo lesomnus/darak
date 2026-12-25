@@ -558,6 +558,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// The credential store could not be asked. Answering "wrong password"
 		// would make every user look like they had forgotten theirs at once and
 		// send whoever is on call to the wrong system.
+		//
+		// Said in the log as well, or the right system is never found: the answer
+		// goes to somebody who cannot do anything about it. Not for a request whose
+		// client left, which is no news about the store. The error names what
+		// could not be asked and never what was typed (see auth.Authenticate).
+		if !errors.Is(err, context.Canceled) {
+			slog.Error("a password could not be checked", "user", body.User, "err", err)
+		}
 		writeError(w, http.StatusServiceUnavailable, "cannot verify credentials right now")
 		return
 	}
