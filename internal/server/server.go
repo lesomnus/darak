@@ -871,7 +871,14 @@ func (s *Server) mayReplace(w http.ResponseWriter, r *http.Request, user, p stri
 	if len(match) == 0 {
 		return true
 	}
-	st, err := s.cfg.FS.Stat(r.Context(), user, p)
+	// Opened, as GET opens it, and not asked of the path: that is answered about a
+	// link itself, where the tag the client holds is of the file it leads to.
+	var st *wire.Stat
+	f, err := s.cfg.FS.Open(r.Context(), user, p)
+	if err == nil {
+		st, err = statOpened(f)
+		f.Close()
+	}
 	var gone *vfs.Errno
 	switch {
 	case errors.As(err, &gone) && (gone.Err == unix.ENOENT || gone.Err == unix.ENOTDIR):

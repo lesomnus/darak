@@ -225,3 +225,39 @@ func TestASaveAnswersTheTagOfItsOwnVersion(t *testing.T) {
 		t.Errorf("saving over the version stored in between = %d, want 412", again.Code)
 	}
 }
+
+// GET reads through a link and has the tag of the file at the end of it. A tag
+// compared with the link's own would never match, and every save of such a file
+// would be refused as a change by somebody else.
+func TestASaveThroughALinkNamesWhatGETRead(t *testing.T) {
+	for _, route := range []string{"/api/files/", "/dav/"} {
+		t.Run(route, func(t *testing.T) {
+			h, _ := filesHarness(t, 0)
+			c := h.login("alice")
+			home := filepath.Join(h.root, "homes/alice")
+			if err := os.WriteFile(filepath.Join(home, "real.txt"), []byte("opened"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("real.txt", filepath.Join(home, "link.txt")); err != nil {
+				t.Fatal(err)
+			}
+			target := route + "homes/alice/link.txt"
+			tag := func() string { return h.do("GET", "/api/files/homes/alice/link.txt", nil, c).Header().Get("ETag") }
+
+			stale := tag()
+			if err := os.WriteFile(filepath.Join(home, "real.txt"), []byte("changed since"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if rec := ifMatchPut(h, c, target, "mine", stale); rec.Code != http.StatusPreconditionFailed {
+				t.Errorf("a stale tag: %d %s, want 412", rec.Code, rec.Body)
+			}
+			rec := ifMatchPut(h, c, target, "mine", tag())
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("the tag GET gave: %d %s, want 204", rec.Code, rec.Body)
+			}
+			if got, want := rec.Header().Get("ETag"), tag(); got != want {
+				t.Errorf("the save answered %s and GET says %s", got, want)
+			}
+		})
+	}
+}
