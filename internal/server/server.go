@@ -55,9 +55,10 @@ type Config struct {
 	// conceal: the caller is already an administrator.
 	Activity *activity.Store
 
-	// SSO signs people in through an identity provider. Nil makes every /api/sso
-	// route a 404 and the login page draw no button — the password path is the
-	// one that is always there.
+	// SSO signs people in through an identity provider. Nil makes /api/sso/login
+	// and /api/sso/callback a 404 and the login page draw no button — the password
+	// path is the one that is always there. /api/sso/notice is 200 all the same,
+	// and has nothing to say.
 	SSO *sso.Provider
 	// Ledger says whose an account is where the roster declares it
 	// (`sso_subject`). Required when SSO is set: a sign-in to such an account
