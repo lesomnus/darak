@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -516,4 +518,34 @@ func TestAKeyNeedsTheRostersPersonToo(t *testing.T) {
 	ledger.err = errors.New("roster does not load")
 	ledger.mu.Unlock()
 	who("rt_carol", http.StatusServiceUnavailable)
+}
+
+// Which no it was is all an operator has to go on when an app's every token is
+// refused. Anybody can send a key that is none, so it is not in the log of a
+// server that was not asked to say it.
+func TestWhyAKeyWasRefusedIsInTheDebugLog(t *testing.T) {
+	keyed, k, _ := withKeys(t)
+	h, _, _, _ := liveHarness(t, keyed)
+	k.err = fmt.Errorf("%w: it has expired", token.ErrRefused)
+
+	var log bytes.Buffer
+	was := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(was) })
+	for level, want := range map[slog.Level]bool{slog.LevelDebug: true, slog.LevelInfo: false} {
+		log.Reset()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: level})))
+		req := httptest.NewRequest("GET", "/api/whoami", nil)
+		req.Header.Set("Authorization", "Bearer rt_a-secret")
+		rec := httptest.NewRecorder()
+		h.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("= %d %s, want 401", rec.Code, rec.Body)
+		}
+		if got := strings.Contains(log.String(), "it has expired"); got != want {
+			t.Errorf("at %v, said in the log = %v, want %v: %s", level, got, want, log.String())
+		}
+		if strings.Contains(log.String(), "rt_a-secret") {
+			t.Errorf("the key is in the log: %s", log.String())
+		}
+	}
 }
