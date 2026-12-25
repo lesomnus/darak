@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -474,5 +475,54 @@ func TestUsage(t *testing.T) {
 	s.signIn(n, "rt_good")
 	if err := run(ctx, s.env, []string{"rm", "me/a.txt", "me/sub"}); !errors.Is(err, context.Canceled) || len(n.files) != 6 {
 		t.Errorf("stopped = %v, %v", err, n.files)
+	}
+}
+
+// A server that takes the connection and says nothing is an error in the end,
+// and not a command that never comes back.
+func TestAServerThatNeverAnswersIsNotWaitedForForEver(t *testing.T) {
+	stop := make(chan struct{})
+	mute := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-stop
+	}))
+	defer mute.Close()
+	defer close(stop)
+
+	// The test's own end, for a client that has none.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	c := newClientWithin(mute.URL, "rt_good", 50*time.Millisecond, time.Hour)
+	_, err := c.whoami(ctx)
+	var late net.Error
+	if ctx.Err() != nil || !errors.As(err, &late) || !late.Timeout() {
+		t.Errorf("whoami = %v, and the test's own time is up: %v", err, ctx.Err())
+	}
+
+	// An upload is given longer: the server has all of it and is putting it on
+	// its disk. So it is the other bound that ends one.
+	c = newClientWithin(mute.URL, "rt_good", time.Hour, 50*time.Millisecond)
+	_, err = c.ask(ctx, http.MethodPut, "/api/files/teams/a", strings.NewReader("x"), 1)
+	if ctx.Err() != nil || !errors.As(err, &late) || !late.Timeout() {
+		t.Errorf("put = %v, and the test's own time is up: %v", err, ctx.Err())
+	}
+}
+
+// What a command is run with has both bounds, keeps the default's on connecting,
+// and has none on the whole of a transfer.
+func TestEveryClientHasItsBounds(t *testing.T) {
+	c := newClient("https://nas.example.com", "")
+	for name, v := range map[string]struct {
+		http *http.Client
+		want time.Duration
+	}{"ordinary": {c.http, answerWithin}, "upload": {c.upload, storedWithin}} {
+		tr, ok := v.http.Transport.(*http.Transport)
+		if !ok || tr.ResponseHeaderTimeout != v.want || tr.TLSHandshakeTimeout == 0 || tr.DialContext == nil || tr.Proxy == nil {
+			t.Errorf("%s: %+v", name, v.http.Transport)
+		}
+		if v.http.Timeout != 0 || v.http.CheckRedirect == nil {
+			t.Errorf("%s: ends after %v, redirects refused: %v", name, v.http.Timeout, v.http.CheckRedirect != nil)
+		}
 	}
 }

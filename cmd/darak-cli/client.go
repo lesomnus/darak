@@ -13,18 +13,46 @@ import (
 	"time"
 )
 
+// How long an answer is waited for, from when the whole request has been sent to
+// the first of what is said to it. Without one, a server that takes a connection
+// and says nothing holds a command for ever, and a nightly script's pile up.
+//
+// A file sent is given much longer than anything else. The clock starts when the
+// last of it has left here, and the server puts all of it safely on its disk
+// before it answers, which for a large one on a busy disk is minutes and is not
+// a server that has gone.
+//
+// Neither is a bound on the whole: how long a transfer takes is its size's to
+// say.
+const (
+	answerWithin = 30 * time.Second
+	storedWithin = 10 * time.Minute
+)
+
 // client is a server, and who we are to it.
 type client struct {
 	server, key string
 	http        *http.Client
+	upload      *http.Client // for a request that carries a file
 }
 
 func newClient(server, key string) *client {
-	return &client{server: server, key: key, http: &http.Client{
-		// The key is on every request, and a redirect would take it to wherever it
-		// says.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	return newClientWithin(server, key, answerWithin, storedWithin)
+}
+
+func newClientWithin(server, key string, answer, stored time.Duration) *client {
+	within := func(d time.Duration) *http.Client {
+		// The default's own, for the bounds it has on connecting.
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.ResponseHeaderTimeout = d
+		return &http.Client{
+			Transport: t,
+			// The key is on every request, and a redirect would take it to wherever it
+			// says.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	}
+	return &client{server: server, key: key, http: within(answer), upload: within(stored)}
 }
 
 // serverOf is an address as somebody types one.
@@ -94,7 +122,11 @@ func (c *client) ask(ctx context.Context, method, at string, body io.Reader, siz
 	if c.key != "" {
 		req.Header.Set("Authorization", "Bearer "+c.key)
 	}
-	res, err := c.http.Do(req)
+	cl := c.http
+	if method == http.MethodPut { // which is a file, and nothing else here is
+		cl = c.upload
+	}
+	res, err := cl.Do(req)
 	if err != nil {
 		return nil, err
 	}
