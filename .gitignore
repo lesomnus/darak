@@ -6,3 +6,8 @@
 # local state
 *.tar.gz
 .env
+
+# what deploy/prod/README.md has people put beside the compose file: the seed,
+# client secrets and keys, and the TLS private key
+/deploy/prod/secrets/
+/deploy/prod/tls/
