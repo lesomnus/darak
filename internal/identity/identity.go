@@ -32,6 +32,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -94,7 +95,9 @@ func subjectKey(issuer, subject string) string { return issuer + "\x00" + subjec
 // loadLocked replaces the contents from JSON; the caller holds the lock.
 //
 // A malformed or contradictory file is an error rather than an empty start: an
-// empty start would end every key's way to its account without saying why.
+// empty start would end every key's way to its account without saying why. It
+// changes nothing: the contents are replaced only once every entry has passed,
+// since the entries ahead of a bad one are no record of anything.
 func (s *Logins) loadLocked(data []byte) error {
 	var list []Login
 	if len(data) > 0 {
@@ -102,7 +105,8 @@ func (s *Logins) loadLocked(data []byte) error {
 			return fmt.Errorf("identity: parse sign-ins: %w", err)
 		}
 	}
-	s.reset()
+	byAccount := make(map[string]*Login, len(list))
+	bySubject := make(map[string]string, len(list))
 	for i := range list {
 		l := list[i]
 		if !auth.ValidName(l.Account) {
@@ -111,16 +115,17 @@ func (s *Logins) loadLocked(data []byte) error {
 		if l.Issuer == "" || l.Subject == "" {
 			return fmt.Errorf("identity: the sign-in recorded for %q names nobody", l.Account)
 		}
-		if _, dup := s.byAccount[l.Account]; dup {
+		if _, dup := byAccount[l.Account]; dup {
 			return fmt.Errorf("identity: %q appears twice", l.Account)
 		}
 		k := subjectKey(l.Issuer, l.Subject)
-		if other, dup := s.bySubject[k]; dup {
+		if other, dup := bySubject[k]; dup {
 			return fmt.Errorf("identity: subject %q is recorded for both %q and %q", l.Subject, other, l.Account)
 		}
-		s.byAccount[l.Account] = &l
-		s.bySubject[k] = l.Account
+		byAccount[l.Account] = &l
+		bySubject[k] = l.Account
 	}
+	s.byAccount, s.bySubject = byAccount, bySubject
 	return nil
 }
 
@@ -131,11 +136,30 @@ func (s *Logins) marshalLocked() ([]byte, error) {
 }
 
 // fresh reloads from the shared file if another replica has written. The caller
-// holds the lock. A reload error surfaces on the next write rather than failing
-// a read: the last-known record is a better answer than none.
+// holds the lock. A reload error is logged rather than failing a read: the
+// last-known record is a better answer than none. A write over the same file
+// still fails with it.
+//
+// A file that was read and rejected is marked as seen, so that it is reported
+// once and not read again by every request until it changes. One that could not
+// be read at all is not: nothing is known of what it holds, and the next request
+// may well be able to read it.
 func (s *Logins) fresh() {
-	if s.guard != nil {
-		_ = s.guard.Fresh(s.loadLocked)
+	if s.guard == nil {
+		return
+	}
+	rejected := false
+	err := s.guard.Fresh(func(data []byte) error {
+		err := s.loadLocked(data)
+		rejected = err != nil
+		return err
+	})
+	if err == nil {
+		return
+	}
+	slog.Warn("could not reload the sign-in record; going on with the last one read", "err", err)
+	if rejected {
+		s.guard.Seen()
 	}
 }
 
