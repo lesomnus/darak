@@ -112,6 +112,11 @@ type Config struct {
 	// deployment say which it is.
 	SecureCookies bool
 
+	// TrustedOrigins are origins, as a browser writes them (scheme://host[:port]),
+	// whose pages may have a signed-in browser change things here besides this
+	// server's own. Empty is right unless a proxy rewrites Host; see sameOrigin.
+	TrustedOrigins []string
+
 	// CookieKey signs the session cookie (HMAC-SHA256). It MUST be the same on
 	// every replica, or a cookie one pod issued will not verify on another. Empty
 	// means "no shared key": a random per-process key is used, which works for a
@@ -150,6 +155,7 @@ type Server struct {
 	notices  *notices
 	gates    *gates
 	asks     *asks
+	origins  *http.CrossOriginProtection
 }
 
 func New(cfg Config) (*Server, error) {
@@ -177,6 +183,10 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Brand.Name == "" {
 		cfg.Brand.Name = DefaultBrandName
 	}
+	origins, err := newOrigins(cfg.TrustedOrigins)
+	if err != nil {
+		return nil, err
+	}
 	return &Server{
 		cfg:      cfg,
 		sessions: NewSessions(cfg.SessionTTL, cfg.CookieKey, newEpochStore(cfg.SessionEpochPath)),
@@ -184,6 +194,7 @@ func New(cfg Config) (*Server, error) {
 		notices:  newNotices(),
 		gates:    newGates(cfg.Gate),
 		asks:     newAsks(),
+		origins:  origins,
 	}, nil
 }
 
@@ -305,8 +316,14 @@ func (s *Server) Handler() http.Handler {
 	// Compress is outside every handler, so it sees the Content-Type each settled
 	// on and can decide from that rather than from the route.
 	//
-	// punctual is outside it, so that it has the connection's own writer.
-	return secured(punctual(Compress(mux)))
+	// sameOrigin is outside every route, so nothing has been done when it refuses.
+	// It is inside punctual, because the server reads what a refused request had
+	// left to send, and that has to end; and inside secured, whose headers a refusal
+	// carries too. What it goes by is as the client sent it: neither changes a
+	// request but for its body.
+	//
+	// punctual is outside them, so that it has the connection's own writer.
+	return secured(punctual(s.sameOrigin(Compress(mux))))
 }
 
 // secured puts the security headers on every response, whoever writes it: a

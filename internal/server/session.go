@@ -205,8 +205,9 @@ func (s *Sessions) Len() int { return 0 }
 //
 // HttpOnly keeps the token away from any script on the page, which matters
 // because file names and content are rendered from user-supplied data. SameSite
-// blocks a cross-site form from acting as the logged-in user. Secure is left to
-// the caller: forcing it would make the thing unusable over plain HTTP on a
+// keeps the cookie off a form another site posts. A page on a host beside this
+// one is the same site and its requests do carry it, so changes are also checked
+// for the origin that asked (sameOrigin). Secure is left to the caller: forcing it would make the thing unusable over plain HTTP on a
 // developer's machine, and quietly not setting it in production is worse than
 // requiring the decision.
 func setCookie(w http.ResponseWriter, token string, ttl time.Duration, secure bool) {

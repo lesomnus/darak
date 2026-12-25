@@ -85,6 +85,7 @@ func realMain() error {
 		activityDir   = flag.String("activity", "/var/lib/darak/activity", "where the who-changed-what record is kept; empty disables it")
 		activityKeep  = flag.Duration("activity-keep", activity.DefaultKeep, "how long to keep activity records (permanent retention is a backup's job)")
 		smbLog        = flag.String("smb-log", "/var/log/samba/audit.log", "smbd's log, read for full_audit records; empty disables the SMB half")
+		trusted       []string
 		brandName     = flag.String("brand-name", server.DefaultBrandName, "what the interface calls this installation, in the corner and in the page title")
 		brandLogo     = flag.String("brand-logo", "", "image file to draw in the corner instead of the built-in mark (svg, png, jpg, webp, gif, avif, ico; read once at startup)")
 
@@ -105,6 +106,12 @@ func realMain() error {
 		journalFile    = flag.String("identity-journal", "/var/lib/darak/identity-journal.jsonl", "append-only record of who started signing in to which account; empty disables it")
 		usersyncBin    = flag.String("usersync", "usersync", "the usersync binary, which reads the roster: whose an account is (sso_subject) is asked of it")
 	)
+	flag.Func("trusted-origin", "an origin besides this server's own whose pages may change things here as whoever is signed in, as a browser writes it: https://files.example.com, with the port if it is not the usual one and no path. "+
+		"Repeatable; none by default. Needed only where a proxy in front replaces the Host header: a browser that sends no Sec-Fetch-Site (one from before 2023, or any over plain HTTP) is then judged by comparing its Origin with a Host it never saw, and every change it makes is refused with 403. "+
+		"Passing Host through is the better fix; otherwise give the address people open this server at, and never another service's", func(v string) error {
+		trusted = append(trusted, v)
+		return nil
+	})
 	flag.Parse()
 
 	// Starting a process as another user needs privilege. Without it every
@@ -416,6 +423,7 @@ func realMain() error {
 		Gate:             gate,
 		SessionTTL:       *sessionTTL,
 		SecureCookies:    *secureCookies,
+		TrustedOrigins:   trusted,
 		CookieKey:        cookieKey,
 		SessionEpochPath: *epochsFile,
 		MaxUpload:        *maxUpload,
