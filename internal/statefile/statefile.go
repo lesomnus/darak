@@ -27,6 +27,7 @@
 package statefile
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -276,12 +277,21 @@ func replace(path string, data []byte) error {
 // By the time it fails the new file is already in place and other replicas may
 // have read it, so an error here says that the change may not last, not that it
 // was not made.
+//
+// EINVAL and ENOTSUP are not such errors. They are how a filesystem says it has
+// no such operation for a directory, as some network and FUSE ones do not. The
+// rename is done and there is nothing more to ask of it, and taking the answer
+// for a failure would have every write there reported as one.
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("statefile: %w", err)
 	}
-	if err := d.Sync(); err != nil {
+	err = d.Sync()
+	if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) {
+		err = nil
+	}
+	if err != nil {
 		d.Close()
 		return fmt.Errorf("statefile: %w", err)
 	}

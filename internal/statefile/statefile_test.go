@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -296,5 +297,22 @@ func TestFreshNoticesARewriteOfTheSameTickAndSize(t *testing.T) {
 	_, a, _ := collide(t)
 	if got, err := a.get("k"); err != nil || got != "new" {
 		t.Errorf("get = %q, %v; want new, as the other replica wrote", got, err)
+	}
+}
+
+// A filesystem that has no way to sync a directory does not fail every write.
+// procfs is one, and refuses root like anybody else.
+func TestSyncDirWhereDirectoriesCannotBeSynced(t *testing.T) {
+	const dir = "/proc/self"
+	d, err := os.Open(dir)
+	if err != nil {
+		t.Skipf("no procfs here: %v", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); !errors.Is(err, syscall.EINVAL) {
+		t.Skipf("syncing %s says %v; this test needs it to be refused with EINVAL", dir, err)
+	}
+	if err := syncDir(dir); err != nil {
+		t.Errorf("syncDir = %v; want the refusal passed over", err)
 	}
 }
