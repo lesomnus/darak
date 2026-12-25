@@ -213,18 +213,24 @@ func (a NTLM) Authenticate(ctx context.Context, user, password string) (bool, er
 }
 
 // refusals are the statuses that are an answer about the person: this name or this
-// password does not open anything here. Each was seen from Samba 4.22, by asking it
-// the question that has it (auth_test.go has the answers as they came).
+// password does not open anything here. Each but one was seen from Samba 4.22, by
+// asking it the question that has it (auth_test.go has the answers as they came).
+//
+// The one is NT_STATUS_LOGON_FAILURE, which a standalone server did not give. It
+// means that the name or the password is wrong, without saying which, and is what a
+// domain controller may answer to either. Left out, a wrong password in a domain
+// could be a 503 that is counted against nobody.
 //
 // A list of what is a no, and not of what is an outage, because of which mistake
 // is the worse. A refusal missing from it says "cannot verify" to somebody who
 // mistyped; an outage taken for a refusal says "wrong password" to everybody at
 // once, and counts it against them.
 //
-// A domain controller may have others -- NT_STATUS_LOGON_FAILURE is its general
-// one -- which belong here once they have been seen.
+// A domain controller may have others. Check this list against one before joining
+// its domain.
 var refusals = map[string]bool{
 	"NT_STATUS_WRONG_PASSWORD":       true,
+	"NT_STATUS_LOGON_FAILURE":        true,
 	"NT_STATUS_NO_SUCH_USER":         true, // also an account of the system's with no SMB one
 	"NT_STATUS_ACCOUNT_DISABLED":     true,
 	"NT_STATUS_ACCOUNT_LOCKED_OUT":   true,

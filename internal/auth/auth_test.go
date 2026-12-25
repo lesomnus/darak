@@ -92,6 +92,9 @@ const (
 	saidEnded  = "NT_STATUS_ACCOUNT_EXPIRED: The user account has expired. (0xc0000193)\nERR\n"
 	saidOld    = "NT_STATUS_PASSWORD_EXPIRED: The user account password has expired. (0xc0000071)\nERR\n"
 	saidChange = "NT_STATUS_PASSWORD_MUST_CHANGE: The user password must be changed before logging on the first time. (0xc0000224)\nERR\n"
+	// Not recorded, unlike the rest: it is a domain controller's, and is written
+	// here from Samba's own table of statuses.
+	saidEither = "NT_STATUS_LOGON_FAILURE: The attempted logon is invalid. This is either due to a bad username or authentication information. (0xc000006d)\nERR\n"
 	// The same for a right password and a wrong one, with winbindd killed and in
 	// the moment before one that was just started listens.
 	saidGone = "could not obtain winbind domain name!\nReading winbind reply failed! (0x01)\n:  (0x0)\nERR\n"
@@ -112,6 +115,7 @@ func TestWhatNtlmAuthSays(t *testing.T) {
 		"a wrong password":                  {out: saidWrong},
 		"after what it says of smb.conf":    {out: readingConf + saidWrong},
 		"a name with no account":            {out: saidNobody},
+		"either, by a domain controller":    {out: saidEither},
 		"a disabled account":                {out: saidOff},
 		"a locked account":                  {out: saidLocked},
 		"an account past its end":           {out: saidEnded},
