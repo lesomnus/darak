@@ -2,8 +2,10 @@ package statefile
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -121,5 +123,100 @@ func TestFreshInitializesEmptyStore(t *testing.T) {
 	a.m["stale"] = "should be cleared by load(nil)"
 	if got, err := a.get("stale"); err != nil || got != "" {
 		t.Fatalf("get on missing file = %q, %v; want empty", got, err)
+	}
+}
+
+// onDisk is what a replica that starts now would load.
+func onDisk(t *testing.T, path string) map[string]string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]string{}
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// A change that could not be stored is not kept in memory either: the caller
+// was told it failed, so this replica must neither go on serving it nor commit
+// it along with its next write. That holds wherever the write failed.
+func TestAFailedWriteIsNotKeptInMemory(t *testing.T) {
+	boom := errors.New("boom")
+	for name, c := range map[string]struct {
+		// base is the state file's name.
+		base    string
+		mutate  error
+		marshal error
+	}{
+		"mutate":  {base: "state.json", mutate: boom},
+		"marshal": {base: "state.json", marshal: boom},
+		// The longest name that leaves room for ".lock" has none for the temp
+		// file's longer suffix, so replace fails, and fails for root as well.
+		"replace": {base: strings.Repeat("s", 250)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), c.base)
+			if err := os.WriteFile(path, []byte(`{"k":"stored"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			a := newStore(path)
+			if got, err := a.get("k"); err != nil || got != "stored" {
+				t.Fatalf("get = %q, %v; want stored", got, err)
+			}
+
+			err := a.g.Write(a.load, func() (bool, error) {
+				a.m["k"] = "failed"
+				return c.mutate == nil, c.mutate
+			}, func() ([]byte, error) {
+				if c.marshal != nil {
+					return nil, c.marshal
+				}
+				return a.marshal()
+			})
+			if err == nil {
+				t.Fatal("the write succeeded; this test needs it to fail")
+			}
+			if got, err := a.get("k"); err != nil || got != "stored" {
+				t.Errorf("after a failed write, get = %q, %v; want what the file holds, stored", got, err)
+			}
+		})
+	}
+}
+
+// The next write that succeeds starts from the file, with no read in between to
+// put the memory right first.
+func TestAFailedWriteIsNotCommittedByTheNext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	a := newStore(path)
+	if err := a.set("k", "stored"); err != nil {
+		t.Fatal(err)
+	}
+	err := a.g.Write(a.load, func() (bool, error) { a.m["k"] = "failed"; return true, nil },
+		func() ([]byte, error) { return nil, errors.New("boom") })
+	if err == nil {
+		t.Fatal("the write succeeded; this test needs it to fail")
+	}
+	if err := a.set("other", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := onDisk(t, path); got["k"] != "stored" || got["other"] != "1" {
+		t.Errorf("file = %v; want k=stored and other=1", got)
+	}
+}
+
+// With no file yet, nothing is committed, and that is what a failed first write
+// goes back to.
+func TestAFailedFirstWriteLeavesNothing(t *testing.T) {
+	a := newStore(filepath.Join(t.TempDir(), "state.json"))
+	err := a.g.Write(a.load, func() (bool, error) { a.m["k"] = "failed"; return true, nil },
+		func() ([]byte, error) { return nil, errors.New("boom") })
+	if err == nil {
+		t.Fatal("the write succeeded; this test needs it to fail")
+	}
+	if got, err := a.get("k"); err != nil || got != "" {
+		t.Errorf("get = %q, %v; want nothing", got, err)
 	}
 }

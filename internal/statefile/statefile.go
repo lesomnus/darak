@@ -121,6 +121,9 @@ func (g *Guard) Seen() {
 // Sweep with nothing expired reports false, and the file (and its mtime, which
 // every other replica watches) is left untouched.
 //
+// If anything fails once mutate has run, mutate's own error included, the change
+// is not kept in memory: the next Fresh or Write loads the file again.
+//
 // A nil Guard just runs mutate: there is no file to lock or rewrite.
 func (g *Guard) Write(load func([]byte) error, mutate func() (bool, error), marshal func() ([]byte, error)) error {
 	if g == nil || g.path == "" {
@@ -140,11 +143,18 @@ func (g *Guard) Write(load func([]byte) error, mutate func() (bool, error), mars
 	if err := g.Fresh(load); err != nil {
 		return err
 	}
+	// From here the caller's memory may be ahead of the file, and it stays that
+	// way if anything below fails. The caller is told the change failed, so it
+	// must not go on being served here, or be committed by the next write that
+	// succeeds: until this one is stored, the Guard counts as not loaded, and the
+	// next Fresh or Write reads back what the file really holds.
+	g.loaded = false
 	write, err := mutate()
 	if err != nil {
 		return err
 	}
 	if !write {
+		g.loaded = true
 		return nil
 	}
 	data, err := marshal()
