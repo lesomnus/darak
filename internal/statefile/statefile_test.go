@@ -97,7 +97,7 @@ func TestFreshSkipsReloadWhenUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Corrupt the in-memory map behind Fresh's back, then Fresh with no on-disk
-	// change: it must NOT reload (the point of the mtime/size shortcut), so the
+	// change: it must NOT reload (the point of the stat shortcut), so the
 	// corruption is still visible. This pins the shortcut as a shortcut.
 	a.m["k"] = "corrupt"
 	if got, _ := a.get("k"); got != "corrupt" {
@@ -218,5 +218,83 @@ func TestAFailedFirstWriteLeavesNothing(t *testing.T) {
 	}
 	if got, err := a.get("k"); err != nil || got != "" {
 		t.Errorf("get = %q, %v; want nothing", got, err)
+	}
+}
+
+// collide has two replicas load the same file, then has b rewrite it so that
+// neither the mtime nor the size tells a that it changed. A coarse clock does
+// this by chance; setting the mtime back does it every time.
+func collide(t *testing.T) (path string, a, b *store) {
+	t.Helper()
+	path = filepath.Join(t.TempDir(), "state.json")
+	a, b = newStore(path), newStore(path)
+	if err := a.set("k", "old"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.set("k", "new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
+		t.Fatalf("the rewrite shows: mtime %v and %v, size %d and %d",
+			before.ModTime(), after.ModTime(), before.Size(), after.Size())
+	}
+	return path, a, b
+}
+
+// A write builds on what the file holds, not on what a stat says about it:
+// otherwise a rewrite within one mtime tick is erased by the next replica's.
+func TestWriteBuildsOnARewriteAStatCannotTell(t *testing.T) {
+	path, a, _ := collide(t)
+	if err := a.set("other", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := onDisk(t, path); got["k"] != "new" || got["other"] != "1" {
+		t.Errorf("file = %v; want k=new, as the other replica wrote, and other=1", got)
+	}
+}
+
+// Nor does a write rely on the inode, which can come round again: here the file
+// is rewritten in place, so nothing a stat says has changed at all.
+func TestWriteReadsTheFileWhateverAStatSays(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	a := newStore(path)
+	if err := a.set("k", "old"); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"k":"new"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.set("other", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := onDisk(t, path); got["k"] != "new" || got["other"] != "1" {
+		t.Errorf("file = %v; want k=new and other=1", got)
+	}
+}
+
+// A read notices the same rewrite, by the inode: every write renames a new file
+// into place.
+func TestFreshNoticesARewriteOfTheSameTickAndSize(t *testing.T) {
+	_, a, _ := collide(t)
+	if got, err := a.get("k"); err != nil || got != "new" {
+		t.Errorf("get = %q, %v; want new, as the other replica wrote", got, err)
 	}
 }

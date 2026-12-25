@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -46,12 +47,20 @@ import (
 type Guard struct {
 	path string
 
-	// What the last load saw, so a stat is enough to decide a reload is needed.
-	// Size is compared alongside mtime because a coarse (1s) mtime can miss a
-	// same-second rewrite, and every write here changes the length or does not
-	// change the file at all.
+	// What the last load saw, so a stat is enough for a read to decide a reload
+	// is needed. The mtime alone is not: two writes within one tick of the
+	// filesystem's clock share it. Nor does the size settle it, since a write that
+	// only moves a timestamp, or swaps one value for another as long, leaves it as
+	// it was. So the inode is compared too: every write here renames a new file
+	// into place, and a new file beside the old one has another inode.
+	//
+	// That narrows the window rather than closing it. Once the old file is gone
+	// its inode number is free, and a second write in the same tick may be given
+	// it. A read can then be behind until the file next changes; a Write cannot,
+	// because it does not go by any of this and always reads the file.
 	mtime  time.Time
 	size   int64
+	ino    uint64
 	loaded bool
 }
 
@@ -68,6 +77,16 @@ func (g *Guard) Fresh(load func([]byte) error) error {
 	if g == nil || g.path == "" {
 		return nil
 	}
+	return g.reload(load, false)
+}
+
+// reload is Fresh, and with always set it loads the file even when a stat says
+// it is the one already loaded.
+//
+// A file that is not there is not a change either way: what was loaded stays,
+// so that the next write puts back a file somebody removed rather than starting
+// it over from nothing.
+func (g *Guard) reload(load func([]byte) error, always bool) error {
 	fi, err := os.Stat(g.path)
 	switch {
 	case os.IsNotExist(err):
@@ -82,7 +101,7 @@ func (g *Guard) Fresh(load func([]byte) error) error {
 	case err != nil:
 		return fmt.Errorf("statefile: stat %s: %w", g.path, err)
 	}
-	if g.loaded && fi.ModTime().Equal(g.mtime) && fi.Size() == g.size {
+	if !always && g.loaded && fi.ModTime().Equal(g.mtime) && fi.Size() == g.size && inode(fi) == g.ino {
 		return nil
 	}
 	data, err := os.ReadFile(g.path)
@@ -92,11 +111,25 @@ func (g *Guard) Fresh(load func([]byte) error) error {
 	if err := load(data); err != nil {
 		return err
 	}
-	g.mtime, g.size, g.loaded = fi.ModTime(), fi.Size(), true
+	g.saw(fi)
 	return nil
 }
 
-// Seen records the file's current mtime and size as already loaded, so the next
+// saw records fi as the file that is in memory.
+func (g *Guard) saw(fi os.FileInfo) {
+	g.mtime, g.size, g.ino, g.loaded = fi.ModTime(), fi.Size(), inode(fi), true
+}
+
+// inode is the number of the inode fi describes, or 0 where there is none to
+// tell, which leaves the comparison to the mtime and size.
+func inode(fi os.FileInfo) uint64 {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return st.Ino
+	}
+	return 0
+}
+
+// Seen records the file as it is now, by its stat, as already loaded, so the next
 // Fresh does not reload it. It is for a caller that loaded the file itself — or
 // deliberately tolerated a failure to load it, as the request queue does with a
 // corrupt file — and wants the Guard's reload cache to reflect that rather than
@@ -106,7 +139,7 @@ func (g *Guard) Seen() {
 		return
 	}
 	if fi, err := os.Stat(g.path); err == nil {
-		g.mtime, g.size = fi.ModTime(), fi.Size()
+		g.saw(fi)
 	}
 	g.loaded = true
 }
@@ -139,8 +172,10 @@ func (g *Guard) Write(load func([]byte) error, mutate func() (bool, error), mars
 
 	// Reload before mutating: another replica may have committed since this one
 	// last read, and rewriting the file from an older snapshot is exactly the
-	// data loss this exists to prevent.
-	if err := g.Fresh(load); err != nil {
+	// data loss this exists to prevent. The file is read whatever a stat says of
+	// it: a read that misses a change is behind for a while, but a write that
+	// misses one erases it, and writes are rare enough to read the file each time.
+	if err := g.reload(load, true); err != nil {
 		return err
 	}
 	// From here the caller's memory may be ahead of the file, and it stays that
@@ -167,7 +202,7 @@ func (g *Guard) Write(load func([]byte) error, mutate func() (bool, error), mars
 	// Our own write moved the file on; record what it now looks like so the next
 	// Fresh does not reload bytes we already hold.
 	if fi, err := os.Stat(g.path); err == nil {
-		g.mtime, g.size, g.loaded = fi.ModTime(), fi.Size(), true
+		g.saw(fi)
 	}
 	return nil
 }
