@@ -229,10 +229,11 @@ func lock(lockPath string) (func(), error) {
 	}, nil
 }
 
-// replace writes data to path atomically: temp file, fsync, rename. A partial
-// write would leave a truncated JSON document that the next start refuses to
-// load, so the file is only ever swapped whole. 0600 because these files hold
-// credentials (link tokens) or decide who may sign in as whom.
+// replace writes data to path atomically and durably: temp file, fsync, rename,
+// fsync of the directory. A partial write would leave a truncated JSON document
+// that the next start refuses to load, so the file is only ever swapped whole.
+// 0600 because these files hold credentials (link tokens) or decide who may sign
+// in as whom.
 func replace(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -262,5 +263,27 @@ func replace(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// syncDir makes a rename in dir last. The rename is a change to the directory,
+// which syncing the file does not cover: a power loss just after it could bring
+// the previous version back, and with it a share link that was revoked.
+//
+// By the time it fails the new file is already in place and other replicas may
+// have read it, so an error here says that the change may not last, not that it
+// was not made.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("statefile: %w", err)
+	}
+	if err := d.Sync(); err != nil {
+		d.Close()
+		return fmt.Errorf("statefile: %w", err)
+	}
+	return d.Close()
 }
