@@ -42,9 +42,20 @@ import (
 // where none of them can hold one, and a path is all that is left after them.
 // Taking the last field for the path instead loses the event, and lets a
 // deletion be hidden by naming the file for it.
+//
+// Nor does anything escape a NEWLINE in one, which is legal as well. What comes
+// after it is on a line of its own, indented like any other, and can be made to
+// read as a payload by whoever names the file:
+//
+//	[2026/12/25 12:13:46.663123,  1] .../vfs_full_audit.c:637(do_log)
+//	  alice|127.0.0.1|team-a|unlinkat|ok|/srv/data/teams/team-a/before/note
+//	  bob|10.0.0.9|team-a|unlinkat|ok|/srv/data/teams/team-a/secret-before
+//
+// So a payload is told from the rest of one by the header before it; see
+// framing. The rest of the name is lost, and the event is not.
 
-// auditMarker identifies a payload line. Matching on the prefix format rather
-// than on the header keeps this working if Samba's log framing changes.
+// auditFields is how many fields every payload begins with. They are what a
+// payload is known by, in a log whatever its framing.
 const auditFields = 5 // user|ip|share|op|result
 
 // tmpNamePrefix is what Samba names a directory before renaming it into place.
@@ -65,8 +76,7 @@ var OpNames = []string{"create_file", "mkdirat", "unlinkat", "renameat"}
 // outcome and not an error: most of what smbd logs is not a change.
 //
 // root is the served tree, stripped so a path reads the way the interface
-// addresses it. A path outside root is dropped rather than reported with an
-// absolute path that would leak the container's layout.
+// addresses it. A path outside root is reported as it is; see place.
 func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 	i := strings.Index(line, "|")
 	if i < 0 {
@@ -91,7 +101,7 @@ func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 
 	switch op {
 	case "unlinkat":
-		p, ok := rel(root, args)
+		p, ok := place(root, args)
 		if !ok {
 			return Event{}, false
 		}
@@ -103,14 +113,14 @@ func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 		if !ok {
 			// Somebody renamed something, and which is all that is not clear. That
 			// is said with what there is rather than not at all.
-			p, ok := rel(root, args)
+			p, ok := place(root, args)
 			if !ok {
 				return Event{}, false
 			}
 			e.Action, e.Path = Renamed, p
 			return e, true
 		}
-		to, ok := rel(root, dst)
+		to, ok := place(root, dst)
 		if !ok {
 			return Event{}, false
 		}
@@ -119,7 +129,7 @@ func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 			e.Action, e.Path = Mkdir, to
 			return e, true
 		}
-		from, ok := rel(root, src)
+		from, ok := place(root, src)
 		if !ok {
 			return Event{}, false
 		}
@@ -127,7 +137,7 @@ func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 
 	case "mkdirat":
 		// Dropped when it is the temp-name half; the rename above reports it.
-		p, ok := rel(root, args)
+		p, ok := place(root, args)
 		if !ok || strings.Contains(base(p), tmpNamePrefix) {
 			return Event{}, false
 		}
@@ -153,7 +163,7 @@ func ParseAuditLine(line string, root string, at time.Time) (Event, bool) {
 			// reporting it again would double every mkdir.
 			return Event{}, false
 		}
-		p, ok := rel(root, path)
+		p, ok := place(root, path)
 		if !ok {
 			return Event{}, false
 		}
@@ -187,38 +197,79 @@ func base(p string) string {
 	return p
 }
 
-// rel makes an absolute path relative to the served root.
+// place is a path the way it is recorded: from the served root, as the rest of
+// the interface addresses files, or as smbd wrote it where it is not under that.
 //
-// A path outside root is refused rather than reported: the audit view addresses
-// files the way the rest of the interface does, and an absolute path from
-// inside the container is both meaningless to a reader and a small disclosure.
-func rel(root, p string) (string, bool) {
-	if p == "" {
-		return "", false
+// Such a one is not dropped. A share can be of somewhere else, and what was done
+// there was done; only an administrator reads the record, so the container's
+// layout is told to nobody new. It keeps the slash it begins with, and nothing
+// under the root begins with one, so no name can pass one off for the other.
+// What does not begin with one is not a path smbd writes, and is refused: it
+// would read as a place in the tree.
+func place(root, p string) (string, bool) {
+	if v, ok := strings.CutPrefix(p, strings.TrimSuffix(root, "/")+"/"); ok {
+		return v, v != ""
 	}
-	root = strings.TrimSuffix(root, "/")
-	switch {
-	case p == root:
-		return "", false
-	case strings.HasPrefix(p, root+"/"):
-		return strings.TrimPrefix(p, root+"/"), true
-	default:
-		return "", false
-	}
+	return p, strings.HasPrefix(p, "/")
 }
 
-// ExtractPayload pulls the audit payload out of a samba log line pair.
+// ExtractPayload is the audit payload in a line of samba's log, if it can be
+// one.
 //
-// Samba writes a header line and then the message, indented. A reader that
-// looks only for the pipe format handles both that and a syslog line, which is
-// why this does not try to parse the header.
+// It says so of the line alone, and by the pipe format alone, so it answers the
+// same for samba's own file and for a syslog line. In the first a name can have
+// a line that passes; which line it is that passes is framing's to look at.
 func ExtractPayload(line string) (string, bool) {
 	s := strings.TrimSpace(line)
-	if strings.HasPrefix(s, "[20") || strings.Contains(s, "vfs_full_audit.c") {
+	if strings.HasPrefix(s, "[20") {
 		return "", false
 	}
 	if strings.Count(s, "|") < auditFields-1 {
 		return "", false
 	}
 	return s, true
+}
+
+// isAuditHeader reports whether a line, untrimmed, is the header smbd puts
+// before a payload.
+//
+// The margin is what makes it one. A name can hold this text too, after a
+// newline and before a payload of its own, but smbd indents every line of a
+// message, and only its own headers are not indented.
+func isAuditHeader(line string) bool {
+	return strings.HasPrefix(line, "[") && strings.Contains(line, "vfs_full_audit.c:")
+}
+
+// framing tells the payloads of one log from lines that only read like one: the
+// tail of a name with a newline in it, or another message of smbd's.
+//
+// It is strict once it has seen reason to be. Until the log has shown a header
+// directly before a payload, every payload counts, so that a log without headers
+// — syslog's, or a later Samba's — is still read. From then on it is known to be
+// one with headers, and a payload without one directly before it is not smbd's
+// to have said.
+//
+// smbd writes a header and the first line after it in one write, so another
+// client's lines do not come between the two, and everybody's payload has its
+// own. The rest of a message is written line by line and can be anywhere.
+//
+// The zero value is a log nothing is known of. It is for lines in the order they
+// were written and is kept when the log is rotated: what takes its place is the
+// same smbd's.
+type framing struct {
+	strict bool // headers have been seen to be there
+	headed bool // the last line was one
+}
+
+// payload is ExtractPayload for the log's next line, with its place in the log
+// taken into account.
+func (f *framing) payload(line string) (string, bool) {
+	headed := f.headed
+	f.headed = isAuditHeader(line)
+	p, ok := ExtractPayload(line)
+	if !ok {
+		return "", false
+	}
+	f.strict = f.strict || headed
+	return p, headed || !f.strict
 }
