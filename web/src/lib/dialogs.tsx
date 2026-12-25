@@ -156,9 +156,9 @@ function DialogView({
   useEffect(() => {
     ref.current?.showModal()
     // A prompt selects its pre-filled text so a full replacement is one gesture
-    // and a small edit is still easy; a confirm focuses its default button. A
-    // choice has no default, and showModal focuses the first button there is,
-    // which is the one that changes nothing.
+    // and a small edit is still easy. In the others showModal focuses the first
+    // button there is, which is the one that changes nothing: Enter does not
+    // throw an edit away.
     if (request.kind === 'prompt') inputRef.current?.select()
   }, [request])
 
@@ -218,7 +218,6 @@ function DialogView({
               className={danger ? 'danger' : ''}
               // A prompt with nothing typed has nothing to confirm.
               disabled={request.kind === 'prompt' && value.trim() === ''}
-              autoFocus={request.kind === 'confirm'}
             >
               {confirmLabel}
             </button>
