@@ -484,7 +484,7 @@ mode 는 경로가 정한다 — 홈 0700, 팀 02770(setgid). 본문은 **읽지
   "name": "basename", "created": "...", "expires": "...", "protected": false }
 ```
 
-`url` 은 **요청의 `Host` 와 `X-Forwarded-Proto` 로 만든다** — 프록시 설정이 여기에 직결된다([배포 문서](../deploy/prod/README.md)).
+`url` 은 **요청의 `Host` 와 `X-Forwarded-Proto` 로 만든다** — 프록시 설정이 여기에 직결된다([배포 문서](../deploy/prod/README.md)). `X-Forwarded-Proto` 는 `http`·`https` 만 받고(목록이면 첫 값), 다른 값은 없는 것으로 본다.
 
 | 코드 | 언제 |
 |---|---|

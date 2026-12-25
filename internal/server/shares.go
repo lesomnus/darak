@@ -78,12 +78,20 @@ func (s *Server) viewOf(r *http.Request, l share.Link) shareView {
 // shareURL builds the absolute link. It is derived from the request rather than
 // configured, so a deployment behind a name this process does not know still
 // hands out a URL that works.
+//
+// X-Forwarded-Proto is how a proxy that ends TLS says so, and it is also a header
+// any client can send. So it is read for the one thing it can say, which of the
+// two schemes this server is reached by, and any other value is as if it were
+// not there. Through several proxies it is a list, and the first is the one the
+// browser spoke to.
 func (s *Server) shareURL(r *http.Request, token string) string {
 	scheme := "https"
 	if !s.cfg.SecureCookies && r.TLS == nil {
 		scheme = "http"
 	}
-	if f := r.Header.Get("X-Forwarded-Proto"); f != "" {
+	first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	switch f := strings.ToLower(strings.TrimSpace(first)); f {
+	case "http", "https":
 		scheme = f
 	}
 	return scheme + "://" + r.Host + "/s/" + token
