@@ -247,7 +247,10 @@ func resetRefused(w http.ResponseWriter, r *http.Request, name string, err error
 	case errors.Is(err, admin.ErrUnknownUser):
 		notManaged(w)
 	case errors.Is(err, auth.ErrWeakPassword):
-		passwordError(w, http.StatusServiceUnavailable, "password-rule", passwordRuleText(err))
+		// The caller's mistake, as it is where somebody changes their own, and found
+		// before smbpasswd was run (auth.PasswordStore.Set). Asking again as it is
+		// would get the same answer, which a 503 does not say.
+		passwordError(w, http.StatusBadRequest, "password-rule", passwordRuleText(err))
 	default:
 		if !left(r.Context(), err) {
 			slog.Error("could not reset a password", "by", userOf(r), "user", name, "err", err)

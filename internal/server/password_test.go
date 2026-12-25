@@ -307,7 +307,7 @@ func TestWhatFailedIsInTheLogAndNotInTheAnswer(t *testing.T) {
 		"a reset of nobody's": {"POST", "/api/admin/users/daemon/password", `{"password":"a-new-password"}`, "", false,
 			said{404, "not-managed", "관리 대상 계정이 아닙니다"}, ""},
 		"a reset to one that is too short": {"POST", "/api/admin/users/bob/password", `{"password":"short"}`, "", false,
-			said{503, "password-rule", "비밀번호는 8자 이상이어야 하고, 줄바꿈을 넣을 수 없습니다."}, ""},
+			said{400, "password-rule", "비밀번호는 8자 이상이어야 하고, 줄바꿈을 넣을 수 없습니다."}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, run := adminHarnessWith(t, authFunc(func(_, password string) (bool, error) {
