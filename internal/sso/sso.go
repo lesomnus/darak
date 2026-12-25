@@ -319,8 +319,8 @@ type Identity struct {
 // means the question could not be asked, anything else means the answer did not
 // hold up. Collapsing them would report an unreachable IdP as a rejected person,
 // or tell somebody whose code was refused that the IdP is down. A provider that
-// refuses this server, and not the code, was not asked about the code: that is
-// the first kind (see refused).
+// refuses anything but the code never came to the question: that is the first
+// kind (see refused).
 func (p *Provider) Exchange(ctx context.Context, code string, f Flow) (*Identity, error) {
 	oc, verifier, err := p.ready(ctx)
 	if err != nil {
@@ -355,19 +355,18 @@ func (p *Provider) Exchange(ctx context.Context, code string, f Flow) (*Identity
 }
 
 // refused reports whether a failed code exchange is the provider saying no to the
-// code: one already used, one that lapsed, or one another browser's verifier came
-// with. Those are a 4xx.
+// code: one that is not valid, has lapsed or was used already (RFC 6749 §5.2), or
+// one another browser's verifier came with (RFC 7636 §4.6). All of those are
+// invalid_grant, and nothing else is.
 //
-// So is the provider saying no to this server, as invalid_client or a 401. That
-// is a misconfigured secret, which is far more likely than a forged code. It
-// fails everybody's sign-in alike, and their password is what works meanwhile.
+// The other answers are about this server or about the moment: a wrong secret, a
+// client that may not do this, a request it does not understand, too many of
+// them. Those fail everybody's sign-in alike, and their password is what works
+// meanwhile. An answer that does not say is taken for one of them, since a
+// misconfiguration is far more likely than a forged code.
 func refused(err error) bool {
 	e, ok := errors.AsType[*oauth2.RetrieveError](err)
-	if !ok || e.Response == nil {
-		return false
-	}
-	status := e.Response.StatusCode
-	return status >= 400 && status < 500 && status != http.StatusUnauthorized && e.ErrorCode != "invalid_client"
+	return ok && e.ErrorCode == "invalid_grant"
 }
 
 // assertToken verifies a raw id_token and turns it into an Identity. The
