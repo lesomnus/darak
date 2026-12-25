@@ -124,7 +124,8 @@ type Config struct {
 	// server's own. Empty is right unless a proxy rewrites Host; see sameOrigin.
 	TrustedOrigins []string
 
-	// CookieKey signs the session cookie (HMAC-SHA256). It MUST be the same on
+	// CookieKey signs the session cookie (HMAC-SHA256), and the key for a share
+	// link's unlock cookie is derived from it (unlockKey). It MUST be the same on
 	// every replica, or a cookie one pod issued will not verify on another. Empty
 	// means "no shared key": a random per-process key is used, which works for a
 	// single replica but drops every session on restart and cannot be shared —
@@ -181,6 +182,8 @@ type Server struct {
 	// link's on its form.
 	signins *attempts
 	unlocks *attempts
+	// unlockKey signs the cookie a share link's password is exchanged for.
+	unlockKey []byte
 	// checks holds one entry for each sign-in whose password is being checked.
 	checks chan struct{}
 }
@@ -229,6 +232,8 @@ func New(cfg Config) (*Server, error) {
 		signins:  newAttempts(cfg.FreeFailures, cfg.MaxWait),
 		unlocks:  newAttempts(cfg.FreeFailures, cfg.MaxWait),
 		checks:   make(chan struct{}, checksMost),
+
+		unlockKey: unlockKey(cfg.CookieKey),
 	}, nil
 }
 
