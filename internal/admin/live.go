@@ -109,7 +109,13 @@ func (a *Admin) SetGrants(ctx context.Context, actor string, grants []Grant, rea
 
 	now := a.now()
 	gen, err := a.cfg.Live.Update(func(o *live.Overlay) (bool, error) {
-		changed := false
+		// Every operation is decided first, then what git already agrees with
+		// is pruned, then the operations are written. The issues describe the
+		// overlay as it was before this write and name an entry without saying
+		// what it did, so pruning last would take a decision made here for the
+		// stale entry it replaces — and a revocation would vanish as it was
+		// made.
+		var ops []func()
 		for _, g := range grants {
 			grp := groups[g.Team]
 			effective := listOf(grp, g.Field)
@@ -117,25 +123,27 @@ func (a *Admin) SetGrants(ctx context.Context, actor string, grants []Grant, rea
 			has := slices.Contains(effective, g.Name)
 			entry := live.Entry{Name: g.Name, By: actor, At: now, Reason: reason}
 			switch {
-			case g.On && slices.Contains(diff.Removed, g.Name):
-				o.Clear(g.Team, g.Field, g.Name)
+			case g.On && slices.Contains(diff.Removed, g.Name),
+				!g.On && slices.Contains(diff.Added, g.Name):
+				ops = append(ops, func() { o.Clear(g.Team, g.Field, g.Name) })
 			case g.On && !has:
 				entry.Op = live.Add
-				o.Set(g.Team, g.Field, entry)
-			case !g.On && slices.Contains(diff.Added, g.Name):
-				o.Clear(g.Team, g.Field, g.Name)
+				ops = append(ops, func() { o.Set(g.Team, g.Field, entry) })
 			case !g.On && has:
 				entry.Op = live.Remove
-				o.Set(g.Team, g.Field, entry)
-			default:
-				continue
+				ops = append(ops, func() { o.Set(g.Team, g.Field, entry) })
 			}
-			changed = true
 		}
-		if changed && d.Source != nil {
+		if len(ops) == 0 {
+			return false, nil
+		}
+		if d.Source != nil {
 			o.Prune(d.Source.Issues)
 		}
-		return changed, nil
+		for _, op := range ops {
+			op()
+		}
+		return true, nil
 	})
 	a.forgetDeclaration()
 	return gen, err

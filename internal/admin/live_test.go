@@ -13,7 +13,8 @@ import (
 // a live layer applied:
 //
 //	team-a  git: alice, carol.  live: bob added, carol revoked → alice, bob
-//	team-b  git: carol, readers team-a
+//	team-b  git: carol, readers team-a.  live entries for carol and bob, if
+//	        any, are redundant: git already says what they say
 //	dave    suspended by the live layer
 //	erin    suspended in git
 const liveDecl = `{
@@ -32,7 +33,8 @@ const liveDecl = `{
     {"name":"erin","uid":3005,"status":"disabled"}
   ],
   "source": {"roster_sha256":"abc","overlay_generation":0,
-             "issues":[{"kind":"redundant","group":"team-b","field":"members","name":"carol"}]}
+             "issues":[{"kind":"redundant","group":"team-b","field":"members","name":"carol"},
+                       {"kind":"redundant","group":"team-b","field":"members","name":"bob"}]}
 }`
 
 // liveAdmin is an admin (gid 2000) "root" and an owner of team-a "alice".
@@ -203,6 +205,39 @@ func TestAWritePrunesRedundantEntries(t *testing.T) {
 	}
 	if got := entriesOf(overlayOf(t, a), "team-b", live.Members); len(got) != 0 {
 		t.Errorf("redundant entry survived: %v", got)
+	}
+}
+
+// Pruning clears what git already agreed with, never the decision being written.
+// usersync names an entry it calls redundant by group, field and name alone, so
+// a change to that same name must still be in the file afterwards — otherwise a
+// revocation reads as applied while git goes on giving the access.
+func TestAWriteToARedundantNameSurvivesThePrune(t *testing.T) {
+	for _, tc := range []struct {
+		what  string
+		name  string
+		stale live.Op // the entry git has since caught up with
+		on    bool
+		want  live.Op
+	}{
+		{"revoking a name git now lists too", "carol", live.Add, false, live.Remove},
+		{"granting a name git no longer lists either", "bob", live.Remove, true, live.Add},
+	} {
+		a := liveAdmin(t)
+		if _, err := a.cfg.Live.Update(func(o *live.Overlay) (bool, error) {
+			o.Set("team-b", live.Members, live.Entry{Name: tc.name, Op: tc.stale})
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.SetGrants(context.Background(), "root",
+			[]Grant{{Team: "team-b", Field: live.Members, Name: tc.name, On: tc.on}}, ""); err != nil {
+			t.Fatalf("%s: %v", tc.what, err)
+		}
+		got := entriesOf(overlayOf(t, a), "team-b", live.Members)
+		if want := map[string]live.Op{tc.name: tc.want}; !equalOps(got, want) {
+			t.Errorf("%s: %v, want %v", tc.what, got, want)
+		}
 	}
 }
 
