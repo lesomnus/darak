@@ -43,6 +43,9 @@ type Sessions struct {
 // configured: a random per-process key is generated, which still works — but only
 // for a single replica, and a restart invalidates every cookie (the old
 // behaviour). A shared key across replicas is what enables active-active.
+//
+// epochs is where closing somebody's sessions is recorded; nil keeps that in
+// memory, for this process alone (see epochStore).
 func NewSessions(ttl time.Duration, key []byte, epochs *epochStore) *Sessions {
 	if ttl <= 0 {
 		ttl = 12 * time.Hour
@@ -50,6 +53,9 @@ func NewSessions(ttl time.Duration, key []byte, epochs *epochStore) *Sessions {
 	if len(key) == 0 {
 		key = make([]byte, 32)
 		_, _ = rand.Read(key)
+	}
+	if epochs == nil {
+		epochs = newEpochStore("")
 	}
 	return &Sessions{ttl: ttl, key: key, epochs: epochs}
 }
@@ -85,7 +91,9 @@ func (s *Sessions) Create(user string) (string, error) {
 
 // Lookup verifies a token and returns the user it belongs to. It rejects a bad
 // signature, an expired token, and one issued before the user's session epoch (a
-// password change), so a caller can trust the returned name as the session's.
+// password change), so a caller can trust the returned name as the session's. It
+// also rejects every token while the epochs cannot be read: which sessions were
+// closed is not known then, and "none" would be a guess that re-opens them.
 func (s *Sessions) Lookup(token string) (string, bool) {
 	enc, gotMAC, ok := strings.Cut(token, ".")
 	if !ok {
@@ -118,7 +126,11 @@ func (s *Sessions) Lookup(token string) (string, bool) {
 	if now >= exp {
 		return "", false
 	}
-	if s.epochs != nil && iat < s.epochs.notBefore(user) {
+	notBefore, err := s.epochs.notBefore(user)
+	if err != nil {
+		return "", false // said in the log, once, by the store
+	}
+	if iat < notBefore {
 		return "", false // issued before a password change closed prior sessions
 	}
 	return user, true
@@ -135,9 +147,6 @@ func (s *Sessions) Delete(token string) {}
 // this returns. The count the old table could give is not knowable without one,
 // so it reports whether the epoch moved, not how many tokens it invalidated.
 func (s *Sessions) DeleteOthers(user, keep string) int {
-	if s.epochs == nil {
-		return 0
-	}
 	if err := s.epochs.bump(user, time.Now()); err != nil {
 		return 0
 	}

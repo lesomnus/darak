@@ -118,8 +118,10 @@ type Config struct {
 
 	// SessionEpochPath is a small shared file holding each user's session
 	// not-before time, bumped on a password change to close their other sessions.
-	// Empty disables that (single-replica: nothing to share). Put it on the same
-	// shared volume as the other state so both replicas read one file.
+	// Empty keeps them in memory: sessions are still closed, but by this process
+	// alone (so for a single replica) and only until it restarts. Put it on the
+	// same shared volume as the other state so both replicas read one file. While
+	// the file is there and cannot be read, no session is accepted.
 	SessionEpochPath string
 
 	// AnonymousUser is the OS account file requests without a session are served
@@ -172,13 +174,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Brand.Name == "" {
 		cfg.Brand.Name = DefaultBrandName
 	}
-	var epochs *epochStore
-	if cfg.SessionEpochPath != "" {
-		epochs = newEpochStore(cfg.SessionEpochPath)
-	}
 	return &Server{
 		cfg:      cfg,
-		sessions: NewSessions(cfg.SessionTTL, cfg.CookieKey, epochs),
+		sessions: NewSessions(cfg.SessionTTL, cfg.CookieKey, newEpochStore(cfg.SessionEpochPath)),
 		flows:    sso.NewFlows(),
 		notices:  newNotices(),
 		gates:    newGates(cfg.Gate),
