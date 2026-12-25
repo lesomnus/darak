@@ -302,7 +302,39 @@ func (s *Server) Handler() http.Handler {
 	// on and can decide from that rather than from the route.
 	//
 	// punctual is outside it, so that it has the connection's own writer.
-	return punctual(Compress(mux))
+	return secured(punctual(Compress(mux)))
+}
+
+// secured puts the security headers on every response, whoever writes it: a
+// handler here, the router's own redirects and errors, or the interface behind
+// its proxy.
+//
+//   - nosniff: a response is what its Content-Type says and nothing a browser
+//     works out from its bytes, which here are often somebody's file.
+//   - Referrer-Policy: an address here names a team, a person's folder or a
+//     share's token, and none of that is for the site a link leads to.
+//   - The last two are one rule, the second for browsers that do not know the
+//     first: no page may put this one in a frame, where its buttons can be laid
+//     under something else to be clicked. The interface frames nothing of the
+//     server's either — it fetches a file's bytes and draws them from a blob: or
+//     srcdoc document — so no preview depends on being let through.
+//
+// Strict-Transport-Security is not among them: on an internal host it turns an
+// expired certificate into a server nobody can open, which is for whoever
+// deploys it to choose.
+//
+// They are set before the handler runs, so one that sets the same header takes
+// its place. A handler with a Content-Security-Policy of its own therefore has to
+// say frame-ancestors again, as handleBrandingLogo does.
+func secured(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		h.Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // --- session plumbing ---

@@ -159,8 +159,11 @@ func (s *Server) handleBrandingLogo(w http.ResponseWriter, r *http.Request) {
 	// but a link straight to this URL renders it as a page. The operator picked
 	// the file, so this is not a defence against a hostile upload; it is a
 	// defence against one careless SVG becoming same-origin script.
+	//
+	// frame-ancestors is in it because this takes the place of the policy every
+	// other response has (secured).
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'none'")
 	// The name argument is only ServeContent's hint for guessing a Content-Type,
 	// and one is already set above, so it is unused here. What is wanted from
 	// ServeContent is If-None-Match and If-Modified-Since.

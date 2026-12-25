@@ -2,10 +2,19 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/lesomnus/darak/internal/share"
+	"github.com/lesomnus/darak/internal/uiproc"
+	"github.com/lesomnus/darak/internal/vfs"
 )
 
 // hardenShareURL makes a link with the given X-Forwarded-Proto lines on the
@@ -101,5 +110,104 @@ func TestAnOverlongShareFormIsRefused(t *testing.T) {
 	}
 	if got := post("password=pw&x=" + strings.Repeat("a", 60<<10)); got != http.StatusSeeOther {
 		t.Errorf("a form under 64 KiB = %d, want 303", got)
+	}
+}
+
+// hardenHeaders is what every response carries.
+var hardenHeaders = map[string]string{
+	"X-Content-Type-Options":  "nosniff",
+	"Referrer-Policy":         "same-origin",
+	"X-Frame-Options":         "DENY",
+	"Content-Security-Policy": "frame-ancestors 'none'",
+}
+
+// hardenUI is an interface deployed on its own, answering with the given headers.
+func hardenUI(t *testing.T, headers map[string]string) http.Handler {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for k, v := range headers {
+			w.Header().Set(k, v)
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<div id="root"></div>`)
+	}))
+	t.Cleanup(upstream.Close)
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uiproc.Proxy(target, nil)
+}
+
+// The headers are on whatever this server answers, whoever wrote the answer, and
+// once each: two of one are read by a browser as a value neither of them is.
+func TestEveryResponseCarriesTheSecurityHeadersOnce(t *testing.T) {
+	h := newHarness(t, fakeAuth{ok: true})
+	serve := func(ui http.Handler) {
+		s, err := New(Config{FS: &vfs.FS{Pool: h.doer}, Auth: fakeAuth{ok: true}, Shares: share.NewStore(), UI: ui})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.srv = s.Handler()
+	}
+	check := func(what, method, target string, c *http.Cookie, status int) {
+		t.Helper()
+		rec := h.do(method, target, nil, c)
+		if rec.Code != status {
+			t.Errorf("%s = %d %s, want %d", what, rec.Code, rec.Body, status)
+		}
+		for k, want := range hardenHeaders {
+			if got := rec.Header().Values(k); !slices.Equal(got, []string{want}) {
+				t.Errorf("%s: %s = %q, want %q once", what, k, got, want)
+			}
+		}
+	}
+
+	serve(hardenUI(t, hardenHeaders))
+	alice := h.login("alice")
+	hardenUpload(t, h, alice, "x")
+	open := createShare(t, h, alice, "homes/alice/f.txt", "")
+	shut := createShare(t, h, alice, "homes/alice/f.txt", "pw")
+
+	check("JSON", "GET", "/api/whoami", alice, http.StatusOK)
+	check("a listing", "GET", "/api/files/homes/alice", alice, http.StatusOK)
+	check("a download", "GET", "/api/files/homes/alice/f.txt", alice, http.StatusOK)
+	check("a shared file", "GET", "/s/"+open.Token, nil, http.StatusOK)
+	check("a share's password page", "GET", "/s/"+shut.Token, nil, http.StatusOK)
+	check("no such share", "GET", "/s/nothing", nil, http.StatusNotFound)
+	check("a refusal", "GET", "/api/whoami", nil, http.StatusUnauthorized)
+	check("no such file", "GET", "/api/files/homes/alice/none", alice, http.StatusNotFound)
+	check("an empty answer", "DELETE", "/api/files/homes/alice/f.txt", alice, http.StatusNoContent)
+	check("a redirect of the router's", "GET", "/api/files/a/../b", alice, http.StatusTemporaryRedirect)
+	check("the interface, which sets them too", "GET", "/teams/design", nil, http.StatusOK)
+
+	serve(hardenUI(t, nil))
+	check("an older interface, which sets none", "GET", "/teams/design", nil, http.StatusOK)
+
+	gone, _ := url.Parse("http://127.0.0.1:1")
+	serve(uiproc.Proxy(gone, nil))
+	check("an interface that is not there", "GET", "/", nil, http.StatusBadGateway)
+}
+
+// The logo has a policy of its own, which takes the place of the general one. It
+// has to say what that said as well.
+func TestTheLogosOwnPolicyStillForbidsFraming(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mark.svg")
+	if err := os.WriteFile(path, []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := LoadBrand("연구소", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := get(t, brandServer(t, b), "/api/branding/logo")
+	policy := strings.Join(rec.Header().Values("Content-Security-Policy"), ", ")
+	for _, want := range []string{"frame-ancestors 'none'", "default-src 'none'", "sandbox"} {
+		if !strings.Contains(policy, want) {
+			t.Errorf("Content-Security-Policy = %q, want %q in it", policy, want)
+		}
+	}
+	if got := rec.Header().Values("X-Frame-Options"); !slices.Equal(got, []string{"DENY"}) {
+		t.Errorf("X-Frame-Options = %q, want DENY once", got)
 	}
 }

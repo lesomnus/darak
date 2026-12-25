@@ -154,6 +154,21 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 - **만들어졌지만 아무도 받아 가지 않은 키도 끊는다.** 창을 닫은 뒤에 승인하면 그렇게 된다.
 - 이름은 그 사람의 모든 앱을 통틀어 하나다. 다른 앱의 키와 겹치면 승인한 뒤에야 `refused` 로 알 수 있다.
 
+### 2.7 보안 헤더
+
+**모든 응답**에 붙는다 — JSON, 파일, 공유 링크, 오류, 리다이렉트, 인터페이스까지. 각각 한 번씩이다.
+
+| 헤더 | 값 | 왜 |
+|---|---|---|
+| `X-Content-Type-Options` | `nosniff` | 사용자의 파일을 브라우저가 내용으로 짐작해 실행하지 않는다 |
+| `Referrer-Policy` | `same-origin` | 주소에 팀·폴더 이름과 공유 토큰이 들어 있다 |
+| `Content-Security-Policy` | `frame-ancestors 'none'` | 다른 페이지가 이 서버의 화면을 프레임에 넣을 수 없다 |
+| `X-Frame-Options` | `DENY` | 위와 같다. `frame-ancestors` 를 모르는 브라우저용이다 |
+
+`GET /api/branding/logo` 만 `Content-Security-Policy` 가 더 길고(§3.5), 거기에도 `frame-ancestors 'none'` 이 있다.
+
+**`Strict-Transport-Security` 는 보내지 않는다.** 필요하면 앞단 프록시에서 붙인다.
+
 ---
 
 ## 3. 인증
@@ -293,7 +308,7 @@ roster 를 읽을 수 없으면 거부한다(잠시 후 다시). 번호가 적�
 | `ETag` / `Last-Modified` | 조건부 GET 을 받는다 (`304`) |
 | `Cache-Control` | `public, max-age=3600, must-revalidate` |
 | `X-Content-Type-Options` | `nosniff` |
-| `Content-Security-Policy` | `default-src 'none'; style-src 'unsafe-inline'; sandbox` |
+| `Content-Security-Policy` | `default-src 'none'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'none'` |
 
 CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 스크립트가 돌지 않지만, 이 URL 로 **직접 들어가면** 브라우저가 문서로 렌더한다. 운영자가 고른 파일이므로 적대적 업로드를 막는 장치는 아니고, 부주의한 SVG 하나가 이 오리진의 스크립트가 되는 것을 막는 장치다.
 

@@ -48,6 +48,43 @@ func TestProxyForwardsNoCredentials(t *testing.T) {
 	}
 }
 
+// The server puts its security headers on every response, the interface's
+// included, and the interface sets the same ones for when it is reached by
+// itself. The proxy drops the second copy, and a policy that says anything else
+// is the interface's own and goes through.
+func TestProxyDropsTheHeadersTheServerSets(t *testing.T) {
+	var policy string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", policy)
+		w.Header().Set("Cache-Control", "no-cache")
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+
+	for _, tc := range []struct{ policy, want string }{
+		{"frame-ancestors 'none'", ""},
+		{"script-src 'self'", "script-src 'self'"},
+	} {
+		policy = tc.policy
+		rec := httptest.NewRecorder()
+		Proxy(target, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		for _, h := range []string{"X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options"} {
+			if v := rec.Header().Values(h); len(v) != 0 {
+				t.Errorf("%s came through as %q, beside the server's own", h, v)
+			}
+		}
+		if got := rec.Header().Get("Content-Security-Policy"); got != tc.want {
+			t.Errorf("policy %q came through as %q, want %q", tc.policy, got, tc.want)
+		}
+		if rec.Header().Get("Cache-Control") != "no-cache" {
+			t.Error("a header that is the interface's to set was dropped with them")
+		}
+	}
+}
+
 // A child that is not running is answered at once, not with a request that
 // waits in a backlog nobody is accepting from.
 func TestProxyNotReady(t *testing.T) {
