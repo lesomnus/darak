@@ -13,6 +13,7 @@ package live
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,6 +36,46 @@ type PodStatus struct {
 	// because their access narrowed. A revocation is not complete until those
 	// are gone: smbd fixes a connection's groups when it is made.
 	ClosedSessions []string `json:"closed_sessions,omitempty"`
+}
+
+// OwnerPodStatus is what a team's owner who is no administrator is shown of a
+// PodStatus: enough to follow a change of their own until it is everywhere.
+type OwnerPodStatus struct {
+	// Name tells this pod from the others in the same report, and says nothing
+	// of which it is.
+	Name       string `json:"name"`
+	Generation uint64 `json:"generation"`
+	OK         bool   `json:"ok"`
+	// Error is there when the pod failed, and says no more than that.
+	Error string `json:"error,omitempty"`
+}
+
+// ownerPodFailed is all an owner is told of a pod's error. What usersync says
+// names paths, shares and accounts, and whoever can do something about it is an
+// administrator, who reads the original.
+const ownerPodFailed = "적용하지 못했습니다"
+
+// ForOwners is pods as an owner is shown them.
+//
+// A report is about everything the pod did, for every team: ClosedSessions
+// names the accounts whose access narrowed anywhere, and an owner's say ends at
+// their own team. This is the one place that decides what they are given, and it
+// names what that is, in a type of its own. So a field added to PodStatus stays
+// with administrators until somebody puts it here, and a test asks them to
+// decide.
+//
+// The labels are by place, and pods come sorted by name, so a pod keeps its own
+// for as long as the same ones report.
+func ForOwners(pods []PodStatus) []OwnerPodStatus {
+	out := make([]OwnerPodStatus, 0, len(pods))
+	for i, p := range pods {
+		o := OwnerPodStatus{Name: fmt.Sprintf("서버 %d", i+1), Generation: p.Generation, OK: p.OK}
+		if !p.OK {
+			o.Error = ownerPodFailed
+		}
+		out = append(out, o)
+	}
+	return out
 }
 
 // maxStatusFiles bounds what a misconfigured directory can make this read.

@@ -201,15 +201,16 @@ func (s *Server) evictMembersOf(ctx context.Context, group string) {
 	}
 }
 
-// mayFollowLive reports whether user is an administrator or owns a team — the
-// same two answers the whoami routes give, asked once as the stream opens.
-func (s *Server) mayFollowLive(ctx context.Context, user string) (bool, error) {
-	ok, err := s.cfg.Admin.IsAdmin(ctx, user)
-	if err != nil || ok {
-		return ok, err
+// mayFollowLive reports whether user may follow a change, as an administrator or
+// as the owner of a team, and whether it is as the first — the same two answers
+// the whoami routes give, asked once as the stream opens.
+func (s *Server) mayFollowLive(ctx context.Context, user string) (may, admin bool, err error) {
+	admin, err = s.cfg.Admin.IsAdmin(ctx, user)
+	if err != nil || admin {
+		return admin, admin, err
 	}
 	teams, err := s.cfg.Admin.OwnedTeams(ctx, user)
-	return len(teams) > 0, err
+	return len(teams) > 0, false, err
 }
 
 // handleLiveStatus streams each pod applying a generation, as Server-Sent
@@ -224,14 +225,15 @@ func (s *Server) mayFollowLive(ctx context.Context, user string) (bool, error) {
 // two minutes with the last "pending". The change is written either way.
 //
 // It is for those who can make a change to follow: an administrator, or the
-// owner of at least one team. The reports name the pods, their errors and the
-// accounts whose sessions were closed, so to anybody else this is a 404.
+// owner of at least one team; to anybody else this is a 404. The reports name the
+// pods, their errors and the accounts whose sessions were closed, in every team,
+// so an owner is sent live.ForOwners of them.
 func (s *Server) handleLiveStatus(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Admin == nil {
 		http.NotFound(w, r)
 		return
 	}
-	may, err := s.mayFollowLive(r.Context(), userOf(r))
+	may, admin, err := s.mayFollowLive(r.Context(), userOf(r))
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "cannot check who may read this right now")
 		return
@@ -258,7 +260,11 @@ func (s *Server) handleLiveStatus(w http.ResponseWriter, r *http.Request) {
 		if pods == nil {
 			pods = []live.PodStatus{}
 		}
-		b, _ := json.Marshal(map[string]any{"stage": stage, "generation": gen, "pods": pods})
+		var view any = live.ForOwners(pods)
+		if admin {
+			view = pods
+		}
+		b, _ := json.Marshal(map[string]any{"stage": stage, "generation": gen, "pods": view})
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}

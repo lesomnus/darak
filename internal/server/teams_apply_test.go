@@ -1,10 +1,17 @@
 package server
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/lesomnus/darak/internal/live"
 )
 
 // A roster that never matches the live layer is a conflict the caller may try
@@ -74,5 +81,73 @@ func TestTheStatusStreamIsUnavailableWhenNobodyCanSayWhoMayReadIt(t *testing.T) 
 		if rec := h.do("GET", "/api/teams/status?generation=1", nil, session); rec.Code != http.StatusServiceUnavailable {
 			t.Errorf("%s: %d %s, want 503", tc.what, rec.Code, rec.Body)
 		}
+	}
+}
+
+// An owner who is no administrator learns whether their change took, and not who
+// lost access where: the report has every team's. The stream goes on after its
+// first event, so that is asked of each.
+func TestAnOwnersStatusStreamNamesNobody(t *testing.T) {
+	h, _, dir, _ := liveHarness(t)
+	reports := func(gen uint64, ok bool) {
+		for _, pod := range []string{"darak", "usersync-smb"} {
+			b, _ := json.Marshal(live.PodStatus{Name: pod, Generation: gen, OK: ok, Error: "mount /srv/secret: denied", ClosedSessions: []string{"dave"}, RosterSHA256: "abc", At: time.Now()})
+			// In one step, as usersync does: the stream is reading meanwhile.
+			tmp := filepath.Join(dir, "."+pod)
+			if err := os.WriteFile(tmp, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp, filepath.Join(dir, pod+".json")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	srv := hardenServe(t, h.srv)
+	stream := func(user string) (events []string) {
+		t.Helper()
+		reports(1, false)
+		req, err := http.NewRequest("GET", srv.URL+"/api/teams/status?generation=2", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(h.login(user))
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		lines := bufio.NewScanner(res.Body)
+		for lines.Scan() {
+			if ev, ok := strings.CutPrefix(lines.Text(), "data: "); ok {
+				if events = append(events, ev); len(events) == 1 {
+					reports(2, false)
+				}
+			}
+		}
+		if len(events) < 2 {
+			t.Fatalf("%s was sent %q, want more than one event", user, events)
+		}
+		return events
+	}
+
+	secrets := []string{"dave", "closed_sessions", "secret", "darak", "smb"}
+	for _, ev := range stream("alice") { // the administrator
+		for _, v := range secrets {
+			if !strings.Contains(ev, v) {
+				t.Errorf("an administrator is not told of %q: %s", v, ev)
+			}
+		}
+	}
+	events := stream("bob")
+	for _, ev := range events {
+		for _, v := range secrets {
+			if strings.Contains(ev, v) {
+				t.Errorf("an owner is told of %q: %s", v, ev)
+			}
+		}
+	}
+	const want = `{"generation":2,"pods":[{"name":"서버 1","generation":2,"ok":false,"error":"적용하지 못했습니다"},{"name":"서버 2","generation":2,"ok":false,"error":"적용하지 못했습니다"}],"stage":"failed"}`
+	if got := events[len(events)-1]; got != want {
+		t.Errorf("an owner is told\n %s, want\n %s", got, want)
 	}
 }

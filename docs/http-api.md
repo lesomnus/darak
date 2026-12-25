@@ -748,9 +748,9 @@ SMB 쪽 기록은 smbd 의 `full_audit` 로그를 읽어 만든다. 그 형식�
 
 무엇을 기록할지는 방금 읽은 roster 를 보고 정한다. 그 사이 다른 변경이 끼어들면 다시 읽어 최대 3 번까지 시도하고, 그래도 어긋나면 아무것도 쓰지 않고 **409** 다 — 다시 요청하면 된다.
 
-`GET /api/teams/status` 는 **관리자이거나 팀을 하나 이상 소유한 사용자**만 읽는다. 파드 이름과 오류, 세션이 닫힌 계정의 이름이 그대로 실리기 때문이다. 그 밖의 사용자에게는 **평문 404**, 권한을 확인할 수 없으면 **503** 이다. 확인은 스트림을 열 때 한 번 한다.
+`GET /api/teams/status` 는 **관리자이거나 팀을 하나 이상 소유한 사용자**만 읽는다. 그 밖의 사용자에게는 **평문 404**, 권한을 확인할 수 없으면 **503** 이다. 확인은 스트림을 열 때 한 번 한다.
 
-응답의 `generation` 을 `GET /api/teams/status?generation=N` 으로 따라간다. 이벤트마다 `{"stage", "generation", "pods": [{"name","generation","ok","error"?,"closed_sessions"?}]}` 가 오고, `stage` 가 `pending` 이 아니게 되면 스트림이 끝난다:
+응답의 `generation` 을 `GET /api/teams/status?generation=N` 으로 따라간다. 이벤트마다 `{"stage", "generation", "pods": [{"name","generation","ok","error"?,"closed_sessions"?,"roster_sha256","at"}]}` 가 오고, `stage` 가 `pending` 이 아니게 되면 스트림이 끝난다:
 
 | `stage` | 뜻 |
 |---|---|
@@ -758,6 +758,8 @@ SMB 쪽 기록은 smbd 의 `full_audit` 로그를 읽어 만든다. 그 형식�
 | `failed` | N 이상에서 실패를 보고한 파드가 있다 |
 | `unknown` | 보고하는 파드가 없다(`-live-status` 없음) — 기록은 됐지만 확인할 수 없다 |
 | `pending` | 기다리는 중. 2 분이 지나면 이 상태로 스트림이 끝난다 |
+
+`pods` 는 관리자에게만 보고 그대로다. 보고에는 **모든 팀의** 세션이 닫힌 계정과 오류 원문이 실리므로, 관리자가 아닌 소유자에게는 항목마다 `{"name","generation","ok","error"?}` 만 온다. `name` 은 파드 이름 대신 `서버 1`, `서버 2` 같은 순번이고, `error` 는 실패했을 때 늘 `적용하지 못했습니다` 다. `stage` 는 같다.
 
 이 서버가 그 자리에서 하는 것: 권한이 줄어든 사용자의 **헬퍼를 끝내고**(그룹을 기동 시점에 고정하므로), 정지된 계정의 **웹 세션을 모두 닫는다**. SMB 세션은 SMB 파드의 usersync 가 닫고 `closed_sessions` 로 보고한다.
 

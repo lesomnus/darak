@@ -1,8 +1,10 @@
 package live
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -134,5 +136,44 @@ func TestReadStatusesAndApplied(t *testing.T) {
 	}
 	if all, failed := Applied(nil, 1); all || failed {
 		t.Error("no reports must not read as applied")
+	}
+}
+
+// What a team's owner is shown of a pod's report, field by field. A field that is
+// added to it has to be put here by somebody, and is not shown until they say so
+// in ForOwners as well.
+func TestEveryFieldOfAReportIsClassifiedForOwners(t *testing.T) {
+	const shown, replaced, withheld = "shown", "replaced", "withheld"
+	classified := map[string]string{
+		"Name":           replaced, // by a label
+		"Generation":     shown,
+		"RosterSHA256":   withheld,
+		"At":             withheld,
+		"OK":             shown,
+		"Error":          replaced, // by a fixed word
+		"ClosedSessions": withheld,
+	}
+	full := PodStatus{
+		Name: "secret-pod", Generation: 7, RosterSHA256: "secret-sha", At: time.Date(1999, 1, 2, 3, 4, 5, 0, time.UTC),
+		Error: "secret error", ClosedSessions: []string{"secret-account"},
+	}
+	v := reflect.ValueOf(full)
+	for i := range v.NumField() {
+		f := v.Type().Field(i)
+		if classified[f.Name] == "" {
+			t.Errorf("PodStatus.%s: is it for a team's owner? Say here, and in ForOwners if it is", f.Name)
+		}
+		if v.Field(i).IsZero() && f.Name != "OK" {
+			t.Errorf("PodStatus.%s is not set below, so nothing is said of it", f.Name)
+		}
+	}
+
+	b, err := json.Marshal(ForOwners([]PodStatus{full, {Name: "secret-other", Generation: 8, OK: true}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `[{"name":"서버 1","generation":7,"ok":false,"error":"적용하지 못했습니다"},{"name":"서버 2","generation":8,"ok":true}]`
+	if string(b) != want {
+		t.Errorf("an owner is shown\n %s, want\n %s", b, want)
 	}
 }
