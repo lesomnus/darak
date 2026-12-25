@@ -58,6 +58,7 @@ func TestProxyDropsTheHeadersTheServerSets(t *testing.T) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Strict-Transport-Security", "max-age=1")
 		w.Header().Set("Content-Security-Policy", policy)
 		w.Header().Set("Cache-Control", "no-cache")
 	}))
@@ -71,7 +72,7 @@ func TestProxyDropsTheHeadersTheServerSets(t *testing.T) {
 		policy = tc.policy
 		rec := httptest.NewRecorder()
 		Proxy(target, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-		for _, h := range []string{"X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options"} {
+		for _, h := range []string{"X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options", "Strict-Transport-Security"} {
 			if v := rec.Header().Values(h); len(v) != 0 {
 				t.Errorf("%s came through as %q, beside the server's own", h, v)
 			}
