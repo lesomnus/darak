@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -89,51 +90,70 @@ func (s *Sessions) Create(user string) (string, error) {
 	return base64.RawURLEncoding.EncodeToString([]byte(msg)) + "." + s.sign(msg), nil
 }
 
-// Lookup verifies a token and returns the user it belongs to. It rejects a bad
+var (
+	// errNoSession is a token that is not anybody's session: it was never one,
+	// has expired, or was closed.
+	errNoSession = errors.New("not a session")
+	// errCannotTell is a token that was issued here and has not expired, while
+	// the record that would say whether it was closed cannot be read.
+	errCannotTell = errors.New("cannot tell whether the session was closed")
+)
+
+// Verify verifies a token and returns the user it belongs to. It rejects a bad
 // signature, an expired token, and one issued before the user's session epoch (a
-// password change), so a caller can trust the returned name as the session's. It
-// also rejects every token while the epochs cannot be read: which sessions were
-// closed is not known then, and "none" would be a guess that re-opens them.
-func (s *Sessions) Lookup(token string) (string, bool) {
+// password change), so a caller can trust the returned name as the session's.
+//
+// It has two ways to say no. errNoSession is final, and the cookie may as well
+// be deleted. errCannotTell is not: "it was not closed" would be a guess that
+// re-opens closed sessions, so the token must not be served, but it may be a
+// perfectly good one, so it must not be taken away either. The record is asked
+// last, which is why a forged or expired token is never the second.
+func (s *Sessions) Verify(token string) (string, error) {
 	enc, gotMAC, ok := strings.Cut(token, ".")
 	if !ok {
-		return "", false
+		return "", errNoSession
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(enc)
 	if err != nil {
-		return "", false
+		return "", errNoSession
 	}
 	msg := string(raw)
 	// Constant-time compare: a timing side channel on a MAC check is how a forged
 	// token gets brute-forced one byte at a time.
 	if subtle.ConstantTimeCompare([]byte(gotMAC), []byte(s.sign(msg))) != 1 {
-		return "", false
+		return "", errNoSession
 	}
 	user, rest, ok := strings.Cut(msg, "|")
 	if !ok {
-		return "", false
+		return "", errNoSession
 	}
 	iatStr, expStr, ok := strings.Cut(rest, "|")
 	if !ok {
-		return "", false
+		return "", errNoSession
 	}
 	iat, err1 := strconv.ParseInt(iatStr, 10, 64)
 	exp, err2 := strconv.ParseInt(expStr, 10, 64)
 	if err1 != nil || err2 != nil {
-		return "", false
+		return "", errNoSession
 	}
 	now := time.Now().UnixMilli()
 	if now >= exp {
-		return "", false
+		return "", errNoSession
 	}
 	notBefore, err := s.epochs.notBefore(user)
 	if err != nil {
-		return "", false // said in the log, once, by the store
+		return "", errCannotTell // why is in the log, once, from the store
 	}
 	if iat < notBefore {
-		return "", false // issued before a password change closed prior sessions
+		return "", errNoSession // issued before a password change closed prior sessions
 	}
-	return user, true
+	return user, nil
+}
+
+// Lookup is Verify for a caller to whom why not is all the same.
+func (s *Sessions) Lookup(token string) (string, bool) {
+	user, err := s.Verify(token)
+	return user, err == nil
 }
 
 // Delete is best effort for a signed cookie: there is no server-side token to
@@ -151,6 +171,15 @@ func (s *Sessions) Delete(token string) {}
 // Whoever asked has to be told, because they asked in order to shut somebody out.
 func (s *Sessions) DeleteOthers(user, keep string) error {
 	return s.epochs.bump(user, time.Now())
+}
+
+// sessionUnknown answers a request whose session cannot be judged right now
+// (errCannotTell). It leaves the cookie alone: deleting it would sign out for
+// good everybody who asked for something while the record could not be read. No
+// code, because the page's own words for a 503 are about exactly this. Nothing
+// is logged either; the store has said it once, and this is every request.
+func sessionUnknown(w http.ResponseWriter) {
+	writeError(w, http.StatusServiceUnavailable, "cannot check the session right now; try again shortly")
 }
 
 // sessionsStillOpen answers an operation that was carried out, did says which,

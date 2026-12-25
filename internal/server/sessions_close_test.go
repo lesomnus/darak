@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lesomnus/darak/internal/share"
+	"github.com/lesomnus/darak/internal/vfs"
 )
 
 // sessionBreak makes the record of closed sessions at path one that reads and
@@ -254,5 +257,76 @@ func TestAResetOrLockThatCouldNotCloseSessionsSaysSo(t *testing.T) {
 			sessionPost(t, h, alice, path, tt.body, http.StatusNoContent)
 			sessionIs(t, h, bob, http.StatusUnauthorized, "after the retry")
 		})
+	}
+}
+
+// Not being able to tell whether a session was closed is a reason not to serve
+// it, and none to destroy it: a state volume that could not be read for a moment
+// would sign out everybody who asked for something in that moment. So a good
+// cookie is a 503 that leaves it alone — also where a visitor would be served,
+// because answering its owner as nobody would show them the public folders for
+// their own — and one that was never good is refused as it always is.
+func TestAnUnreadableRecordKeepsTheCookiesItCannotJudge(t *testing.T) {
+	epochs := filepath.Join(t.TempDir(), "epochs.json")
+	h := newHarness(t, fakeAuth{ok: true})
+	s, err := New(Config{
+		FS: &vfs.FS{Pool: h.doer}, Auth: fakeAuth{ok: true}, Shares: share.NewStore(),
+		AnonymousUser: "nobody", CookieKey: []byte(epochTestKey), SessionEpochPath: epochs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.srv = s.Handler()
+	// One that only takes somebody signed in, and one that takes a visitor too.
+	const signedIn, visitor = "/api/shares", "/api/whoami"
+
+	good := h.login("alice")
+	forged := &http.Cookie{Name: CookieName, Value: good.Value + "x"}
+	old, _ := NewSessions(time.Millisecond, []byte(epochTestKey), nil).Create("alice")
+	expired := &http.Cookie{Name: CookieName, Value: old}
+	time.Sleep(5 * time.Millisecond)
+
+	ask := func(path string, c *http.Cookie, want int, when string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := h.do("GET", path, nil, c)
+		if rec.Code != want {
+			t.Errorf("%s, %s = %d %s, want %d", when, path, rec.Code, rec.Body, want)
+		}
+		return rec
+	}
+	ask(signedIn, good, http.StatusOK, "before")
+
+	epochWrite(t, epochs, `{"bob":`)
+	errs := epochCountErrors(t)
+	for _, path := range []string{signedIn, visitor} {
+		rec := ask(path, good, http.StatusServiceUnavailable, "a good cookie")
+		if c := rec.Header().Values("Set-Cookie"); len(c) != 0 {
+			t.Errorf("%s set %v; want the cookie left alone", path, c)
+		}
+		// Without a code the page says what a 503 is in its own words, and here
+		// they are the right ones.
+		if strings.Contains(rec.Body.String(), `"code"`) {
+			t.Errorf("%s answered %s; want no code", path, rec.Body)
+		}
+	}
+	ask(signedIn, forged, http.StatusUnauthorized, "a forged cookie")
+	ask(signedIn, expired, http.StatusUnauthorized, "an expired cookie")
+	ask(signedIn, nil, http.StatusUnauthorized, "no cookie")
+	for when, c := range map[string]*http.Cookie{"no cookie": nil, "a forged cookie": forged, "an expired cookie": expired} {
+		if rec := ask(visitor, c, http.StatusOK, when); !strings.Contains(rec.Body.String(), `"nobody"`) {
+			t.Errorf("%s, %s answered %s; want the visitor", when, visitor, rec.Body)
+		}
+	}
+	// A sign-in made meanwhile is one that has not been judged yet, either.
+	during := h.login("alice")
+	ask(signedIn, during, http.StatusServiceUnavailable, "signed in meanwhile")
+	if n := errs.count(); n != 1 {
+		t.Errorf("logged %d errors, want one for the file and none for a request", n)
+	}
+
+	epochWrite(t, epochs, `{}`)
+	for _, path := range []string{signedIn, visitor} {
+		ask(path, good, http.StatusOK, "the same cookie once it can be read")
+		ask(path, during, http.StatusOK, "the one from meanwhile")
 	}
 }

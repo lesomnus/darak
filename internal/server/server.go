@@ -330,8 +330,12 @@ func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "not signed in")
 			return
 		}
-		user, ok := s.sessions.Lookup(c.Value)
-		if !ok {
+		user, err := s.sessions.Verify(c.Value)
+		if errors.Is(err, errCannotTell) {
+			sessionUnknown(w)
+			return
+		}
+		if err != nil {
 			clearCookie(w, s.cfg.SecureCookies)
 			writeError(w, http.StatusUnauthorized, "session expired")
 			return
@@ -355,8 +359,15 @@ func (s *Server) authedOrAnon(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if c, err := r.Cookie(CookieName); err == nil {
-			if user, ok := s.sessions.Lookup(c.Value); ok {
+			user, err := s.sessions.Verify(c.Value)
+			if err == nil {
 				next(w, r.WithContext(contextWithUser(r.Context(), user)))
+				return
+			}
+			// Not the visitor: whoever this is would be shown the public folders
+			// as if they were all there is, and not be told.
+			if errors.Is(err, errCannotTell) {
+				sessionUnknown(w)
 				return
 			}
 		}

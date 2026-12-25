@@ -51,7 +51,8 @@ func ReadCookieKey(path string) ([]byte, error) {
 //
 //   - Reading fails CLOSED. While the record cannot be read nobody can say which
 //     cookies were closed, and notBefore says that instead of answering 0, which
-//     would mean "none ever were".
+//     would mean "none ever were". The request is answered 503 and its cookie
+//     left alone (see Sessions.Verify), so it works again once the record does.
 //   - Writing never clobbers. A file that is there and does not parse is left
 //     alone; replacing it with what this process happens to remember would close
 //     one person's sessions by re-opening everybody else's.
@@ -164,7 +165,7 @@ func (e *epochStore) fresh() error {
 		slog.Info("the record of closed sessions can be read again", "path", e.path)
 		e.logged = ""
 	case err != nil && e.logged != err.Error():
-		slog.Error("the record of closed sessions cannot be read; refusing every session until it can be repaired or is deleted",
+		slog.Error("the record of closed sessions cannot be read; answering 503 to every session until it is repaired or deleted",
 			"path", e.path, "err", err)
 		e.logged = err.Error()
 	}
