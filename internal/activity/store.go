@@ -169,7 +169,7 @@ func (s *Store) Query(q Query) ([]Event, error) {
 				break
 			}
 		}
-		es, err := readDay(filepath.Join(s.dir, name), q)
+		es, err := readDay(filepath.Join(s.dir, name), q, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -185,7 +185,19 @@ func (s *Store) Query(q Query) ([]Event, error) {
 	return out, nil
 }
 
-func readDay(path string, q Query) ([]Event, error) {
+// maxLine is the longest line read as an event. One is a couple of paths and
+// some names, so nothing that is one comes near it.
+const maxLine = 1 << 20
+
+// readDay is the day's newest matching events, no more than limit of them.
+//
+// A day of copying is hundreds of thousands of lines, and what is held of it is
+// bounded by the limit: the newest so far are kept, and cut back to the limit
+// whenever there are twice as many. The last lines of the file would not do. It
+// is only nearly in order, since an event's time is taken before its turn to be
+// written and two replicas write one file; and of events in the same moment the
+// ones recorded first are kept, as sorting the whole day would.
+func readDay(path string, q Query, limit int) ([]Event, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -196,24 +208,57 @@ func readDay(path string, q Query) ([]Event, error) {
 	defer f.Close()
 
 	out := []Event{}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		e, err := ParseLine(line)
-		if err != nil {
-			// A torn last line after a crash is not a reason to refuse the
-			// whole day. Everything before it is still true.
-			continue
-		}
-		if q.matches(e) {
-			out = append(out, e)
+	newest := func() {
+		sortNewestFirst(out)
+		if len(out) > limit {
+			clear(out[limit:]) // or their strings stay for as long as out does
+			out = out[:limit]
 		}
 	}
-	return out, sc.Err()
+	r := bufio.NewReaderSize(f, 64<<10)
+	var buf []byte
+	for {
+		line, err := readLine(r, buf[:0])
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		if len(line) > 0 {
+			buf = line
+			// A torn last line after a crash is not a reason to refuse the
+			// whole day. Everything before it is still true.
+			if e, bad := ParseLine(line); bad == nil && q.matches(e) {
+				out = append(out, e)
+				if len(out)-limit >= limit {
+					newest()
+				}
+			}
+		}
+		if err == io.EOF {
+			newest()
+			return out, nil
+		}
+	}
+}
+
+// readLine reads the next line into buf, and io.EOF with the last. One longer
+// than maxLine is read past and answered as an empty one: something that is not
+// ours is in the file, and the lines after it still are. A bufio.Scanner ends
+// for good at such a line, which was the whole query failing.
+func readLine(r *bufio.Reader, buf []byte) ([]byte, error) {
+	long := false
+	for {
+		part, err := r.ReadSlice('\n')
+		if long = long || len(buf)+len(part) > maxLine; !long {
+			buf = append(buf, part...)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if long {
+			buf = buf[:0]
+		}
+		return buf, err
+	}
 }
 
 // --- smbd log tailer ---
@@ -224,44 +269,15 @@ func readDay(path string, q Query) ([]Event, error) {
 // the first client connects, which on a quiet server can be much later than
 // startup.
 //
-// Reading from the END on the first open, so a restart does not re-record
-// however many days of history the log happens to hold. The cost is that events
-// during a darak restart are missed, which is the right trade for a rolling
-// window whose purpose is "who touched my file recently".
+// Reading from the END of a log that is there when this begins, so a restart does
+// not re-record however many days of history it happens to hold. The cost is that
+// events during a darak restart are missed, which is the right trade for a
+// rolling window whose purpose is "who touched my file recently".
 func (s *Store) Tail(done <-chan struct{}, logPath, root string, onErr func(error)) {
-	var (
-		f      *os.File
-		reader *bufio.Reader
-		size   int64
-	)
-	defer func() {
-		if f != nil {
-			f.Close()
-		}
-	}()
-
-	openLog := func() bool {
-		fi, err := os.Stat(logPath)
-		if err != nil {
-			return false
-		}
-		nf, err := os.Open(logPath)
-		if err != nil {
-			return false
-		}
-		if f != nil {
-			f.Close()
-		}
-		f, size = nf, fi.Size()
-		// Skip what is already there.
-		if _, err := f.Seek(size, io.SeekStart); err != nil {
-			f.Close()
-			f = nil
-			return false
-		}
-		reader = bufio.NewReader(f)
-		return true
-	}
+	l := s.follow(logPath, root, onErr)
+	defer l.close()
+	// Before the first tick, since what is in the log by then is taken for history.
+	l.poll()
 
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -271,37 +287,164 @@ func (s *Store) Tail(done <-chan struct{}, logPath, root string, onErr func(erro
 			return
 		case <-tick.C:
 		}
+		l.poll()
+	}
+}
 
-		if f == nil && !openLog() {
-			continue
+// follow is Tail without its clock.
+func (s *Store) follow(logPath, root string, onErr func(error)) *follower {
+	return &follower{path: logPath, line: func(line string) {
+		payload, ok := ExtractPayload(line)
+		if !ok {
+			return
 		}
-		// Rotation: the file shrank or was replaced, so what we hold is the old
-		// one. Reopen from the start of the new file — unlike the first open,
-		// here everything in it is genuinely new.
-		if fi, err := os.Stat(logPath); err != nil || fi.Size() < size {
+		e, ok := ParseAuditLine(payload, root, time.Now())
+		if !ok {
+			return
+		}
+		if err := s.Record(e); err != nil && onErr != nil {
+			onErr(err)
+		}
+	}}
+}
+
+// follower reads the lines a log gains. It is apart from Tail's clock so that
+// what happens between two ticks can be a test's to say.
+type follower struct {
+	path   string
+	line   func(string)
+	f      *os.File
+	begun  bool // whether the log was looked for before, there or not
+	skip   bool // the line being read was begun before we were
+	reader *bufio.Reader
+	size   int64  // how much of f has been read
+	part   string // the beginning of a line whose end has not been written yet
+}
+
+func (l *follower) close() {
+	if l.f != nil {
+		l.f.Close()
+		l.f = nil
+	}
+}
+
+// open opens what is under the log's name now: at its end if it was there when
+// following began, for Tail's reason, and at its start every time after. By then
+// it is a file that was not there before, or took the place of one we were
+// following, and everything in it is new.
+func (l *follower) open() bool {
+	f, err := os.Open(l.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			l.begun = true
+		}
+		return false
+	}
+	size, skip := int64(0), false
+	if !l.begun {
+		if size, skip, err = seekEnd(f); err != nil {
 			f.Close()
-			f = nil
-			size = 0
+			return false
+		}
+	}
+	l.f, l.size, l.reader = f, size, bufio.NewReader(f)
+	l.begun, l.skip = true, skip
+	return true
+}
+
+// seekEnd goes to the end of f, and says whether that is inside a line: smbd may
+// be writing one, and what it has yet to write of it is not a line of its own.
+func seekEnd(f *os.File) (size int64, inside bool, err error) {
+	size, err = f.Seek(0, io.SeekEnd)
+	if err != nil || size == 0 {
+		return size, false, err
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return 0, false, err
+	}
+	return size, last[0] != '\n', nil
+}
+
+// poll is one tick: every line that is there now and was not at the last.
+//
+// Samba rotates this log itself (`max log size`) by renaming it and beginning
+// another. Whether that happened is asked of which file is under the name, not
+// of its size: a new file can be past the old offset before the next tick, and
+// the old one would then be followed for ever.
+func (l *follower) poll() {
+	if l.f == nil && !l.open() {
+		return
+	}
+	// Asked before the old file is read, so that everything written to it before
+	// it was replaced is there to be read below.
+	replaced := l.replaced()
+
+	// The same file cut short where it is. Its size is all there is to tell by,
+	// so one that has grown past where we were by now is not noticed.
+	if fi, err := l.f.Stat(); err == nil && fi.Size() < l.size {
+		if _, err := l.f.Seek(0, io.SeekStart); err != nil {
+			return
+		}
+		l.finish()
+		l.reader.Reset(l.f)
+		l.size = 0
+	}
+	l.read()
+
+	if !replaced {
+		return
+	}
+	l.finish()
+	l.close()
+	if l.open() {
+		l.read()
+	}
+}
+
+// replaced is whether another file is under the log's name. When there is none
+// the answer is no: that is the moment between the rename and the new file, and
+// what we hold is still the only log there is.
+func (l *follower) replaced() bool {
+	now, err := os.Stat(l.path)
+	if err != nil {
+		return false
+	}
+	held, err := l.f.Stat()
+	return err == nil && !os.SameFile(held, now)
+}
+
+// finish is for the end of a file nothing will be added to. A line without its
+// newline there will not be completed, so it is taken as it is: an event if it
+// reads as one, and otherwise dropped where it is looked at.
+func (l *follower) finish() {
+	if l.part != "" && !l.skip {
+		l.line(l.part)
+	}
+	l.part, l.skip = "", false
+}
+
+// read hands on every whole line up to the end of the file.
+//
+// The end can fall inside a line smbd is still writing, and ReadString then
+// answers what there is of it together with the error. That much is kept for the
+// next tick: dropped, the event is lost, or worse — a cut inside the user's name
+// leaves a rest that still parses, as something done by a person who does not
+// exist.
+func (l *follower) read() {
+	for {
+		v, err := l.reader.ReadString('\n')
+		l.size += int64(len(v))
+		l.part += v
+		if err != nil {
+			return
+		}
+		line := l.part
+		l.part = ""
+		if l.skip {
+			l.skip = false
 			continue
 		}
-
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				break
-			}
-			size += int64(len(line))
-			payload, ok := ExtractPayload(line)
-			if !ok {
-				continue
-			}
-			e, ok := ParseAuditLine(payload, root, time.Now())
-			if !ok {
-				continue
-			}
-			if err := s.Record(e); err != nil && onErr != nil {
-				onErr(err)
-			}
-		}
+		l.line(line)
 	}
 }

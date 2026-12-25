@@ -1,3 +1,4 @@
+import { injectCSP } from '../csp'
 import type { RenderCtx, RendererModule } from '../registry'
 
 // Rendering an HTML file — the one genuinely dangerous view, so it is opt-in
@@ -14,21 +15,6 @@ import type { RenderCtx, RendererModule } from '../registry'
 // struggle. Either way the sandbox is what provides the isolation, not the
 // delivery mechanism.
 const SRCDOC_MAX = 256 * 1024
-
-const CSP_META =
-  '<meta http-equiv="Content-Security-Policy" ' +
-  'content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; font-src data:">'
-
-// injectCSP puts the meta CSP right after <head> (or at the top) so it governs
-// the document. A file with no <head> still gets it prepended.
-function injectCSP(html: string): string {
-  const head = /<head[^>]*>/i.exec(html)
-  if (head) {
-    const at = head.index + head[0].length
-    return html.slice(0, at) + CSP_META + html.slice(at)
-  }
-  return CSP_META + html
-}
 
 const mod: RendererModule = {
   async mount(ctx: RenderCtx) {
@@ -50,7 +36,10 @@ const mod: RendererModule = {
     if (html.length <= SRCDOC_MAX) {
       frame.srcdoc = html
     } else {
-      blobUrl = URL.createObjectURL(new Blob([html], { type: 'text/html' }))
+      // The charset is said because a blob: document without one takes whatever
+      // the file declares, and in another encoding the bytes ahead of the policy
+      // need not read as what injectCSP saw.
+      blobUrl = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }))
       frame.src = blobUrl
     }
 

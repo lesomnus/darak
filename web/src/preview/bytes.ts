@@ -70,9 +70,12 @@ export async function fetchBytes(path: string, maxBytes?: number): Promise<Bytes
  * it catches the common cases (compiled binaries, images with a text-ish
  * extension, archives). A high proportion of other control characters is the
  * backstop for encodings with no NUL. This is what keeps the text and code
- * views from dumping garbage into a <pre>, and — more importantly — keeps the
- * editor from opening a binary as UTF-8 and CORRUPTING it on save, the way VS
- * Code refuses a binary with "the file is not displayed…".
+ * views from dumping garbage into a <pre>, the way VS Code refuses a binary with
+ * "the file is not displayed…".
+ *
+ * It is a guess about the first few kilobytes, and text in another encoding
+ * (CP949, Latin-1) passes it. So it is NOT what keeps the editor from corrupting
+ * a file on save; decodeForEdit in ./encoding is.
  */
 export function looksBinary(bytes: Uint8Array): boolean {
   const n = Math.min(bytes.length, 8000)

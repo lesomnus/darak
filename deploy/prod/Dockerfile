@@ -59,7 +59,11 @@
 # 35fa718 adds users[].sso_subject (usersync#44), which `usersync roster` prints
 # and internal/admin/ledger.go reads: whose an account is, where the roster says
 # (darak#59). The key is strict, so it has to be known here first as well.
-ARG USERSYNC_VERSION=35fa7185e4af28c39b1cf7c374a7c2bec3174177
+#
+# To build with another one, pass USERSYNC_VERSION rather than editing this: it
+# is an argument of its own so that passing it EMPTY, which is what a blank line
+# in deploy/prod/.env does, still means this pin and not "no version at all".
+ARG USERSYNC_PIN=35fa7185e4af28c39b1cf7c374a7c2bec3174177
 
 FROM golang:1.27-trixie AS build
 WORKDIR /src
@@ -82,12 +86,13 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 # usersync owns the accounts. It is a separate repository, pinned above so an
 # image is reproducible.
 FROM golang:1.27-trixie AS usersync
+ARG USERSYNC_PIN
 ARG USERSYNC_VERSION
 RUN CGO_ENABLED=0 go install -trimpath \
-	github.com/lesomnus/usersync@${USERSYNC_VERSION} \
+	github.com/lesomnus/usersync@${USERSYNC_VERSION:-$USERSYNC_PIN} \
 	|| { \
 		echo; \
-		echo "Could not fetch usersync@${USERSYNC_VERSION}."; \
+		echo "Could not fetch usersync@${USERSYNC_VERSION:-$USERSYNC_PIN}."; \
 		echo; \
 		echo "  A branch name will not work: go install refuses a version string"; \
 		echo "  containing a slash. Use a tag, or a commit hash:"; \
@@ -163,8 +168,12 @@ RUN chmod 0755 /usr/local/bin/darak /usr/local/bin/darak-helper \
 # the interface. The SMB pod (usersync-smb) owns 445.
 EXPOSE 8080
 
+# What to ask, in order: DARAK_HEALTH_URL if it is set and not empty, else the
+# address the entrypoint started the API server on, http or https, which it left
+# in /run. The interface run alone leaves no file, and an empty variable is
+# darak's own default, http://localhost:8080/.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-	CMD ["/usr/local/bin/darak", "healthcheck"]
+	CMD DARAK_HEALTH_URL="${DARAK_HEALTH_URL:-$(cat /run/darak-health-url 2>/dev/null)}" exec /usr/local/bin/darak healthcheck
 
 # Unprivileged by default, so that running the image with nothing said serves
 # the interface and nothing else (`darak ui`). The API server needs root to

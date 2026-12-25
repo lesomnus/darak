@@ -2085,6 +2085,9 @@ dialog menu {
 .ws-node {
   display: flex;
   align-items: center;
+  /* Said, because every button is centred, and text-align does not move a flex
+     item: without it the indentation that shows the folders is lost. */
+  justify-content: flex-start;
   gap: 0.35rem;
   width: 100%;
   border: 0;
@@ -2096,11 +2099,14 @@ dialog menu {
   white-space: nowrap;
   border-radius: 0;
 }
-.ws-node:hover {
+/* :not(:disabled) so that this outweighs the hover of every button, which would
+   put the accent behind this text -- and the row just clicked is hovered. */
+.ws-node:hover:not(:disabled) {
   background: var(--hover);
 }
 .ws-node.active {
   background: var(--accent-soft);
+  color: var(--accent);
 }
 .ws-node-name {
   overflow: hidden;

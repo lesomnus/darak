@@ -8,6 +8,7 @@ import { foldOf, needleOf, scoreFolded, type Match } from '../lib/fuzzy'
 import { useWindowVirtual } from '../lib/useVirtual'
 import { useViewPrefs } from '../lib/useViewPrefs'
 import { useDeepSearch } from '../lib/useDeepSearch'
+import { latestFor } from '../lib/latest'
 import { DeepResults } from './DeepResults'
 import { FileRow, type Row } from './FileRow'
 import { ViewControls } from './ViewControls'
@@ -175,20 +176,29 @@ export function Browser({
   // are navigation, not places to put things.
   const canWrite = domainRoot(path) !== null
 
+  // This component outlives a navigation, so an answer can arrive for a folder
+  // that is no longer the one shown. Drawing it would put one folder's names
+  // under another's path, and a delete builds its target out of the two.
+  const listings = useRef(latestFor<string>()).current
   const reload = useCallback(async () => {
+    const signal = listings.begin(path)
+    if (signal === null) return
     setLoadError('')
     try {
-      const listing = await api.list(path)
+      const listing = await api.list(path, signal)
+      if (signal.aborted) return
       setEntries(listing.entries)
       setDomain(listing.domain ?? null)
       listed.current({ path, domain: listing.domain ?? null })
     } catch (e) {
+      if (signal.aborted) return
       setEntries(null)
       setLoadError(e instanceof Error ? e.message : '불러오지 못했습니다.')
     }
-  }, [path])
+  }, [listings, path])
 
   useEffect(() => {
+    listings.open(path)
     setEntries(null)
     setDomain(null)
     // Opening a directory puts you at ITS top. Without this the window keeps
@@ -198,7 +208,8 @@ export function Browser({
     // faithfully render row 4,000 of a directory holding nine.
     window.scrollTo(0, 0)
     void reload()
-  }, [reload])
+    return () => listings.close()
+  }, [listings, path, reload])
 
   // Leaving the page cancels whatever is in flight, and the browser asks first
   // only if something tells it to.

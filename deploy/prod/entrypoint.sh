@@ -57,6 +57,8 @@ args=(
 	-root "$DATA_ROOT"
 	-helper /usr/local/bin/darak-helper
 	-shares "$STATE_DIR/shares.json"
+	-session-epochs "$STATE_DIR/session-epochs.json"
+	-activity "$STATE_DIR/activity"
 	-admin-group "$ADMIN_GROUP"
 )
 
@@ -90,11 +92,9 @@ fi
 # directory is where each pod's `usersync watch --status-dir` reports what it
 # applied. Unset, permissions are changed in the roster only.
 if [[ -n ${DARAK_LIVE_OVERLAY:-} ]]; then
-	install -d -m 0755 "$(dirname "$DARAK_LIVE_OVERLAY")"
 	args+=(-live-overlay "$DARAK_LIVE_OVERLAY")
 fi
 if [[ -n ${DARAK_LIVE_STATUS:-} ]]; then
-	install -d -m 0755 "$DARAK_LIVE_STATUS"
 	args+=(-live-status "$DARAK_LIVE_STATUS")
 fi
 
@@ -109,17 +109,40 @@ if [[ -n ${DARAK_COOKIE_KEY_FILE:-} ]]; then
 		die "cannot read $DARAK_COOKIE_KEY_FILE — is the cookie-key secret mounted?"
 	args+=(-cookie-key-file "$DARAK_COOKIE_KEY_FILE")
 fi
-if [[ -n ${DARAK_TLS_CERT:-} ]]; then
+
+# Who terminates TLS. The proxy is asked about first: the compose file always
+# names a certificate and a key, because it has defaults for the two paths, so
+# their being set says nothing about what was meant. Saying 1 here does.
+if [[ ${DARAK_BEHIND_PROXY:-} == "1" ]]; then
+	log "DARAK_BEHIND_PROXY=1: serving plain HTTP; DARAK_TLS_CERT and DARAK_TLS_KEY are not looked at"
+	scheme=http
+elif [[ -n ${DARAK_TLS_CERT:-} ]]; then
 	[[ -n ${DARAK_TLS_KEY:-} ]] || die "DARAK_TLS_CERT is set but DARAK_TLS_KEY is not"
 	[[ -r ${DARAK_TLS_CERT} ]] || die "cannot read $DARAK_TLS_CERT — is the TLS directory mounted?"
 	[[ -r ${DARAK_TLS_KEY} ]] || die "cannot read $DARAK_TLS_KEY"
 	args+=(-tls-cert "$DARAK_TLS_CERT" -tls-key "$DARAK_TLS_KEY")
-elif [[ ${DARAK_BEHIND_PROXY:-} != "1" ]]; then
+	scheme=https
+else
 	# Session cookies are Secure, so over plain HTTP the browser never sends one
 	# back: logins appear to work and nothing happens. Either terminate TLS here
 	# or say explicitly that something in front does.
 	die "no TLS: set DARAK_TLS_CERT and DARAK_TLS_KEY, or DARAK_BEHIND_PROXY=1 if a reverse proxy terminates it"
 fi
+
+# Where the container's health check finds the server, which only this script
+# knows: the scheme was just decided, and the address is darak's own default
+# unless the arguments this script passes on say otherwise. An address that
+# listens on everything is reached as localhost.
+addr=:8080
+previous=
+for arg in "$@"; do
+	case $previous in -addr | --addr) addr=$arg ;; esac
+	case $arg in -addr=* | --addr=*) addr=${arg#*=} ;; esac
+	previous=$arg
+done
+health_host=${addr%:*}
+case $health_host in '' | 0.0.0.0 | '[::]') health_host=localhost ;; esac
+health_url="$scheme://$health_host:${addr##*:}/"
 
 # The mark in the corner and in the tab title. Both optional; without them the
 # interface uses its own glyph and calls itself "파일 서버".
@@ -139,6 +162,12 @@ fi
 # roster declares one (lesomnus/darak#59) — and whether that account may sign in
 # is still answered by tdbsam on every attempt (the gate reads it with pdbedit).
 # So `status: disabled` in the roster keeps closing SMB and the web together.
+#
+# The client secret leaves the environment here, issuer or not: helpers are
+# exec'd from the server and inherit its environment. What is kept is a shell
+# variable, which nothing this script starts can see.
+oidc_secret=${DARAK_OIDC_CLIENT_SECRET:-}
+unset DARAK_OIDC_CLIENT_SECRET
 if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 	[[ -n ${DARAK_OIDC_CLIENT_ID:-} ]] || die "DARAK_OIDC_ISSUER is set but DARAK_OIDC_CLIENT_ID is not"
 	[[ -n ${DARAK_OIDC_REDIRECT_URL:-} ]] ||
@@ -167,6 +196,21 @@ if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 		-identity-journal "$STATE_DIR/identity-journal.jsonl"
 	)
 
+	# What darak would refuse about the keys' settings, refused here instead: the
+	# flags below are passed only with DARAK_TOKEN_ROSTER, so without it darak
+	# would never hear of the rest and start with keys that do not work.
+	for name in DARAK_TOKEN_ROSTER_APP DARAK_TOKEN_ROSTER_ACCOUNT DARAK_TOKEN_AUDIENCE; do
+		[[ -z ${!name:-} || -n ${DARAK_TOKEN_ROSTER:-} ]] ||
+			die "$name is set but DARAK_TOKEN_ROSTER is not — say where the identity service is, or remove $name"
+	done
+	[[ -z ${DARAK_TOKEN_AUDIENCE:-} || $DARAK_TOKEN_AUDIENCE != "$DARAK_OIDC_CLIENT_ID" ]] ||
+		die "DARAK_TOKEN_AUDIENCE is the same as DARAK_OIDC_CLIENT_ID — the API needs a name of its own, e.g. https://nas.example.com/api, or an ID token would be taken for an access token"
+	if [[ -n ${DARAK_TOKEN_ROSTER_APP:-} && -z ${DARAK_TOKEN_ROSTER_ACCOUNT:-} ]]; then
+		die "DARAK_TOKEN_ROSTER_APP is set but DARAK_TOKEN_ROSTER_ACCOUNT is not — set both, or neither"
+	elif [[ -z ${DARAK_TOKEN_ROSTER_APP:-} && -n ${DARAK_TOKEN_ROSTER_ACCOUNT:-} ]]; then
+		die "DARAK_TOKEN_ROSTER_ACCOUNT is set but DARAK_TOKEN_ROSTER_APP is not — set both, or neither"
+	fi
+
 	# People's keys, checked at the identity service whose issuer this is. The
 	# key file stays where it is mounted: root reads it, and the helpers, which
 	# run as the users, cannot.
@@ -185,31 +229,63 @@ if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 	fi
 
 	# The secret goes in as a FILE, never as an argument and never as an
-	# environment variable. argv is world-readable through /proc, and helpers are
-	# exec'd from the server and inherit its environment.
-	if [[ -n ${DARAK_OIDC_CLIENT_SECRET:-} ]]; then
-		(
-			umask 077
-			printf '%s' "$DARAK_OIDC_CLIENT_SECRET" >"$STATE_DIR/oidc.secret"
-		)
-		unset DARAK_OIDC_CLIENT_SECRET
+	# environment variable. argv is world-readable through /proc. One given by
+	# value is written below, once there is a state directory to write it in.
+	if [[ -n $oidc_secret ]]; then
 		args+=(-oidc-client-secret-file "$STATE_DIR/oidc.secret")
 	elif [[ -n ${DARAK_OIDC_CLIENT_SECRET_FILE:-} ]]; then
 		[[ -r ${DARAK_OIDC_CLIENT_SECRET_FILE} ]] ||
 			die "cannot read $DARAK_OIDC_CLIENT_SECRET_FILE"
 		args+=(-oidc-client-secret-file "$DARAK_OIDC_CLIENT_SECRET_FILE")
 	fi
+else
+	# Signing in is what links a key's owner to an account, so without an issuer
+	# none of these does anything.
+	for name in DARAK_TOKEN_ROSTER DARAK_TOKEN_ROSTER_KEY_FILE DARAK_TOKEN_ROSTER_TENANT \
+		DARAK_TOKEN_ROSTER_GROUP DARAK_TOKEN_ROSTER_APP DARAK_TOKEN_ROSTER_ACCOUNT DARAK_TOKEN_AUDIENCE; do
+		[[ -z ${!name:-} ]] ||
+			die "$name is set but DARAK_OIDC_ISSUER is not — people's keys need signing in with the company account; set the issuer, or remove $name"
+	done
 fi
+
+# The roster last: a static check with no system access, so a typo in it is a
+# refusal to start like the ones above, not a half-applied set of accounts.
+(cd "$CONFIG_DIR" && usersync validate)
+
+# `mode: audit` means a directory service owns the accounts; usersync refuses to
+# create any. Read the mode rather than assuming this pod still makes accounts.
+config=$(cd "$CONFIG_DIR" && usersync config) ||
+	die "usersync config failed, so whether this pod makes the accounts is not known — see its message above, and check $CONFIG_DIR/usersync.yaml"
+mode=$(sed -n 's/^mode:[[:space:]]*//p' <<<"$config" | tr -d '"' | head -1)
 
 # --- layout -----------------------------------------------------------------
 #
 # The SMB pod's usersync owns the per-user and per-group folders; this pod only
 # ensures the shared ROOTS exist so darak can serve straight away on a cold
 # start, and it sets them to the SAME modes the SMB pod does — so the two agree
-# rather than fight. State is this pod's own.
+# rather than fight. State is this pod's own, and comes after the live layer so
+# that it ends 0700 even where the overlay is kept inside it.
 install -d -m 0755 "$DATA_ROOT" "$DATA_ROOT/teams"
 install -d -m 0711 "$DATA_ROOT/homes"
+if [[ -n ${DARAK_LIVE_OVERLAY:-} ]]; then
+	install -d -m 0755 "$(dirname "$DARAK_LIVE_OVERLAY")"
+fi
+if [[ -n ${DARAK_LIVE_STATUS:-} ]]; then
+	install -d -m 0755 "$DARAK_LIVE_STATUS"
+fi
 install -d -m 0700 "$STATE_DIR"
+
+# Made empty and 0600 first and written second: a umask would only apply to a
+# new file, and one left here with a looser mode would have kept it.
+if [[ -n ${DARAK_OIDC_ISSUER:-} && -n $oidc_secret ]]; then
+	install -m 0600 /dev/null "$STATE_DIR/oidc.secret"
+	printf '%s' "$oidc_secret" >"$STATE_DIR/oidc.secret"
+fi
+unset oidc_secret
+
+# Read by HEALTHCHECK in deploy/prod/Dockerfile, which hands it to `darak
+# healthcheck` as DARAK_HEALTH_URL unless an operator has set that.
+printf '%s\n' "$health_url" >/run/darak-health-url
 
 # --- samba (client only) ----------------------------------------------------
 #
@@ -248,13 +324,6 @@ cd "$CONFIG_DIR"
 source /usr/local/lib/usersync/accounts-cache.sh
 accounts_cache_init
 
-# Static check first, with no system access: a typo in the roster should be a
-# refusal to start, not a half-applied set of accounts.
-usersync validate
-
-# `mode: audit` means a directory service owns the accounts; usersync refuses to
-# create any. Read the mode rather than assuming this pod still makes accounts.
-mode=$(usersync config 2>/dev/null | sed -n 's/^mode:[[:space:]]*//p' | tr -d '"' | head -1)
 case "${mode:-manage}" in
 audit)
 	log "mode: audit — a directory owns the accounts; verifying instead of applying"
@@ -285,7 +354,10 @@ if [[ -n $ADMIN_GROUP ]]; then
 			die "could not create the $ADMIN_GROUP group at gid $ADMIN_GID"
 	fi
 	operators=()
-	for u in ${ADMIN_MEMBERS//,/ }; do
+	# Split by read rather than by an unquoted expansion, which would also expand
+	# a * in a name against the files here. It answers 1 at the end of its input.
+	IFS=$' \t\n' read -r -d '' -a members <<<"${ADMIN_MEMBERS//,/ }" || true
+	for u in "${members[@]}"; do
 		if ! id "$u" >/dev/null 2>&1; then
 			echo "WARNING: $u is in DARAK_ADMIN_MEMBERS but is not an account; skipping" >&2
 			continue
@@ -320,8 +392,10 @@ wbinfo -p >/dev/null 2>&1 || die "winbindd did not become ready; web logins woul
 
 # --- hot-reload (nss-only) --------------------------------------------------
 #
-# Keep /etc/passwd in step with the roster without a restart: sessions live in
-# process memory, so a restart logs everyone out. `usersync watch --nss-only`
+# Keep /etc/passwd in step with the roster without a restart: a restart takes the
+# web down until this script is through again and cuts off a long upload, and
+# with no DARAK_COOKIE_KEY_FILE it also logs everyone out, because the key that
+# signs the sessions is then made anew. `usersync watch --nss-only`
 # re-applies the NSS accounts on every roster change (the SMB pod's own watch
 # reconciles tdbsam and the folders). In `audit` mode usersync must not apply and
 # watch refuses it, so the watcher is only started in manage mode.

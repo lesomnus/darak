@@ -6,10 +6,17 @@
 docker compose -f deploy/local/docker-compose.yaml up --build
 ```
 
-- 웹 <http://localhost:8080> — `alice` / `darak`
-- SMB `//localhost:1445/alice`, `//localhost:1445/team-a`
+- 웹 <http://localhost:8080> — `alice`와 아래의 초기 비밀번호
+- SMB `//localhost:1445/alice`, `//localhost:1445/team-a` — 웹과 같은 이름, 같은 비밀번호
 
-계정은 [`config/roster.yaml`](./config/roster.yaml)에서 나옵니다. 초기 비밀번호는 전부 `darak`이고, 바꾸면 그 비밀번호가 유지됩니다.
+계정은 [`config/roster.yaml`](./config/roster.yaml)에서 나옵니다. 초기 비밀번호는 사용자마다 다르고, 첫 기동에 만들어진 시드에서 파생되어 시작할 때 컨테이너 로그의 배너에 나옵니다. 한 사람 것만 보려면:
+
+```sh
+docker compose -f deploy/local/docker-compose.yaml exec darak \
+  sh -c 'cd /etc/darak && usersync passwd alice'
+```
+
+바꾸면 그 비밀번호가 유지됩니다. 배너와 이 명령은 그 뒤에도 초기 비밀번호를 보여줍니다.
 
 이 스택은 브랜딩도 켜 두었습니다 — `compose.yaml`의 `command:`가 `-brand-name 다락 연구소`와 `-brand-logo /etc/darak/logo.svg`를 넘깁니다. [`config/logo.svg`](./config/logo.svg)를 바꾸고 재시작하면 바뀝니다(**시작할 때 한 번만 읽습니다**). 지우고 플래그를 빼면 기본 글리프로 돌아갑니다. 운영 쪽 설정은 [prod README](../prod/README.md#이름과-로고)에 있습니다.
 
@@ -74,7 +81,7 @@ uid/gid는 예약 대역 안이어야 합니다 — 사용자 `3000`–`9999`, �
 
 ```sh
 docker compose -f deploy/local/docker-compose.yaml exec darak sh -c \
-  "echo hi > /tmp/x && smbclient //127.0.0.1/team-a -U bob%darak -c 'put /tmp/x viasmb.txt'"
+  'cd /etc/darak && echo hi > /tmp/x && smbclient //127.0.0.1/team-a -U "bob%$(usersync passwd bob 2>/dev/null | tail -1)" -c "put /tmp/x viasmb.txt"'
 docker compose -f deploy/local/docker-compose.yaml exec darak \
   stat -c '%n %U:%G %a' /srv/data/teams/team-a/viasmb.txt
 # bob:team-a 660 — 웹으로 올린 것과 동일
@@ -104,7 +111,7 @@ cd web && npm run dev     # :5173, /api 와 /s 를 :8080 으로 프록시
 |---|---|---|
 | 계정 관리 | 대역 스크립트 | **usersync**(무덤돌, 범위 가드, 감사) |
 | TLS | 없음, `-secure-cookies=false` | 필수 — 없으면 기동 거부 |
-| 비밀번호 | compose에 평문 | 시드 파생, 볼륨에 보관 |
+| 비밀번호 | 시드 파생. 시드를 스스로 만들고 로그에 출력 | 시드 파생. 시드는 운영자가 두고 출력하지 않음 |
 | 데이터 | docker 볼륨 | 실제 데이터셋(bind) |
 | SMB | 1445로 매핑 | 호스트 네트워킹, 445 |
 

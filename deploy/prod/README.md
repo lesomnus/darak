@@ -14,15 +14,16 @@ docker compose up -d --build
 
 ## usersync 버전 고정
 
-usersync는 아직 태그된 릴리즈가 없어서 **커밋 해시**로 고정합니다:
+usersync는 아직 태그된 릴리즈가 없어서 **커밋 해시**로 고정합니다. 고정하는 곳은
+[`Dockerfile`](Dockerfile)의 `ARG USERSYNC_PIN` **한 줄뿐**이고, 그 위의 주석에 그
+커밋이 무엇을 담고 있는지 적혀 있습니다. 올릴 때는 그 줄을 고치세요. 릴리즈 태그가 생기면
+태그로 바꾸는 편이 낫습니다 — 해시는 브랜치가 움직여도 유효하지만, 무엇이 들어있는지는
+말해주지 않습니다.
 
-```
-USERSYNC_VERSION=b6597409d5b9afee7dc92ab2f45bf4145c4a62d1
-```
-
-`lesomnus/usersync`의 `main` HEAD입니다. 올릴 때는 그 저장소에서 `git rev-parse HEAD`를
-읽어 `.env`에 넣으세요. 릴리즈 태그가 생기면 태그로 바꾸는 편이 낫습니다 — 해시는
-브랜치가 움직여도 유효하지만, 무엇이 들어있는지는 말해주지 않습니다.
+다른 버전을 한 번 시험해 볼 때만 `.env`나 셸에 `USERSYNC_VERSION`(커밋 해시나 태그)을 주고
+`docker compose build`를 합니다. 없거나 비어 있으면 Dockerfile의 고정 버전입니다. 이 값을
+남겨 두면 CI가 시험한 것과 다른 usersync가 이미지에 들어가고, Dockerfile의 고정을 올려도
+따라가지 않습니다.
 
 ---
 
@@ -32,7 +33,7 @@ USERSYNC_VERSION=b6597409d5b9afee7dc92ab2f45bf4145c4a62d1
 |---|---|
 | `DARAK_DATA` → `/srv/data` | 파일. 실제 데이터셋(bind), docker 볼륨이 아닙니다 |
 | `samba` 볼륨 → `/var/lib/samba` | tdbsam. **비밀번호는 roster에서 재생성할 수 없습니다** |
-| `state` 볼륨 → `/var/lib/darak` | 공유 링크 토큰, SSO 매핑·요청 큐·변경 이력 |
+| `state` 볼륨 → `/var/lib/darak` | 공유 링크 토큰, 활동 기록, 닫힌 세션 기록, SSO 로그인 기록과 이력 |
 | `DARAK_CONFIG` → `/etc/darak` (ro) | roster.yaml, usersync.yaml — **입력**이지 상태가 아닙니다 |
 | **`/etc/passwd`** | **유지되지 않습니다.** 부팅마다 roster에서 재구성됩니다 |
 
@@ -117,7 +118,17 @@ SSO 설정은 웹에서 바꿀 수 없고, 그럴 라우트도 없습니다. 관
 
 ### 시크릿
 
-`DARAK_OIDC_CLIENT_SECRET_FILE`로 경로를 주거나, 값만 있다면 `DARAK_OIDC_CLIENT_SECRET`에 넣으면 entrypoint가 상태 디렉터리에 0600으로 쓰고 변수를 지웁니다.
+`DARAK_OIDC_CLIENT_SECRET_FILE`로 경로를 주거나, 값만 있다면 `DARAK_OIDC_CLIENT_SECRET`에 넣으면 entrypoint가 상태 디렉터리에 0600으로 쓰고 변수를 지웁니다. 값으로 주면 컨테이너 설정에는 남으므로 `docker inspect`를 할 수 있는 사람은 읽습니다.
+
+경로는 **컨테이너 안의 경로**이고, 이 compose 파일은 `/run/secrets`에 아무것도 마운트하지 않습니다. `DARAK_OIDC_CLIENT_SECRET_FILE`, `DARAK_TOKEN_ROSTER_KEY_FILE`, `DARAK_COOKIE_KEY_FILE`을 쓰려면 그 파일을 직접 마운트해야 합니다. `docker-compose.yaml` 옆에 `docker-compose.override.yaml`을 두면 compose가 함께 읽습니다. 쓰는 것만 적으세요 — 호스트에 없는 경로를 적으면 docker가 그 이름의 빈 디렉터리를 만듭니다.
+
+```yaml
+services:
+  darak:
+    volumes:
+      - ./secrets/oidc_client_secret:/run/secrets/oidc_client_secret:ro
+      - ./secrets/roster-key:/run/secrets/roster-key:ro
+```
 
 **명령줄 인자로는 절대 들어가지 않고, 환경변수로 남지도 않습니다.** argv는 `/proc`으로 누구나 읽고, 헬퍼 프로세스는 서버에서 exec되어 환경을 물려받으므로 — 환경에 남겨두면 이 서버가 권한으로 갈라놓으려는 바로 그 사용자들이 자기 헬퍼의 `/proc/self/environ`으로 읽을 수 있습니다.
 
@@ -136,11 +147,11 @@ SSO 설정은 웹에서 바꿀 수 없고, 그럴 라우트도 없습니다. 관
 
 ### 개인 키 — 비밀번호 없이 스크립트에서
 
-사람이 신원 서비스([lesomnus/roster](https://github.com/lesomnus/roster))에서 만든 키로 파일 API를 쓸 수 있게 합니다. darak은 키를 만들지도 보관하지도 않습니다. SSO 발급자가 그 서비스의 것이어야 합니다 — 로그인이 키의 주인을 계정에 연결합니다.
+사람이 신원 서비스([lesomnus/roster](https://github.com/lesomnus/roster))에서 만든 키로 파일 API를 쓸 수 있게 합니다. darak은 키를 만들지도 보관하지도 않습니다. SSO 발급자가 그 서비스의 것이어야 합니다 — 로그인이 키의 주인을 계정에 연결합니다. 그래서 `DARAK_OIDC_ISSUER` 없이 `DARAK_TOKEN_*`를 주면 기동을 거부합니다.
 
 ```
 DARAK_TOKEN_ROSTER=http://roster:8081                 # server.http. allow_web 이 켜져 있어야 합니다
-DARAK_TOKEN_ROSTER_KEY_FILE=/run/secrets/roster-key   # 이 서버가 거기서 쓰는 키
+DARAK_TOKEN_ROSTER_KEY_FILE=/run/secrets/roster-key   # 이 서버가 거기서 쓰는 키. 마운트는 위의 "시크릿"
 DARAK_TOKEN_ROSTER_TENANT=acme
 DARAK_TOKEN_ROSTER_GROUP=nas-people                   # 로그인한 사람을 넣을 그룹
 DARAK_TOKEN_ROSTER_APP=nas                            # 그쪽에서 이 서버의 이름
@@ -257,7 +268,13 @@ grep userns-remap /etc/docker/daemon.json    # 없어야 정상
 docker compose exec darak cat /proc/self/uid_map   # "0 0 4294967295"
 ```
 
-**TLS가 필요합니다.** 세션 쿠키가 `Secure`라서 평문 HTTP에서는 브라우저가 되돌려 보내지 않습니다 — 로그인이 성공한 것처럼 보이고 아무 일도 일어나지 않습니다. `DARAK_TLS_CERT`/`DARAK_TLS_KEY`를 주거나, 앞단이 종단한다면 `DARAK_BEHIND_PROXY=1`을 명시하세요. 둘 다 없으면 기동을 거부합니다.
+**TLS가 필요합니다.** 세션 쿠키가 `Secure`라서 평문 HTTP에서는 브라우저가 되돌려 보내지 않습니다 — 로그인이 성공한 것처럼 보이고 아무 일도 일어나지 않습니다. `DARAK_TLS_CERT`/`DARAK_TLS_KEY`를 주거나, 앞단이 종단한다면 `DARAK_BEHIND_PROXY=1`을 명시하세요. 둘 다 없으면 기동을 거부합니다. `DARAK_BEHIND_PROXY=1`이 먼저입니다 — 이 값이 있으면 평문 HTTP로 뜨고 인증서와 키는 보지 않으므로, 두 경로는 그대로 두어도 됩니다.
+
+**헬스체크 주소는 정하지 않아도 됩니다.** 컨테이너의 헬스체크(`Dockerfile`의 `HEALTHCHECK`)가 다음 순서로 주소를 고릅니다.
+
+1. `DARAK_HEALTH_URL` — 비어 있으면 없는 것으로 봅니다
+2. `/run/darak-health-url` — entrypoint가 HTTP인지 HTTPS인지 정한 뒤 적어 둔 주소
+3. `http://localhost:8080/`
 
 **시드 파일은 호스트에서 `0600`으로 두세요.** 읽기 전용으로 마운트되므로 컨테이너가 고칠 수 없고, usersync가 기동할 때마다 경고합니다.
 
@@ -301,7 +318,7 @@ server {
 }
 ```
 
-그리고 `DARAK_BEHIND_PROXY=1`을 주세요. 세션 쿠키는 프록시 뒤에서도 `Secure`로 남습니다 — 브라우저와 프록시 사이가 HTTPS이므로 그게 맞습니다.
+그리고 `.env`에 `DARAK_BEHIND_PROXY=1`을 주세요. TLS 설정은 지우지 않아도 됩니다. 세션 쿠키는 프록시 뒤에서도 `Secure`로 남습니다 — 브라우저와 프록시 사이가 HTTPS이므로 그게 맞습니다.
 
 **서브패스에는 마운트할 수 없습니다.** `https://example.com/darak/` 같은 배치는 지금 동작하지 않습니다: 인터페이스가 `/api/…`를 절대 경로로 부르고, 번들도 `/assets/…`를 절대 경로로 참조합니다. 하위 도메인이나 전용 호스트를 쓰세요. 서브패스가 필요해지면 Vite의 `base`와 `api.ts`의 URL 조립을 함께 고쳐야 하는 일이지, 프록시 설정으로 해결되지 않습니다.
 
