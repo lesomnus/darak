@@ -481,6 +481,9 @@ func realMain() error {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
+		// From here a signal does what it does by itself. A long upload can hold
+		// Shutdown for all of its time, and whoever asks again means now.
+		stop()
 		slog.Info("shutting down")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
