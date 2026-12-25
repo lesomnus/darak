@@ -15,7 +15,90 @@ import (
 // stays there. No string inspection happens first: `..`, an absolute path and a
 // symlink pointing outside are all rejected by RESOLVE_BENEATH, and any check
 // written here would only be a second, weaker copy of that.
+//
+// Unless it is O_PATH, which opens nothing, the result is a regular file or a
+// directory; anything else is EOPNOTSUPP. The protocol cannot make a FIFO, a
+// socket or a device, but a shell can, and opening a FIFO waits for its other
+// end, possibly forever: the server gives up on the request, while the goroutine
+// stays here and keeps the helper from ever exiting. So the open itself must not
+// wait, and only what comes back can say what was opened. Looking first and
+// opening after would leave a moment to swap the name.
 func (h *Helper) resolve(rel string, flags uint64, mode uint64) (int, error) {
+	if flags&unix.O_PATH != 0 {
+		return h.openBeneath(rel, flags, mode)
+	}
+	fd, err := h.openBeneath(rel, flags|unix.O_NONBLOCK, mode)
+	switch err {
+	case nil:
+	case unix.EAGAIN:
+		return h.openLeased(rel, flags)
+	case unix.ENXIO:
+		// A socket, a FIFO opened for writing that nobody reads, or a device with
+		// nothing behind it: the kernel saying what the check below would have.
+		return -1, unix.EOPNOTSUPP
+	default:
+		return -1, err
+	}
+	if err := keepPlain(fd); err != nil {
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+// keepPlain accepts a descriptor of a regular file or a directory and undoes the
+// O_NONBLOCK it was opened with. That flag was only for the open; whoever gets
+// the descriptor asked for an ordinary one.
+func keepPlain(fd int) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if t := st.Mode & unix.S_IFMT; t != unix.S_IFREG && t != unix.S_IFDIR {
+		return unix.EOPNOTSUPP
+	}
+	// F_SETFL replaces the whole set, so the others (O_APPEND) are read first.
+	fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	if err != nil {
+		return err
+	}
+	_, err = unix.FcntlInt(uintptr(fd), unix.F_SETFL, fl&^unix.O_NONBLOCK)
+	return err
+}
+
+// openLeased opens a file whose non-blocking open answered EAGAIN.
+//
+// That is a regular file another process holds a lease on: Samba and the
+// kernel's NFS server take them, and both may serve this tree. An ordinary open
+// waits while the holder gives the lease up, for no longer than the kernel
+// allows it (fs.lease-break-time), and that wait is wanted here. It is safe only
+// on an inode already known to be a regular file, so the inode is pinned first
+// and opened through its descriptor, not by a name that may be a FIFO by now.
+func (h *Helper) openLeased(rel string, flags uint64) (int, error) {
+	// EAGAIN is also openat2 losing a race with a rename while resolving "..".
+	// Wherever this turns out not to be about a lease, that stays the answer.
+	if flags&unix.O_EXCL != 0 {
+		return -1, unix.EAGAIN
+	}
+	pin, err := h.openBeneath(rel, unix.O_PATH|flags&unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return -1, unix.EAGAIN
+	}
+	defer unix.Close(pin)
+	var st unix.Stat_t
+	if err := unix.Fstat(pin, &st); err != nil {
+		return -1, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return -1, unix.EAGAIN
+	}
+	// The entry in /proc is itself a link, so O_NOFOLLOW has done its part above.
+	how := int(flags&^(unix.O_CREAT|unix.O_NOFOLLOW)) | unix.O_CLOEXEC
+	return unix.Open(procFD(pin), how, 0)
+}
+
+// openBeneath is the one place a path from a request reaches the kernel.
+func (h *Helper) openBeneath(rel string, flags uint64, mode uint64) (int, error) {
 	if rel == "" {
 		rel = "."
 	}
@@ -79,8 +162,11 @@ func (h *Helper) resolveParent(rel string) (dirfd int, base string, err error) {
 // the call: it would work on one host and not on the next, whereas every place
 // this runs has /proc.
 func chmodFD(fd int, mode uint32) error {
-	return unix.Fchmodat(unix.AT_FDCWD, "/proc/self/fd/"+strconv.Itoa(fd), mode, 0)
+	return unix.Fchmodat(unix.AT_FDCWD, procFD(fd), mode, 0)
 }
+
+// procFD is the path that leads back to the inode behind a descriptor.
+func procFD(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
 
 // chmodNewDir sets the mode of a directory just made as base in dirfd.
 //

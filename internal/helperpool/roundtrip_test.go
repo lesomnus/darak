@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lesomnus/darak/internal/helper"
 	"github.com/lesomnus/darak/internal/wire"
@@ -61,6 +62,19 @@ func newPair(t *testing.T, root string) *Client {
 func do(t *testing.T, c *Client, req *wire.Request) (*wire.Response, *os.File) {
 	t.Helper()
 	resp, f, err := c.Do(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Do(%s %q): %v", req.Op, req.Path, err)
+	}
+	return resp, f
+}
+
+// doSoon is do for a request that must not block: the helper's goroutine would
+// stay behind for good, so the test fails rather than waiting on it.
+func doSoon(t *testing.T, c *Client, req *wire.Request) (*wire.Response, *os.File) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, f, err := c.Do(ctx, req)
 	if err != nil {
 		t.Fatalf("Do(%s %q): %v", req.Op, req.Path, err)
 	}
@@ -319,6 +333,145 @@ func TestChmodRefusesWhatIsNotAName(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Opening a FIFO waits for the other end, which may never come, and no operation
+// here has a use for one. Neither has it for a socket or a device. The answer
+// has to be a refusal, promptly, whichever way the file is opened.
+func TestSpecialFilesAreRefusedWithoutBlocking(t *testing.T) {
+	root := t.TempDir()
+	fifo := filepath.Join(root, "fifo")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", filepath.Join(root, "sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	c := newPair(t, root)
+	// Cleanups run last first. Without this a regression would fail the test and
+	// then hang it, waiting for a helper that is still stuck in the open: holding
+	// both ends lets go of it.
+	t.Cleanup(func() {
+		if fd, err := unix.Open(fifo, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
+			time.Sleep(50 * time.Millisecond)
+			unix.Close(fd)
+		}
+	})
+
+	for _, tt := range []struct {
+		name string
+		req  *wire.Request
+	}{
+		{"open for reading", &wire.Request{Op: wire.OpOpen, Path: "fifo", Flags: unix.O_RDONLY}},
+		{"open for writing", &wire.Request{Op: wire.OpOpen, Path: "fifo", Flags: unix.O_WRONLY}},
+		{"get xattr", &wire.Request{Op: wire.OpGetXattr, Path: "fifo", Name: "user.x"}},
+		{"set xattr", &wire.Request{Op: wire.OpSetXattr, Path: "fifo", Name: "user.x", Value: []byte("v")}},
+		{"open a socket", &wire.Request{Op: wire.OpOpen, Path: "sock", Flags: unix.O_RDONLY}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, f := doSoon(t, c, tt.req)
+			if f != nil {
+				f.Close()
+				t.Error("a descriptor was handed out")
+			}
+			if resp.Errno != uint32(unix.EOPNOTSUPP) {
+				t.Errorf("errno = %v, want EOPNOTSUPP", unix.Errno(resp.Errno))
+			}
+		})
+	}
+}
+
+// How the helper opens a file is its own business. What the server is handed has
+// to be the plain blocking descriptor it asked for, with its other flags intact.
+func TestOpenedDescriptorsAreBlocking(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "file"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := newPair(t, root)
+
+	for _, tt := range []struct {
+		path  string
+		flags uint32
+	}{
+		{"file", unix.O_RDONLY},
+		{"file", unix.O_WRONLY | unix.O_APPEND},
+		{"dir", unix.O_RDONLY | unix.O_DIRECTORY},
+		{"new", unix.O_CREAT | unix.O_EXCL | unix.O_WRONLY},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			req := &wire.Request{Op: wire.OpOpen, Path: tt.path, Flags: tt.flags}
+			if tt.flags&unix.O_CREAT != 0 {
+				req.Mode = 0o600 // openat2 refuses a mode that would go unused
+			}
+			resp, f := doSoon(t, c, req)
+			mustOK(t, resp, "open")
+			defer f.Close()
+
+			// Through SyscallConn: Fd would itself put the descriptor in blocking
+			// mode, and hide what is being asked.
+			rc, err := f.SyscallConn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got int
+			var gerr error
+			if err := rc.Control(func(fd uintptr) { got, gerr = unix.FcntlInt(fd, unix.F_GETFL, 0) }); err != nil {
+				t.Fatal(err)
+			}
+			if gerr != nil {
+				t.Fatal(gerr)
+			}
+			if got&unix.O_NONBLOCK != 0 {
+				t.Error("the descriptor is non-blocking")
+			}
+			if want := int(tt.flags & unix.O_APPEND); got&unix.O_APPEND != want {
+				t.Errorf("O_APPEND = %#x, want %#x", got&unix.O_APPEND, want)
+			}
+		})
+	}
+}
+
+// Samba and the kernel's NFS server share this tree and may hold a lease on a
+// file. An ordinary open waits while the holder gives it up; a non-blocking one
+// fails with EAGAIN, which must not become the answer to a request that only had
+// to wait a moment.
+func TestOpenWaitsForALeaseToBeGivenUp(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "file")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := newPair(t, root)
+
+	holder, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(holder)
+	if _, err := unix.FcntlInt(uintptr(holder), unix.F_SETLEASE, unix.F_RDLCK); err != nil {
+		t.Skipf("no leases on this filesystem: %v", err)
+	}
+	go func() {
+		// The lease reads as F_UNLCK once somebody's open has asked for it back.
+		for i := 0; i < 1000; i++ {
+			if l, err := unix.FcntlInt(uintptr(holder), unix.F_GETLEASE, 0); err != nil || l == unix.F_UNLCK {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(20 * time.Millisecond)
+		_, _ = unix.FcntlInt(uintptr(holder), unix.F_SETLEASE, unix.F_UNLCK)
+	}()
+
+	resp, f := doSoon(t, c, &wire.Request{Op: wire.OpOpen, Path: "file", Flags: unix.O_WRONLY})
+	mustOK(t, resp, "open a leased file")
+	f.Close()
 }
 
 // The write protocol from the design doc: temp file, then link the old inode

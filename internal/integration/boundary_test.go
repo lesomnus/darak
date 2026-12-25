@@ -3,9 +3,11 @@
 package integration
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/lesomnus/darak/internal/wire"
 	"golang.org/x/sys/unix"
@@ -69,5 +71,56 @@ func TestChmodDoesNotLeaveTheRootThroughALink(t *testing.T) {
 	}
 	if fi.Mode() != 0o640 {
 		t.Errorf("mode = %v, want 0640", fi.Mode())
+	}
+}
+
+// Someone with a shell can leave a FIFO in a team folder. Opening it must not
+// keep a teammate's helper: the request is refused at once, and the helper still
+// exits when it is told to rather than being held by the open.
+func TestAFIFODoesNotHoldTheHelper(t *testing.T) {
+	setupWorld(t)
+
+	fifo := filepath.Join(dataRoot, "teams", "team-a", "pipe")
+	if err := unix.Mkfifo(fifo, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(fifo) })
+	if err := os.Chown(fifo, bobUID, teamGID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fifo, 0o660); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := spawn(t, aliceUID, aliceGID, []uint32{aliceGID, teamGID})
+	for _, req := range []*wire.Request{
+		{Op: wire.OpOpen, Path: "teams/team-a/pipe", Flags: unix.O_RDONLY},
+		{Op: wire.OpGetXattr, Path: "teams/team-a/pipe", Name: "system.posix_acl_access"},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		resp, f, err := alice.Do(ctx, req)
+		cancel()
+		if f != nil {
+			f.Close()
+		}
+		if err != nil {
+			t.Errorf("%s: %v", req.Op, err)
+			continue
+		}
+		if resp.Errno != uint32(unix.EOPNOTSUPP) {
+			t.Errorf("%s: errno = %v, want EOPNOTSUPP", req.Op, unix.Errno(resp.Errno))
+		}
+	}
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- alice.Stop() }()
+	select {
+	case err := <-stopped:
+		// An error here is the helper having been killed for not exiting.
+		if err != nil {
+			t.Errorf("stop: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Error("the helper did not stop")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -43,13 +44,26 @@ type Helper struct {
 // a membership change has left it stale.
 func (h *Helper) Creds() Creds { return h.creds }
 
-// Stop closes the connection and waits for the process to exit.
+// stopTimeout is how long a helper gets to exit on its own.
+//
+// One that was only idle is gone in milliseconds, and one that is retired has no
+// request left that anybody waits for. So this is long enough that a loaded host
+// does not get a healthy helper killed, and short enough that stuck ones do not
+// pile up.
+const stopTimeout = 5 * time.Second
+
+// Stop closes the connection and waits for the process to exit, killing it if it
+// has not after stopTimeout.
 func (h *Helper) Stop() error {
 	// Closing the socket ends Serve, so the child exits on its own.
 	err := h.Client.Close()
 	if h.cmd == nil {
 		return err
 	}
+	// One stuck in the kernel, on a dead network filesystem say, never sees the
+	// socket close, and Wait would hold this goroutine as long as it lives.
+	kill := time.AfterFunc(stopTimeout, func() { _ = h.cmd.Process.Kill() })
+	defer kill.Stop()
 	if werr := h.cmd.Wait(); werr != nil && err == nil {
 		err = werr
 	}
