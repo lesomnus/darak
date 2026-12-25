@@ -187,6 +187,27 @@ func TestSearchLeavesOutOnlyADomainsOwnTrash(t *testing.T) {
 	}
 }
 
+// A reader's view is a team's folder at another path, and that path is in no
+// domain, so nothing says which .trash in it is the team's. The deleted files of
+// a team must not turn up there for want of knowing.
+func TestSearchLeavesOutTheTrashSeenThroughAView(t *testing.T) {
+	h := newHarness(t, fakeAuth{ok: true})
+	c := h.login("alice")
+	view := filepath.Join(h.root, "views/ops/design")
+	mustWrite(t, filepath.Join(view, "x/report.txt"))
+	mustWrite(t, filepath.Join(view, ".trash/report.txt"))
+	for from, want := range map[string]string{
+		"views/ops/design": "x/report.txt",
+		"views/ops":        "design/x/report.txt",
+		"views":            "ops/design/x/report.txt",
+	} {
+		hits, _ := searchLines(t, h, c, "/api/search/"+from+"?q=report")
+		if len(hits) != 1 || hits[0].Path != want {
+			t.Errorf("from %s: found %v, want only %s", from, hits, want)
+		}
+	}
+}
+
 // One or two characters match most of a tree as a subsequence. Requiring them
 // to be adjacent is a rule someone can predict; a score cutoff is not, because
 // the numbers are not comparable between queries of different lengths.

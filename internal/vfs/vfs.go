@@ -187,11 +187,22 @@ func (f *FS) Domain(ctx context.Context, p string) (string, error) {
 // SMB or by copying a tree in, and going by the name alone made a delete inside
 // one of those final without saying so and hid what was in it from a search.
 //
+// Outside every domain the name is all there is to go by. That is a reader's view
+// (views/<reader>/<team>, internal/admin/views.go), which is a team's folder at
+// another path: where views are is for the roster to say, so nothing here can tell
+// which .trash in one is the team's, and a team's deleted files turning up is worse
+// than a folder of that name being passed over. Nothing is deleted there, so it is
+// only ever a search that this answers.
+//
 // p is cleaned for the comparison only: the helper is still sent a path as it
 // came.
 func (f *FS) isTrash(ctx context.Context, p string) bool {
+	p = path.Clean(p)
 	domain, err := f.domainRoot(ctx, p)
-	return err == nil && path.Clean(p) == path.Join(domain, TrashDir)
+	if err != nil {
+		return path.Base(p) == TrashDir
+	}
+	return p == path.Join(domain, TrashDir)
 }
 
 // guardShares refuses to move or delete p when it is a share root or holds one.
