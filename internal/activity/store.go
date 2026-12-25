@@ -267,6 +267,7 @@ type follower struct {
 	path   string
 	line   func(string)
 	f      *os.File
+	opened bool // whether there has been a file before
 	reader *bufio.Reader
 	size   int64  // how much of f has been read
 	part   string // the beginning of a line whose end has not been written yet
@@ -279,38 +280,81 @@ func (l *follower) close() {
 	}
 }
 
+// open opens what is under the log's name now: at its end the first time, for
+// Tail's reason, and at its start every time after. By then it is a file that
+// took the place of one we were following, and everything in it is new.
 func (l *follower) open() bool {
-	fi, err := os.Stat(l.path)
-	if err != nil {
-		return false
-	}
 	f, err := os.Open(l.path)
 	if err != nil {
 		return false
 	}
-	// Skip what is already there.
-	if _, err := f.Seek(fi.Size(), io.SeekStart); err != nil {
-		f.Close()
-		return false
+	size := int64(0)
+	if !l.opened {
+		if size, err = f.Seek(0, io.SeekEnd); err != nil {
+			f.Close()
+			return false
+		}
 	}
-	l.f, l.size, l.reader, l.part = f, fi.Size(), bufio.NewReader(f), ""
+	l.f, l.size, l.reader, l.opened = f, size, bufio.NewReader(f), true
 	return true
 }
 
 // poll is one tick: every line that is there now and was not at the last.
+//
+// Samba rotates this log itself (`max log size`) by renaming it and beginning
+// another. Whether that happened is asked of which file is under the name, not
+// of its size: a new file can be past the old offset before the next tick, and
+// the old one would then be followed for ever.
 func (l *follower) poll() {
 	if l.f == nil && !l.open() {
 		return
 	}
-	// Rotation: the file shrank or was replaced, so what we hold is the old
-	// one. Reopen from the start of the new file — unlike the first open,
-	// here everything in it is genuinely new.
-	if fi, err := os.Stat(l.path); err != nil || fi.Size() < l.size {
-		l.close()
+	// Asked before the old file is read, so that everything written to it before
+	// it was replaced is there to be read below.
+	replaced := l.replaced()
+
+	// The same file cut short where it is. Its size is all there is to tell by,
+	// so one that has grown past where we were by now is not noticed.
+	if fi, err := l.f.Stat(); err == nil && fi.Size() < l.size {
+		if _, err := l.f.Seek(0, io.SeekStart); err != nil {
+			return
+		}
+		l.finish()
+		l.reader.Reset(l.f)
 		l.size = 0
-		return
 	}
 	l.read()
+
+	if !replaced {
+		return
+	}
+	l.finish()
+	l.close()
+	if l.open() {
+		l.read()
+	}
+}
+
+// replaced is whether another file is under the log's name. When there is none
+// the answer is no: that is the moment between the rename and the new file, and
+// what we hold is still the only log there is.
+func (l *follower) replaced() bool {
+	now, err := os.Stat(l.path)
+	if err != nil {
+		return false
+	}
+	held, err := l.f.Stat()
+	return err == nil && !os.SameFile(held, now)
+}
+
+// finish is for the end of a file nothing will be added to. A line without its
+// newline there will not be completed, so it is taken as it is: an event if it
+// reads as one, and otherwise dropped where it is looked at.
+func (l *follower) finish() {
+	if l.part != "" {
+		l.line(l.part)
+	}
+	l.part = ""
 }
 
 // read hands on every whole line up to the end of the file.
