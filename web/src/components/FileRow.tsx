@@ -2,7 +2,7 @@ import * as Menu from '@radix-ui/react-dropdown-menu'
 import { useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import type { Entry, ShareMark } from '../types'
 import type { Folded, Match } from '../lib/fuzzy'
-import { formatDate, formatShareUntil, formatSize, iconFor, TRASH_DIR } from '../lib/format'
+import { formatDate, formatShareUntil, formatSize, hasRowMenu, iconFor } from '../lib/format'
 import { Icon } from './Icon'
 
 /**
@@ -23,6 +23,7 @@ const DRAG_TYPE = 'application/x-darak-path'
 export function FileRow({
   row,
   path,
+  domain,
   variant = 'row',
   columns = { size: true, date: true },
   inTrash,
@@ -38,6 +39,9 @@ export function FileRow({
   row: Row
   /** This entry's full path from the served root. */
   path: string
+  /** The domain the listing reported, which says whether this row is the trash.
+   *  Null when it reported none. */
+  domain: string | null
   /** 'row' in the list, 'card' in the grid. Only the list carries the [data-row]
    *  the virtualiser measures; a card sits inside a grid-row that carries it. */
   variant?: 'row' | 'card'
@@ -83,13 +87,8 @@ export function FileRow({
     }
   }
 
-  const isTrashFolder = entry.name === TRASH_DIR
-  const kind = iconFor(entry)
-  // A directory has nothing to download or share, and the trash folder is the
-  // one thing that cannot be thrown away or kept as a shortcut -- together that
-  // leaves the menu with no items, and a button that opens an empty box is
-  // worse than no button.
-  const hasMenu = !(entry.dir && isTrashFolder)
+  const kind = iconFor(entry, path, domain)
+  const hasMenu = hasRowMenu(entry, path, domain)
 
   return (
     // In the list, data-row is what the virtualiser measures. In the grid the

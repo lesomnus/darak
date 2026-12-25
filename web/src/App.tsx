@@ -28,6 +28,10 @@ export function App() {
   // Lives here rather than in Browser because the box that fills it is in the
   // header, which Browser is not inside of.
   const [query, setQuery] = useState('')
+  // What Browser was last told about a folder's domain, here for the same
+  // reason: the breadcrumbs are in the header too. Kept with the path it is
+  // about, so that it says nothing of the next folder while that one loads.
+  const [listed, setListed] = useState<{ path: string; domain: string | null } | null>(null)
   // Controlled, so the start page's hint can OPEN the menu rather than only
   // point at it. On an empty first screen, being told where a control is and
   // being taken to it are different amounts of help.
@@ -182,6 +186,7 @@ export function App() {
       <TopBar
         brand={brand}
         path={path}
+        domain={listed?.path === path ? listed.domain : null}
         user={user}
         query={query}
         onQuery={setQuery}
@@ -222,6 +227,7 @@ export function App() {
             onToggleFavourite={places.toggleFavourite}
             onNavigate={navigate}
             onError={report}
+            onListed={setListed}
             // No sessionless sharing: the share routes need a signed-in user.
             onShare={undefined}
           />
@@ -255,6 +261,7 @@ export function App() {
           onToggleFavourite={places.toggleFavourite}
           onNavigate={navigate}
           onError={report}
+          onListed={setListed}
           onShare={setSharePath}
           onOpenWorkspace={setWorkspaceRoot}
         />

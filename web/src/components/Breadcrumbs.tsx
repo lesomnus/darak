@@ -24,10 +24,13 @@ function target(parts: string[], index: number, user: string): string {
 
 export function Breadcrumbs({
   path,
+  domain,
   user,
   onNavigate,
 }: {
   path: string
+  /** The domain the listing of `path` reported; null until there is one. */
+  domain: string | null
   user: string
   onNavigate: (path: string) => void
 }) {
@@ -46,7 +49,7 @@ export function Breadcrumbs({
         처음
       </button>
       {parts.map((part, i) => {
-        const text = label(part, i, parts, user)
+        const text = label(part, i, parts, user, domain)
         if (text === null) return null
         const to = target(parts, i, user)
         // The `homes` crumb resolves to your own home, so when you are already

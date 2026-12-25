@@ -16,12 +16,15 @@ import { Marked } from './FileRow'
 export function DeepResults({
   search,
   path,
+  domain,
   query,
   onNavigate,
 }: {
   search: DeepSearch
   /** The directory that was searched; hit paths are relative to it. */
   path: string
+  /** The domain that directory's listing reported, or null. */
+  domain: string | null
   query: string
   onNavigate: (path: string) => void
 }) {
@@ -49,7 +52,7 @@ export function DeepResults({
       {error && <p className="error small deep-note">{error}</p>}
 
       {hits.map((hit) => (
-        <DeepRow key={hit.path} hit={hit} path={path} onNavigate={onNavigate} />
+        <DeepRow key={hit.path} hit={hit} path={path} domain={domain} onNavigate={onNavigate} />
       ))}
 
       {/* Not a footnote. A list cut short by a budget looks exactly like a
@@ -69,14 +72,16 @@ export function DeepResults({
 function DeepRow({
   hit,
   path,
+  domain,
   onNavigate,
 }: {
   hit: SearchHit
   path: string
+  domain: string | null
   onNavigate: (path: string) => void
 }) {
-  const kind = iconFor(hit)
   const full = path + '/' + hit.path
+  const kind = iconFor(hit, full, domain)
   // Where it is, which is the whole reason this row is not in the list above.
   //
   // Cut from the PATH, not by trimming the name off the end of it. `path` is
