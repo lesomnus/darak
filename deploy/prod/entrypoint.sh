@@ -396,18 +396,23 @@ stopping=     # set once darak has been told to stop
 # which darak no longer catches, ends it where it is. Before there is a darak,
 # and after, there is nothing to wait for.
 #
-# SIGTERM whichever it was. darak takes the two for the same, but bash starts
-# what it puts in the background with SIGINT ignored, and the second of two would
-# be ignored again.
+# SIGTERM for SIGINT too. darak takes the two for the same, but bash starts what
+# it puts in the background with SIGINT ignored, and the second of two would be
+# ignored again.
 #
-# shellcheck disable=SC2317 # reached by the trap below, which shellcheck does not follow
-on_signal() {
+# SIGQUIT is itself. It is how a Go program that is stuck is asked where: darak
+# writes what every goroutine is at to the log and ends with status 2, and the
+# container with it. SIGHUP is not passed on, since darak has no use for one.
+#
+# shellcheck disable=SC2317 # reached by the traps below, which shellcheck does not follow
+on_signal() { # what darak is to be sent
 	[[ -z $darak_status ]] || exit "$darak_status"
 	[[ -n $darak_pid ]] || exit 143
 	stopping=1
-	kill -s TERM "$darak_pid" 2>/dev/null || true
+	kill -s "$1" "$darak_pid" 2>/dev/null || true
 }
-trap on_signal TERM INT
+trap 'on_signal TERM' TERM INT
+trap 'on_signal QUIT' QUIT
 
 # Wait for any one of these pids to end: which it was in `ended`, and how in
 # `status`. `wait` is what this has to be blocked in, since bash runs a trap
