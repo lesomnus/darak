@@ -112,6 +112,12 @@ type Config struct {
 	// deployment say which it is.
 	SecureCookies bool
 
+	// HSTS is how long a browser is told to reach this host over HTTPS and nothing
+	// else. Zero, the default, tells it nothing; see secured for why that is not
+	// decided here. It is sent only where the server is reached over HTTPS, which
+	// is where it ends TLS itself or SecureCookies says something in front does.
+	HSTS time.Duration
+
 	// TrustedOrigins are origins, as a browser writes them (scheme://host[:port]),
 	// whose pages may have a signed-in browser change things here besides this
 	// server's own. Empty is right unless a proxy rewrites Host; see sameOrigin.
@@ -173,6 +179,10 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.Keyring != nil && cfg.Tokens == nil {
 		return nil, errors.New("server: Keyring needs Tokens, which says whose a key is")
+	}
+	// Under a second it would be sent as none, which tells a browser to forget.
+	if cfg.HSTS != 0 && cfg.HSTS < time.Second {
+		return nil, fmt.Errorf("server: HSTS of %v: want at least a second, or 0 for none", cfg.HSTS)
 	}
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = 12 * time.Hour
@@ -323,7 +333,7 @@ func (s *Server) Handler() http.Handler {
 	// request but for its body.
 	//
 	// punctual is outside them, so that it has the connection's own writer.
-	return secured(punctual(s.sameOrigin(Compress(mux))))
+	return s.secured(punctual(s.sameOrigin(Compress(mux))))
 }
 
 // secured puts the security headers on every response, whoever writes it: a
@@ -340,20 +350,31 @@ func (s *Server) Handler() http.Handler {
 //     server's either — it fetches a file's bytes and draws them from a blob: or
 //     srcdoc document — so no preview depends on being let through.
 //
-// Strict-Transport-Security is not among them: on an internal host it turns an
-// expired certificate into a server nobody can open, which is for whoever
-// deploys it to choose.
+// Strict-Transport-Security is among them only where the deployment asked for it
+// (Config.HSTS): on an internal host it turns an expired certificate into a
+// server nobody can open, with no way past the warning, until the certificate or
+// the browser's memory is replaced. It has no includeSubDomains and no preload.
+// Those are about hosts other than this one, and this server cannot say that they
+// have certificates. Nor is it sent where nothing says this server is reached
+// over HTTPS, which would be promising what it does not have.
 //
 // They are set before the handler runs, so one that sets the same header takes
 // its place. A handler with a Content-Security-Policy of its own therefore has to
 // say frame-ancestors again, as handleBrandingLogo does.
-func secured(next http.Handler) http.Handler {
+func (s *Server) secured(next http.Handler) http.Handler {
+	hsts := ""
+	if s.cfg.HSTS > 0 {
+		hsts = "max-age=" + strconv.FormatInt(int64(s.cfg.HSTS/time.Second), 10)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "same-origin")
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
 		h.Set("X-Frame-Options", "DENY")
+		if hsts != "" && (s.cfg.SecureCookies || r.TLS != nil) {
+			h.Set("Strict-Transport-Security", hsts)
+		}
 		next.ServeHTTP(w, r)
 	})
 }

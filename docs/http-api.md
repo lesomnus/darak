@@ -176,7 +176,11 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 
 `GET /api/branding/logo` 만 `Content-Security-Policy` 가 더 길고(§3.5), 거기에도 `frame-ancestors 'none'` 이 있다.
 
-**`Strict-Transport-Security` 는 보내지 않는다.** 필요하면 앞단 프록시에서 붙인다.
+**`Strict-Transport-Security` 는 기본으로 보내지 않는다.** `-hsts <기간>`(예: `24h`)을 주면 위의 헤더와 같이 모든 응답에 `max-age=<초>` 로 붙는다. 0 이 기본이고 끈 것이다. 1 초보다 짧거나 음수면 기동을 거부한다.
+
+- 서버가 HTTPS 로 열린다고 볼 때만 보낸다 — 직접 TLS 를 하거나(`-tls-cert`), `-secure-cookies` 가 켜져 있을 때(기본)다. 둘 다 아니면 `-hsts` 를 줘도 보내지 않는다.
+- `includeSubDomains` 와 `preload` 는 없다. 다른 호스트에 인증서가 있는지 이 서버는 모른다.
+- 켜면 인증서가 만료됐을 때 **브라우저가 경고를 넘어가는 것도 막는다.** 기본이 아닌 이유다. 켜기 전에 [배포 문서](../deploy/prod/README.md#리버스-프록시-뒤에-둘-때)를 본다.
 
 ---
 

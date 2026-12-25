@@ -64,6 +64,7 @@ func realMain() error {
 		smbpasswdBin  = flag.String("smbpasswd", "smbpasswd", "path to smbpasswd, used when somebody changes their own password")
 		sessionTTL    = flag.Duration("session-ttl", 12*time.Hour, "how long a login lasts")
 		secureCookies = flag.Bool("secure-cookies", true, "mark the session cookie Secure (turn off only for plain-HTTP development)")
+		hsts          = flag.Duration("hsts", 0, "send Strict-Transport-Security with this max-age, e.g. 24h, telling browsers to open this host over HTTPS only; 0 sends none. While they remember it, an expired or replaced certificate locks everybody out with no way past the warning, and taking the flag away does not make them forget. Not sent with -secure-cookies=false unless -tls-cert is set")
 		idleTimeout   = flag.Duration("helper-idle-timeout", helperpool.DefaultIdleTimeout, "how long an unused helper is kept")
 		maxHelpers    = flag.Int("max-helpers", helperpool.DefaultMaxHelpers, "cap on concurrently running helpers")
 		credsTTL      = flag.Duration("creds-ttl", helperpool.DefaultCredsTTL, "how long a credential lookup is reused; also the delay before a group change takes effect")
@@ -423,6 +424,7 @@ func realMain() error {
 		Gate:             gate,
 		SessionTTL:       *sessionTTL,
 		SecureCookies:    *secureCookies,
+		HSTS:             *hsts,
 		TrustedOrigins:   trusted,
 		CookieKey:        cookieKey,
 		SessionEpochPath: *epochsFile,
