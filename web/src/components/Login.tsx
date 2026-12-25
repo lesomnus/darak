@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { api } from '../api'
 import type { Branding, Me, SSONotice } from '../types'
+import { signInFailure } from '../lib/session'
 
 export function Login({
   brand,
@@ -55,7 +56,7 @@ export function Login({
         await api.login(String(form.get('user') ?? ''), String(form.get('password') ?? '')),
       )
     } catch (e) {
-      setError(e instanceof Error ? e.message : '로그인하지 못했습니다.')
+      setError(signInFailure(e))
     } finally {
       setBusy(false)
     }
