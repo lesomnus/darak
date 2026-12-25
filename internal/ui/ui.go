@@ -97,6 +97,14 @@ func Handler(fsys fs.FS) http.Handler {
 // responses: take each for the type it is given as, tell no other site which
 // folder a link was followed from, and never show one in a frame.
 //
+// frame-src is for the preview of an HTML file, the only frame there is. The
+// policy put into the previewed document stops what it loads, and no policy of
+// its own stops a link in it: that is a navigation, and following one sent a
+// request to the other site and drew its page inside this one. What a frame may
+// be navigated to is for the page it is in to say. blob: is how a large file is
+// given to the frame. A small one goes in as srcdoc, which is never fetched and
+// so is not frame-src's to allow.
+//
 // The policy has no script-src or default-src on purpose. Monaco's workers,
 // Shiki's WebAssembly and the preview's srcdoc and blob: frames all depend on
 // what one would restrict, and a srcdoc or blob: document inherits it. Fitting a
@@ -104,7 +112,7 @@ func Handler(fsys fs.FS) http.Handler {
 func setSecurityHeaders(h http.Header) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "same-origin")
-	h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+	h.Set("Content-Security-Policy", "frame-ancestors 'none'; frame-src blob:")
 	// The same, for a browser that does not read frame-ancestors.
 	h.Set("X-Frame-Options", "DENY")
 }

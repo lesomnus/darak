@@ -95,6 +95,10 @@ func TestCachingRules(t *testing.T) {
 
 // Every way out of the handler carries them: the document, a built asset, a deep
 // link that falls back to the document, and the file server's own redirect.
+//
+// frame-src is what keeps a link in a previewed page from taking the frame to
+// another site, and blob: is all the preview needs of it. One source more is a
+// place a file somebody was sent can navigate to.
 func TestSecurityHeaders(t *testing.T) {
 	h := Handler(build)
 
@@ -104,7 +108,7 @@ func TestSecurityHeaders(t *testing.T) {
 		for name, want := range map[string]string{
 			"X-Content-Type-Options":  "nosniff",
 			"Referrer-Policy":         "same-origin",
-			"Content-Security-Policy": "frame-ancestors 'none'",
+			"Content-Security-Policy": "frame-ancestors 'none'; frame-src blob:",
 			"X-Frame-Options":         "DENY",
 		} {
 			if got := rec.Header().Get(name); got != want {

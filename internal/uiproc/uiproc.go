@@ -62,9 +62,12 @@ func Proxy(target *url.URL, ready func() bool) http.Handler {
 			resp.Header.Del("Referrer-Policy")
 			resp.Header.Del("X-Frame-Options")
 			resp.Header.Del("Strict-Transport-Security")
-			// A policy that says more than the server's is not a copy of it. A
-			// browser holds a page to both, so it goes through beside it.
-			if resp.Header.Get("Content-Security-Policy") == "frame-ancestors 'none'" {
+			// Of the policy, only the directive that is the server's: a browser holds
+			// a page to both policies, so whatever else the interface says goes
+			// through beside it.
+			if own := withoutDirective(resp.Header.Get("Content-Security-Policy"), "frame-ancestors 'none'"); own != "" {
+				resp.Header.Set("Content-Security-Policy", own)
+			} else {
 				resp.Header.Del("Content-Security-Policy")
 			}
 			return nil
@@ -82,6 +85,18 @@ func Proxy(target *url.URL, ready func() bool) http.Handler {
 		}
 		rp.ServeHTTP(w, r)
 	})
+}
+
+// withoutDirective is a Content-Security-Policy with every directive that reads
+// exactly as drop does left out.
+func withoutDirective(policy, drop string) string {
+	var kept []string
+	for d := range strings.SplitSeq(policy, ";") {
+		if d = strings.TrimSpace(d); d != "" && d != drop {
+			kept = append(kept, d)
+		}
+	}
+	return strings.Join(kept, "; ")
 }
 
 // Creds is who the child runs as.

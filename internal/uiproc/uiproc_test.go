@@ -50,8 +50,8 @@ func TestProxyForwardsNoCredentials(t *testing.T) {
 
 // The server puts its security headers on every response, the interface's
 // included, and the interface sets the same ones for when it is reached by
-// itself. The proxy drops the second copy, and a policy that says anything else
-// is the interface's own and goes through.
+// itself. The proxy drops the second copy, and what a policy says besides is the
+// interface's own and goes through.
 func TestProxyDropsTheHeadersTheServerSets(t *testing.T) {
 	var policy string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -68,6 +68,11 @@ func TestProxyDropsTheHeadersTheServerSets(t *testing.T) {
 	for _, tc := range []struct{ policy, want string }{
 		{"frame-ancestors 'none'", ""},
 		{"script-src 'self'", "script-src 'self'"},
+		// What `darak ui` sends: the server's directive and one of its own.
+		{"frame-ancestors 'none'; frame-src blob:", "frame-src blob:"},
+		{"frame-src blob:;frame-ancestors 'none' ;", "frame-src blob:"},
+		// Not the server's, whatever it is called.
+		{"frame-ancestors 'self'; frame-src blob:", "frame-ancestors 'self'; frame-src blob:"},
 	} {
 		policy = tc.policy
 		rec := httptest.NewRecorder()

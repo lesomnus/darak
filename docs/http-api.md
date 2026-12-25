@@ -203,7 +203,7 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 | `Content-Security-Policy` | `frame-ancestors 'none'` | 다른 페이지가 이 서버의 화면을 프레임에 넣을 수 없다 |
 | `X-Frame-Options` | `DENY` | 위와 같다. `frame-ancestors` 를 모르는 브라우저용이다 |
 
-`GET /api/branding/logo` 만 `Content-Security-Policy` 가 더 길고(§3.5), 거기에도 `frame-ancestors 'none'` 이 있다.
+`Content-Security-Policy` 가 더 있는 응답은 둘이다. `GET /api/branding/logo` 는 더 긴 것 하나를 보내고(§3.5), 거기에도 `frame-ancestors 'none'` 이 있다. 인터페이스에는 `frame-src blob:` 이 헤더 한 줄로 더 붙는다. HTML 미리보기 안의 링크를 눌러도 프레임이 다른 사이트로 넘어가지 않는다. 인터페이스를 서버 없이 따로 열면 `frame-ancestors 'none'; frame-src blob:` 한 줄이다.
 
 **`Strict-Transport-Security` 는 기본으로 보내지 않는다.** `-hsts <기간>`(예: `24h`)을 주면 위의 헤더와 같이 모든 응답에 `max-age=<초>` 로 붙는다. 0 이 기본이고 끈 것이다. 1 초보다 짧거나 음수면 기동을 거부한다.
 
