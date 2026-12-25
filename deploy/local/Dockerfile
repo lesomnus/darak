@@ -17,8 +17,10 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/darak ./cmd/darak \
 # be put on the same version deliberately rather than by accident.
 #
 # The live layer (config/usersync.yaml `overlay:`) needs usersync#36 or later.
+#
+# Follows USERSYNC_PIN in deploy/prod/Dockerfile: bump the two together.
 FROM golang:1.27-trixie AS usersync
-ARG USERSYNC_VERSION=b6597409d5b9afee7dc92ab2f45bf4145c4a62d1
+ARG USERSYNC_VERSION=35fa7185e4af28c39b1cf7c374a7c2bec3174177
 RUN CGO_ENABLED=0 go install -trimpath github.com/lesomnus/usersync@${USERSYNC_VERSION}
 
 # The interface, as in deploy/prod.

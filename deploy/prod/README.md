@@ -14,15 +14,16 @@ docker compose up -d --build
 
 ## usersync 버전 고정
 
-usersync는 아직 태그된 릴리즈가 없어서 **커밋 해시**로 고정합니다:
+usersync는 아직 태그된 릴리즈가 없어서 **커밋 해시**로 고정합니다. 고정하는 곳은
+[`Dockerfile`](Dockerfile)의 `ARG USERSYNC_PIN` **한 줄뿐**이고, 그 위의 주석에 그
+커밋이 무엇을 담고 있는지 적혀 있습니다. 올릴 때는 그 줄을 고치세요. 릴리즈 태그가 생기면
+태그로 바꾸는 편이 낫습니다 — 해시는 브랜치가 움직여도 유효하지만, 무엇이 들어있는지는
+말해주지 않습니다.
 
-```
-USERSYNC_VERSION=b6597409d5b9afee7dc92ab2f45bf4145c4a62d1
-```
-
-`lesomnus/usersync`의 `main` HEAD입니다. 올릴 때는 그 저장소에서 `git rev-parse HEAD`를
-읽어 `.env`에 넣으세요. 릴리즈 태그가 생기면 태그로 바꾸는 편이 낫습니다 — 해시는
-브랜치가 움직여도 유효하지만, 무엇이 들어있는지는 말해주지 않습니다.
+다른 버전을 한 번 시험해 볼 때만 `.env`나 셸에 `USERSYNC_VERSION`(커밋 해시나 태그)을 주고
+`docker compose build`를 합니다. 없거나 비어 있으면 Dockerfile의 고정 버전입니다. 이 값을
+남겨 두면 CI가 시험한 것과 다른 usersync가 이미지에 들어가고, Dockerfile의 고정을 올려도
+따라가지 않습니다.
 
 ---
 

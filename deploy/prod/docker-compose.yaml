@@ -18,9 +18,11 @@ services:
       context: ../..
       dockerfile: deploy/prod/Dockerfile
       args:
-        # Empty means the Dockerfile's pinned commit. See .env.example and
-        # deploy/prod/README.md for why it is a commit and not a tag yet.
-        USERSYNC_VERSION: ${USERSYNC_VERSION:-b6597409d5b9afee7dc92ab2f45bf4145c4a62d1}
+        # No value here on purpose: compose then passes the argument only when
+        # USERSYNC_VERSION is set in .env or the shell, and otherwise the
+        # Dockerfile's pin stands. That pin is the only place the version lives;
+        # a default here would be a second one to forget.
+        USERSYNC_VERSION:
     image: darak:${DARAK_VERSION:-local}
 
     # Root inside the container: starting a helper AS the requesting user is the
