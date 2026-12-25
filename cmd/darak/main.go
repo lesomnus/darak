@@ -175,6 +175,7 @@ func realMain() error {
 		IdleTimeout: *idleTimeout,
 		MaxHelpers:  *maxHelpers,
 		CredsTTL:    *credsTTL,
+		Settle:      helperpool.DefaultSettle,
 	})
 	if err != nil {
 		return err

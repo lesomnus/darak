@@ -135,21 +135,25 @@ func TestNTLMAuthWithAwkwardPassword(t *testing.T) {
 // --- the whole stack ---
 
 type stack struct {
-	t   *testing.T
-	url string
+	t    *testing.T
+	url  string
+	pool *helperpool.Pool
 }
 
 func newStack(t *testing.T) *stack {
 	t.Helper()
+	// Re-resolve on every request so a group change is visible immediately; the
+	// caching behaviour has its own unit test.
+	return newStackWith(t, helperpool.Config{CredsTTL: time.Nanosecond})
+}
+
+// newStackWith is newStack with a say in how the pool keeps credentials.
+func newStackWith(t *testing.T, cfg helperpool.Config) *stack {
+	t.Helper()
 	setupWorld(t)
 
-	pool, err := helperpool.New(helperpool.Config{
-		Bin:  helperBin,
-		Root: dataRoot,
-		// Re-resolve on every request so a group change is visible immediately;
-		// the caching behaviour has its own unit test.
-		CredsTTL: time.Nanosecond,
-	})
+	cfg.Bin, cfg.Root = helperBin, dataRoot
+	pool, err := helperpool.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +171,7 @@ func newStack(t *testing.T) *stack {
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return &stack{t: t, url: ts.URL}
+	return &stack{t: t, url: ts.URL, pool: pool}
 }
 
 // acceptAll stands in for the credential store. Whether a password is correct is
@@ -433,5 +437,38 @@ func TestShareLinkDiesWithTheFile(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("link to a deleted file = %d, want 404", resp.StatusCode)
+	}
+}
+
+// Somebody taken out of a team is evicted before the name service has the change,
+// because applying it is somebody else's work. A request in between is answered
+// with the old groups, as it must be; what it must not do is keep them alive.
+func TestLeavingATeamHoldsFromTheFirstRequestAfterTheNameServiceHasIt(t *testing.T) {
+	// The TTL is out of the picture: nothing here waits for it.
+	s := newStackWith(t, helperpool.Config{CredsTTL: time.Hour, Settle: time.Hour})
+	alice := s.client("alice")
+	t.Cleanup(func() { runCmd(t, "usermod", "-aG", "team-a", "alice") })
+
+	status := func(method, path string, body io.Reader) int {
+		t.Helper()
+		resp := s.do(alice, method, path, body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := status("GET", "/api/files/teams/team-a", nil); got != http.StatusOK {
+		t.Fatalf("alice lists her team's folder: %d", got)
+	}
+
+	s.pool.Evict("alice")
+	if got := status("GET", "/api/files/teams/team-a", nil); got != http.StatusOK {
+		t.Fatalf("before the name service has the change: %d, want %d", got, http.StatusOK)
+	}
+	runCmd(t, "gpasswd", "-d", "alice", "team-a")
+
+	if got := status("GET", "/api/files/teams/team-a", nil); got != http.StatusForbidden {
+		t.Errorf("alice lists the folder of a team she has left: %d, want %d", got, http.StatusForbidden)
+	}
+	if got := status("PUT", "/api/files/teams/team-a/after.txt", strings.NewReader("x")); got != http.StatusForbidden {
+		t.Errorf("alice writes to the folder of a team she has left: %d, want %d", got, http.StatusForbidden)
 	}
 }

@@ -17,6 +17,7 @@ const (
 	DefaultIdleTimeout = 5 * time.Minute
 	DefaultMaxHelpers  = 64
 	DefaultCredsTTL    = 30 * time.Second
+	DefaultSettle      = 30 * time.Second
 )
 
 // Config tunes a Pool.
@@ -43,8 +44,30 @@ type Config struct {
 	// Group changes are rare and requests are not.
 	CredsTTL time.Duration
 
+	// Settle is how long after Evict every request of that user looks their
+	// credentials up again, as if CredsTTL had run out.
+	//
+	// An eviction says that what the name service says of the user is about to
+	// change, not that it has: whoever asks for one writes the change down first,
+	// and something else applies it a second or two later. A request in between
+	// finds the old groups, and kept for CredsTTL they would let somebody who was
+	// taken out of a team go on in it for that long, just by being active at the
+	// time.
+	//
+	// It costs a lookup per request, for that one user and that long. It ends
+	// because a pool cannot know when the change has arrived, or whether it ever
+	// will. One that comes later still is noticed within CredsTTL, like a change
+	// nobody announced.
+	//
+	// Zero turns it off, and is not replaced by a default as it is in the other
+	// fields. A server that evicts wants DefaultSettle.
+	Settle time.Duration
+
 	// Resolver looks up uid/gid/groups. Defaults to NSSResolver.
 	Resolver Resolver
+
+	// now is overridable so a test can let time pass without waiting for it.
+	now func() time.Time
 
 	// spawn is overridable so the pool's own tests can run without root. It is
 	// called without the pool's lock, for several users at once.
@@ -106,6 +129,10 @@ type Pool struct {
 	// helper yet is exactly the one whose first lookup may be overtaken. Per user,
 	// so that a change to a whole team does not send everybody else back.
 	evictions map[string]uint64
+
+	// unsettled holds the users evicted within the last Settle, and when that is
+	// over for each.
+	unsettled map[string]time.Time
 }
 
 // New builds a Pool. Bin and Root are required.
@@ -125,6 +152,9 @@ func New(cfg Config) (*Pool, error) {
 	if cfg.Resolver == nil {
 		cfg.Resolver = NSSResolver{}
 	}
+	if cfg.now == nil {
+		cfg.now = time.Now
+	}
 	if cfg.spawn == nil {
 		cfg.spawn = Spawn
 	}
@@ -135,6 +165,7 @@ func New(cfg Config) (*Pool, error) {
 		lru:     list.New(),
 
 		evictions: map[string]uint64{},
+		unsettled: map[string]time.Time{},
 	}, nil
 }
 
@@ -193,7 +224,8 @@ func (p *Pool) tryAcquire(ctx context.Context, user string) (*entry, error) {
 		return nil, errWaited
 	}
 	e, cached := p.helpers[user]
-	needCreds := !cached || time.Since(e.credsAt) >= p.cfg.CredsTTL
+	now := p.cfg.now()
+	needCreds := !cached || now.Sub(e.credsAt) >= p.cfg.CredsTTL || now.Before(p.unsettled[user])
 	evictions := p.evictions[user]
 	p.mu.Unlock()
 	if p.cfg.unlocked != nil {
@@ -212,7 +244,7 @@ func (p *Pool) tryAcquire(ctx context.Context, user string) (*entry, error) {
 		}
 		// From when they were found: what comes between here and their being used,
 		// a wait for another start or the start itself, makes them no newer.
-		credsAt = time.Now()
+		credsAt = p.cfg.now()
 	}
 
 	p.mu.Lock()
@@ -343,7 +375,7 @@ func (p *Pool) release(e *entry) {
 	defer p.mu.Unlock()
 	e.inUse--
 	if e.inUse == 0 {
-		e.idleSince = time.Now()
+		e.idleSince = p.cfg.now()
 		// A helper retired while it was busy is stopped by whoever drops the last
 		// reference, so an in-flight request is never cut off mid-operation. The
 		// question is about this entry: its user may have a new one by now.
@@ -363,15 +395,37 @@ func (p *Pool) release(e *entry) {
 // that is already running is told by the count, and its answer is not used. So is
 // a helper that is being started: it is stopped as soon as it is there, without
 // having served anybody.
+//
+// NSS may not have the change yet, so for Settle after this every request looks
+// the groups up again: the first one after NSS has it finds the helper to be
+// stale and replaces it. Another Evict starts that time over.
 func (p *Pool) Evict(user string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.evictions[user]++
+	if p.cfg.Settle > 0 {
+		// Here as well as in Reap, so that what is kept is never more than was
+		// evicted within one Settle, whether or not anybody calls that, and whether
+		// or not there is such a user.
+		p.forgetSettled()
+		p.unsettled[user] = p.cfg.now().Add(p.cfg.Settle)
+	}
 	e, ok := p.helpers[user]
 	if !ok {
 		return
 	}
 	p.retire(e)
+}
+
+// forgetSettled drops the users whose eviction is long enough ago. Caller holds
+// the lock.
+func (p *Pool) forgetSettled() {
+	now := p.cfg.now()
+	for user, until := range p.unsettled {
+		if !now.Before(until) {
+			delete(p.unsettled, user)
+		}
+	}
 }
 
 // retire removes an entry from the pool, stopping it once it is idle. Caller
@@ -419,10 +473,11 @@ func (p *Pool) Reap() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.reapLocked()
+	p.forgetSettled()
 }
 
 func (p *Pool) reapLocked() {
-	cutoff := time.Now().Add(-p.cfg.IdleTimeout)
+	cutoff := p.cfg.now().Add(-p.cfg.IdleTimeout)
 	for el := p.lru.Back(); el != nil; {
 		e := el.Value.(*entry)
 		el = el.Prev()
