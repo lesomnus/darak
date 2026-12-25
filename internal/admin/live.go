@@ -29,6 +29,21 @@ var ErrGitSuspended = errors.New("admin: the account is suspended in the roster 
 // ErrInvalidGrant is a change that names something it cannot apply to.
 var ErrInvalidGrant = errors.New("admin: invalid change")
 
+// ErrRosterMoved is returned when the live layer kept changing between reading
+// the roster and writing the change decided from it. Nothing was written. If it
+// happens on every change, usersync's `overlay:` and -live-overlay are probably
+// not the same file.
+var ErrRosterMoved = errors.New("admin: the roster changed while the change was being made; try again")
+
+// errStaleRoster is one attempt finding that the roster it decided from merged
+// a different overlay than the one it has now locked.
+var errStaleRoster = errors.New("admin: the roster was read from another overlay generation")
+
+// grantAttempts bounds how often SetGrants reads the roster again. Each miss
+// means the overlay changed during one `usersync roster`, so a third is not bad
+// luck but something the caller should hear about.
+const grantAttempts = 3
+
 // Grant is one change to one of a group's lists: give Name the role (On) or
 // take it away (!On).
 type Grant struct {
@@ -56,6 +71,11 @@ type Grant struct {
 //	revoke a name git gave           → a remove: the revocation
 //
 // and a change that is already true writes nothing.
+//
+// Reading the roster takes a subprocess, which is too long to hold the live
+// layer's lock for. So it is read first, and the write goes ahead only if the
+// overlay it merged is still the one there; otherwise all of it, the
+// authorization included, is done again from a fresh read.
 func (a *Admin) SetGrants(ctx context.Context, actor string, grants []Grant, reason string) (uint64, error) {
 	if len(grants) == 0 {
 		return 0, nil
@@ -63,6 +83,20 @@ func (a *Admin) SetGrants(ctx context.Context, actor string, grants []Grant, rea
 	if a.cfg.Live == nil {
 		return 0, ErrNoLive
 	}
+	var stale error
+	for range grantAttempts {
+		gen, err := a.trySetGrants(ctx, actor, grants, reason)
+		if !errors.Is(err, errStaleRoster) {
+			return gen, err
+		}
+		stale = err
+	}
+	return 0, fmt.Errorf("%w: %w", ErrRosterMoved, stale)
+}
+
+// trySetGrants is one attempt of SetGrants. It returns errStaleRoster, having
+// written nothing, if the overlay moved after the roster was read.
+func (a *Admin) trySetGrants(ctx context.Context, actor string, grants []Grant, reason string) (uint64, error) {
 	d, err := a.Declaration(ctx)
 	if err != nil {
 		return 0, err
@@ -109,7 +143,17 @@ func (a *Admin) SetGrants(ctx context.Context, actor string, grants []Grant, rea
 
 	now := a.now()
 	gen, err := a.cfg.Live.Update(func(o *live.Overlay) (bool, error) {
-		changed := false
+		if d.Source != nil && d.Source.OverlayGeneration != o.Generation {
+			return false, fmt.Errorf("%w: the roster merged generation %d, the overlay is at %d",
+				errStaleRoster, d.Source.OverlayGeneration, o.Generation)
+		}
+		// Every operation is decided first, then what git already agrees with
+		// is pruned, then the operations are written. The issues describe the
+		// overlay as it was before this write and name an entry without saying
+		// what it did, so pruning last would take a decision made here for the
+		// stale entry it replaces — and a revocation would vanish as it was
+		// made.
+		var ops []func()
 		for _, g := range grants {
 			grp := groups[g.Team]
 			effective := listOf(grp, g.Field)
@@ -117,25 +161,27 @@ func (a *Admin) SetGrants(ctx context.Context, actor string, grants []Grant, rea
 			has := slices.Contains(effective, g.Name)
 			entry := live.Entry{Name: g.Name, By: actor, At: now, Reason: reason}
 			switch {
-			case g.On && slices.Contains(diff.Removed, g.Name):
-				o.Clear(g.Team, g.Field, g.Name)
+			case g.On && slices.Contains(diff.Removed, g.Name),
+				!g.On && slices.Contains(diff.Added, g.Name):
+				ops = append(ops, func() { o.Clear(g.Team, g.Field, g.Name) })
 			case g.On && !has:
 				entry.Op = live.Add
-				o.Set(g.Team, g.Field, entry)
-			case !g.On && slices.Contains(diff.Added, g.Name):
-				o.Clear(g.Team, g.Field, g.Name)
+				ops = append(ops, func() { o.Set(g.Team, g.Field, entry) })
 			case !g.On && has:
 				entry.Op = live.Remove
-				o.Set(g.Team, g.Field, entry)
-			default:
-				continue
+				ops = append(ops, func() { o.Set(g.Team, g.Field, entry) })
 			}
-			changed = true
 		}
-		if changed && d.Source != nil {
+		if len(ops) == 0 {
+			return false, nil
+		}
+		if d.Source != nil {
 			o.Prune(d.Source.Issues)
 		}
-		return changed, nil
+		for _, op := range ops {
+			op()
+		}
+		return true, nil
 	})
 	a.forgetDeclaration()
 	return gen, err

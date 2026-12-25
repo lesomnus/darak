@@ -21,6 +21,7 @@ import { Icon } from './Icon'
 export function TopBar({
   brand,
   path,
+  domain,
   user,
   query,
   onQuery,
@@ -40,6 +41,8 @@ export function TopBar({
 }: {
   brand: Branding
   path: string
+  /** The domain the listing of `path` reported; null until there is one. */
+  domain: string | null
   user: string
   query: string
   onQuery: (q: string) => void
@@ -108,7 +111,7 @@ export function TopBar({
           can go, and a breadcrumb reading "처음" under it says nothing. */}
       {path !== '' && (
         <div className="pathbar">
-          <Breadcrumbs path={path} user={user} onNavigate={onNavigate} />
+          <Breadcrumbs path={path} domain={domain} user={user} onNavigate={onNavigate} />
         </div>
       )}
     </header>

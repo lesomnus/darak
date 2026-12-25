@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, filesUrl } from '../api'
 import type { Entry } from '../types'
-import { compareNames, domainRoot, formatSize, sortEntriesBy, TRASH_DIR } from '../lib/format'
+import { compareNames, domainRoot, formatSize, isTrash, sortEntriesBy, TRASH_DIR } from '../lib/format'
 import { planFromEntries, planFromInput, takeEntries, topLevelNames, type UploadPlan } from '../lib/uploadPlan'
 import { runUpload, type UploadProgress } from '../lib/upload'
 import { foldOf, needleOf, scoreFolded, type Match } from '../lib/fuzzy'
@@ -33,6 +33,7 @@ export function Browser({
   onToggleFavourite,
   onNavigate,
   onError,
+  onListed,
   onShare,
   onOpenWorkspace,
 }: {
@@ -43,6 +44,9 @@ export function Browser({
   onToggleFavourite: (path: string) => void
   onNavigate: (path: string) => void
   onError: (message: string) => void
+  /** Told the domain of each folder as it is listed, for the breadcrumbs: they
+   *  are in the header, and a share's trash is not one by its path. */
+  onListed: (listed: { path: string; domain: string | null }) => void
   /** Absent for an anonymous visitor: the share routes need a signed-in user. */
   onShare?: (path: string) => void
   /** Opens this directory in the workspace editor (tree + tabs). */
@@ -54,6 +58,10 @@ export function Browser({
   // Where this folder's trash is, as the server reports it. Null until a
   // listing arrives, and then the path is the fallback.
   const [listedDomain, setDomain] = useState<string | null>(null)
+  // A ref, so that `reload` does not depend on it: being told renders the parent,
+  // and one that passed a new function each time would fetch without end.
+  const listed = useRef(onListed)
+  listed.current = onListed
   const [loadError, setLoadError] = useState('')
   const [upload, setUpload] = useState<UploadState | null>(null)
   const uploadAbort = useRef<AbortController | null>(null)
@@ -159,7 +167,9 @@ export function Browser({
     }
   })
 
-  const inTrash = path.endsWith('/' + TRASH_DIR)
+  // By the domain and not by the name: this is what offers to delete for good,
+  // and in a folder that is merely called .trash the server does not.
+  const inTrash = isTrash(path, listedDomain)
   const starred = isFavourite(path)
   // A file can only be written inside a permission domain; the two top levels
   // are navigation, not places to put things.
@@ -171,6 +181,7 @@ export function Browser({
       const listing = await api.list(path)
       setEntries(listing.entries)
       setDomain(listing.domain ?? null)
+      listed.current({ path, domain: listing.domain ?? null })
     } catch (e) {
       setEntries(null)
       setLoadError(e instanceof Error ? e.message : '불러오지 못했습니다.')
@@ -337,6 +348,7 @@ export function Browser({
         key={entry.name}
         row={row}
         path={child}
+        domain={listedDomain}
         variant={variant}
         columns={prefs.columns}
         inTrash={inTrash}
@@ -582,7 +594,13 @@ export function Browser({
             and the virtualiser measures a row inside that container to work out
             how tall the rest of THIS listing would be. */}
         {needle.text.length >= 2 && (
-          <DeepResults search={deep} path={path} query={query.trim()} onNavigate={onNavigate} />
+          <DeepResults
+            search={deep}
+            path={path}
+            domain={listedDomain}
+            query={query.trim()}
+            onNavigate={onNavigate}
+          />
         )}
       </main>
 

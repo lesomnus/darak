@@ -63,9 +63,16 @@ const DOC = ['docx', 'doc', 'hwp', 'hwpx', 'txt', 'md', 'rtf']
  * the reason a listing can be skimmed rather than read. The extension is the
  * only signal available -- the server does not sniff content, and asking it to
  * would mean opening every file in a listing.
+ *
+ * `path` is the entry's own, and `domain` as in isTrash: a folder's name does
+ * not say whether it is the trash.
  */
-export function iconFor(entry: Pick<Entry, 'name' | 'dir'>): IconName {
-  if (entry.dir) return entry.name === TRASH_DIR ? 'trash' : 'folder'
+export function iconFor(
+  entry: Pick<Entry, 'name' | 'dir'>,
+  path: string,
+  domain: string | null,
+): IconName {
+  if (entry.dir) return isTrash(path, domain) ? 'trash' : 'folder'
   const ext = entry.name.split('.').pop()?.toLowerCase() ?? ''
   if (IMAGE.includes(ext)) return 'image'
   if (VIDEO.includes(ext)) return 'video'
@@ -145,12 +152,16 @@ export const TRASH_DIR = '.trash'
  * and "내 폴더" in another. Returns null for a segment that should be dropped
  * entirely: your own username under `homes/`, which repeats what the crumb
  * before it already said.
+ *
+ * `domain` is the one the listing of the whole path reported, or null where
+ * there is none to ask, as in isTrash.
  */
 export function segmentLabel(
   part: string,
   index: number,
   parts: string[],
   user: string,
+  domain: string | null,
 ): string | null {
   if (index === 0 && part === 'homes') return '내 폴더'
   if (index === 0 && part === 'teams') return '팀 폴더'
@@ -159,7 +170,7 @@ export function segmentLabel(
   // shadow a real folder.
   if (index === 0 && part === 'admin' && parts.length === 1) return '관리'
   if (index === 1 && parts[0] === 'homes' && part === user) return null
-  if (part === TRASH_DIR) return '휴지통'
+  if (isTrash(parts.slice(0, index + 1).join('/'), domain)) return '휴지통'
   return part
 }
 
@@ -170,11 +181,14 @@ export function segmentLabel(
  * The saved-places lists need both. The last segment on its own is ambiguous --
  * three teams can each have a `문서` -- and the whole path as one line is
  * unreadable at the width of a list row.
+ *
+ * A saved place is only a path, with no listing to say its domain, so what is
+ * the trash is decided by the path.
  */
 export function describePath(path: string, user: string): { name: string; trail: string } {
   const parts = path.split('/').filter(Boolean)
   const labels = parts
-    .map((part, i) => segmentLabel(part, i, parts, user))
+    .map((part, i) => segmentLabel(part, i, parts, user, null))
     .filter((l): l is string => l !== null)
   return {
     name: labels[labels.length - 1] ?? '처음',
@@ -192,4 +206,35 @@ export function domainRoot(path: string): string | null {
   if (parts.length < 2) return null
   if (parts[0] !== 'homes' && parts[0] !== 'teams') return null
   return `${parts[0]}/${parts[1]}`
+}
+
+/**
+ * Whether a folder is its domain's trash, where a delete is for good.
+ *
+ * The name alone does not say so: a `.trash` anywhere else is an ordinary folder
+ * to the server, and what is deleted in it goes to the domain's trash. `domain`
+ * is the one the listing reported, since a shared folder is a domain of its own
+ * and its path does not show it; null, before there is a listing, falls back to
+ * the path.
+ */
+export function isTrash(path: string, domain: string | null): boolean {
+  const root = domain ?? domainRoot(path)
+  return root !== null && path === `${root}/${TRASH_DIR}`
+}
+
+/**
+ * Whether a row in a listing has a menu of actions.
+ *
+ * The trash has none: it is a directory, so there is nothing to download or
+ * share, and it is the one folder that cannot be thrown away or kept as a
+ * shortcut. A button that opens an empty box is worse than no button. A folder
+ * that only has the trash's name is renamed and deleted like any other, and
+ * this menu is the only way to do either.
+ */
+export function hasRowMenu(
+  entry: Pick<Entry, 'dir'>,
+  path: string,
+  domain: string | null,
+): boolean {
+  return !(entry.dir && isTrash(path, domain))
 }

@@ -142,7 +142,7 @@ func (s *Server) davGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !isDir(st) {
-			s.serveFile(w, r, user, p, st)
+			s.serveFile(w, r, user, p)
 			return
 		}
 	}
@@ -167,6 +167,9 @@ func (s *Server) davPut(w http.ResponseWriter, r *http.Request) {
 	mode, err := vfs.CreateMode(p)
 	if err != nil {
 		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if s.tooLong(w, r) {
 		return
 	}
 	st, err := s.cfg.FS.Stat(r.Context(), user, p)
@@ -264,7 +267,8 @@ func (s *Server) davMove(w http.ResponseWriter, r *http.Request) {
 		writeFSError(w, err)
 		return
 	}
-	if dst == p || strings.HasPrefix(dst, p+"/") {
+	// Cleaned to be compared, and sent as they came; see handleMove.
+	if from, at := path.Clean(p), path.Clean(dst); at == from || strings.HasPrefix(at, from+"/") {
 		writeError(w, http.StatusForbidden, "Destination: that is itself, or inside it")
 		return
 	}

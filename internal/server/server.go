@@ -12,9 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lesomnus/darak/internal/activity"
@@ -465,7 +467,7 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		s.listDir(w, r, user, p)
 		return
 	}
-	s.serveFile(w, r, user, p, st)
+	s.serveFile(w, r, user, p)
 }
 
 // listPublicTeams answers the anonymous listing of the `teams` root with only
@@ -560,13 +562,18 @@ func (s *Server) listDir(w http.ResponseWriter, r *http.Request, user, p string)
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, user, p string, st *wire.Stat) {
+func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, user, p string) {
 	f, err := s.cfg.FS.Open(r.Context(), user, p)
 	if err != nil {
 		writeFSError(w, err)
 		return
 	}
 	defer f.Close()
+	st, err := statOpened(f)
+	if err != nil {
+		writeFSError(w, err)
+		return
+	}
 
 	// The descriptor is a ReadSeeker, so ServeContent handles Range, If-Range and
 	// If-Modified-Since. Reimplementing byte ranges is a classic source of
@@ -577,6 +584,35 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, user, p strin
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+urlEscape(path.Base(p)))
 	http.ServeContent(w, r, path.Base(p), modTime, f)
+}
+
+// statOpened is the state of the file that was opened, which is what the headers
+// about its content are made from.
+//
+// Not the state of the path, asked for beforehand: a write replaces the file by
+// a rename, and one that lands between the two requests leaves the old version's
+// ETag on the new version's bytes. A client resuming with If-Range would then
+// join pieces of both. A descriptor stays with the version it was opened on,
+// whatever becomes of the name.
+func statOpened(f *os.File) (*wire.Stat, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, fmt.Errorf("server: no stat for %q", f.Name())
+	}
+	return &wire.Stat{
+		Mode:      st.Mode,
+		UID:       st.Uid,
+		GID:       st.Gid,
+		Size:      st.Size,
+		MtimeSec:  st.Mtim.Sec,
+		MtimeNsec: uint32(st.Mtim.Nsec),
+		Ino:       st.Ino,
+		Nlink:     uint64(st.Nlink),
+	}, nil
 }
 
 // etagOf identifies a specific version of a file.
@@ -650,6 +686,9 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if s.tooLong(w, r) {
+		return
+	}
 	mode = s.inheritOtherBits(r.Context(), user, p, mode, false)
 
 	body := http.MaxBytesReader(w, r.Body, s.cfg.MaxUpload)
@@ -659,6 +698,18 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// tooLong refuses an upload that says up front it is over the limit, and reports
+// whether it did. The limit holds without this, but only once that much of the
+// body has been taken in and written to disk, to be thrown away. A chunked
+// upload says nothing of its length and still finds out that way.
+func (s *Server) tooLong(w http.ResponseWriter, r *http.Request) bool {
+	if r.ContentLength <= s.cfg.MaxUpload {
+		return false
+	}
+	writeFSError(w, &http.MaxBytesError{Limit: s.cfg.MaxUpload})
+	return true
 }
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
@@ -761,7 +812,11 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dst := path.Join(dir, path.Base(p))
-	if dst == p {
+	// Cleaned to compare the two ends and for nothing else: `a//b` and `a/b/` are
+	// the same place as `a/b`, which dst, being joined, already is. What is sent
+	// to the helper is p as it came; see requestPath.
+	from := path.Clean(p)
+	if dst == from {
 		// Already where it is being dropped: a no-op, not an error.
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -770,7 +825,7 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	// EINVAL, but saying so as a 400 up front is clearer than a filesystem errno,
 	// and stops a drag onto a folder's own descendant from looking like a server
 	// fault.
-	if dst == p || strings.HasPrefix(dst, p+"/") {
+	if strings.HasPrefix(dst, from+"/") {
 		writeError(w, http.StatusBadRequest, "폴더를 자기 자신 안으로 옮길 수 없습니다")
 		return
 	}
@@ -867,6 +922,14 @@ func (s *Server) handleChmod(w http.ResponseWriter, r *http.Request) {
 		writeFSError(w, err)
 		return
 	}
+	// A link has no mode of its own, and chmod(2) goes on to what it points at: a
+	// different file from the one that was named, perhaps in a folder the person
+	// was not thinking of. The helper refuses it as well; here it can be said why.
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		writeError(w, http.StatusBadRequest,
+			"심볼릭 링크에는 자기 권한이 없습니다. 링크가 가리키는 파일의 권한을 바꿔 주세요.")
+		return
+	}
 	isDir := st.Mode&unix.S_IFMT == unix.S_IFDIR
 
 	// A team directory that loses setgid keeps working for everything already in
@@ -960,6 +1023,14 @@ func writeFSError(w http.ResponseWriter, err error) {
 				"복사한 뒤 원본을 지워 주세요.")
 		return
 	}
+	// Nor is this one: it is the limit on a request's body, met while the body was
+	// being stored. A 500 would have the client send all of it again.
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		writeError(w, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("larger than the %d bytes an upload may be", tooBig.Limit))
+		return
+	}
 	var e *vfs.Errno
 	if !errors.As(err, &e) {
 		writeError(w, http.StatusInternalServerError, "internal error")
@@ -986,6 +1057,21 @@ func writeFSError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "path is outside the served tree")
 	case unix.ENOSPC, unix.EDQUOT:
 		writeError(w, http.StatusInsufficientStorage, "out of space")
+	case unix.EINVAL:
+		// The request asks for something that means nothing: a path that ends in a
+		// slash where a name is needed, a folder moved inside itself.
+		//
+		// renameat2 says the same of a filesystem that does not know
+		// RENAME_NOREPLACE, which is not the request's fault. That is accepted: on
+		// one of those every move and every delete fails, whatever the path (see
+		// vfs.moveToTrash), so nobody is misled for long about which it is.
+		writeError(w, http.StatusBadRequest, "that cannot be done with this path")
+	case unix.EOPNOTSUPP:
+		// The helper's answer for what is neither a file nor a folder — a pipe, a
+		// device, a socket — and for the mode of a link. Not to be confused with
+		// what vfs.HasACL reads it as: there it is a filesystem without ACLs, and
+		// it never gets this far.
+		writeError(w, http.StatusBadRequest, "not supported for this kind of file")
 	case unix.ENAMETOOLONG:
 		writeError(w, http.StatusBadRequest, "name too long")
 	default:

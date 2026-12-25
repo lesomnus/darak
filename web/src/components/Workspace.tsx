@@ -258,7 +258,7 @@ function Tree({
               ) : (
                 <span className="ws-caret-spacer" />
               )}
-              <Icon name={e.dir ? 'folder' : iconFor(e)} size={15} />
+              <Icon name={e.dir ? 'folder' : iconFor(e, path, null)} size={15} />
               <span className="ws-node-name">{e.name}</span>
             </button>
             {e.dir && isOpen && (

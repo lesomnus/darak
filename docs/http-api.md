@@ -48,6 +48,9 @@
 | `EXDEV` | 400 | `path is outside the served tree` |
 | `ENOSPC`, `EDQUOT` | 507 | `out of space` |
 | `ENAMETOOLONG` | 400 | `name too long` |
+| `EINVAL` | 400 | `that cannot be done with this path` — 끝이 `/` 라 이름이 없거나, 폴더를 자기 자신 안으로 옮길 때 |
+| `EOPNOTSUPP` | 400 | `not supported for this kind of file` — FIFO·장치·소켓 |
+| (`*http.MaxBytesError`) | 413 | `larger than the <한도> bytes an upload may be` — errno 가 아니라 `-max-upload` 한도다(§4.4) |
 | 그 외 / `*vfs.Errno` 가 아님 | 500 | `internal error` |
 
 **`EACCES` 는 403 이지 404 가 아니다.** 볼 수 없는 파일을 없는 척하는 것은 "누가 무엇을 알아도 되는가" 에 대한 **두 번째 규칙을 발명하는 것**이다. 커널의 판정을 숫자로 옮길 뿐 덮어쓰지 않는다. 존재를 숨기는 곳은 이 API 에 정확히 두 군데뿐이고(§5.1 의 revoke, §6 의 운영 표면), 둘 다 그렇게 하는 이유가 따로 있다.
@@ -337,17 +340,19 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 
 원본 바이트. `http.ServeContent` 에 위임하므로 **Range(206) / If-None-Match(304) / If-Modified-Since / 416 / 412** 가 전부 동작한다.
 
-핸들러가 붙이는 헤더: `ETag: "<ino>-<size>-<mtime>"` (전부 16진수), `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment; filename*=UTF-8''…`.
+핸들러가 붙이는 헤더: `ETag: "<ino>-<size>-<mtime>"` (전부 16진수), `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment; filename*=UTF-8''…`. `ETag` 와 `Last-Modified` 는 경로가 아니라 **실제로 연 파일**의 것이다 — 그 사이에 파일이 교체되어도 보낸 내용과 어긋나지 않는다.
 
 ### 4.3 DELETE 는 삭제가 아니다 ⚠
 
-부모 디렉터리 이름이 문자 그대로 `.trash` 인 경우를 빼면, 엔트리는 **이름이 바뀔 뿐이다**:
+부모 디렉터리가 **그 권한 도메인의 휴지통**(`<domain>/.trash`)인 경우를 빼면, 엔트리는 **이름이 바뀔 뿐이다**:
 
 ```
 <domain>/.trash/<UTC yyyy-mm-ddTHH-MM-SS>_<basename>
 ```
 
-여전히 공간을 차지하고, `GET` 으로 목록에 뜨고 내려받을 수 있으며, SMB 에도 보인다. **`.trash` 안의 것을 다시 `DELETE` 해야 진짜 지워진다.**
+여전히 공간을 차지하고, `GET` 으로 목록에 뜨고 내려받을 수 있으며, SMB 에도 보인다. **`<domain>/.trash` 바로 안의 것을 다시 `DELETE` 해야 진짜 지워진다.**
+
+이름만 `.trash` 인 다른 폴더(`teams/x/sub/.trash`)는 휴지통이 아니다. 그 안의 것을 지우면 여느 삭제처럼 `<domain>/.trash` 로 간다. 휴지통 안의 하위 폴더에 있는 파일도 바로 지워지지 않고 휴지통 맨 위로 옮겨진다. 공유 폴더의 도메인은 공유 폴더 자체이므로(§4.1) 거기서는 공유 폴더의 `.trash` 가 휴지통이다.
 
 디렉터리도 204 로 통째로 휴지통에 들어간다 — 재귀 플래그도 확인도 없다. 그런데 **일단 휴지통에 들어간 디렉터리는 이 API 로 지울 수 없다.** unlink 경로가 `AT_REMOVEDIR` 를 넘기지 않아서 영원히 400 `is a directory` 다.
 
@@ -361,7 +366,7 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 
 1. **이전 판을 남긴다.** rename 전에 옛 inode 를 `<domain>/.trash/` 로 하드링크한다. 덮어쓰기는 **블록을 반환하지 않는다.**
 2. `.trash` 가 없으면 만든다(홈은 0700, 팀은 2770 setgid).
-3. 대상의 부모 디렉터리에 `.upload-<16자 base32>` 임시 파일을 만들고 rename 한다. 이 API 목록에는 안 보이지만 **SMB 에는 보인다.** 크래시하면 남는다.
+3. 대상의 부모 디렉터리에 `.upload-<16자 base32>` 임시 파일을 만들고 rename 한다. 이 API 목록에는 안 보이지만 **SMB 에는 보인다.** 업로드가 실패하거나 연결이 끊기면 지우고, 크래시하면 남는다.
 4. **mode 는 호출자가 정할 수 없다** — 경로가 정한다. 홈 아래 0600, 팀 아래 0660.
 5. 결과는 **새 inode** 이므로 이전 `ETag` 는 무효가 된다.
 
@@ -369,7 +374,7 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 
 성공은 **204, 본문 없음.** 크기도 ETag 도 돌려주지 않는다.
 
-> **본문이 `-max-upload`(기본 64 GiB)를 넘으면 500 `internal error`** 다. 413 이 아니다. `http.MaxBytesError` 가 `*vfs.Errno` 가 아니라 §2.2 표의 default 로 떨어지기 때문이다. 의도된 계약이 아니라 코드의 현재 동작이다.
+**본문이 `-max-upload`(기본 64 GiB)를 넘으면 413** 이다. `Content-Length` 가 이미 넘으면 아무것도 만들기 전에 거절하고, chunked 처럼 길이를 말하지 않는 본문은 한도에 닿은 순간 끊는다. **받는 도중에 디스크나 쿼터가 차면 507** `out of space` 다. 어느 쪽이든 원래 파일은 그대로이고 임시 파일은 지운다.
 
 ### 4.5 GET /api/search/&lt;path&gt; — 스트리밍 검색
 
@@ -435,6 +440,8 @@ GET /api/search/homes/alice?q=예산
 
 **예외가 하나 있고, 그것은 권한 판정이 아니다:** 팀 폴더인 **디렉터리**에서 setgid를 빼는 요청은 **409**로 거부한다. 커널은 허용하지만, 그렇게 하면 이미 있는 파일은 멀쩡한 채 **이후에 만들어지는 파일만** 팀 그룹을 못 받아 팀원이 못 열게 된다. 아무것도 그 시점에 실패하지 않고 두 사건은 몇 주 떨어져 있다. 의도적으로 빼려면 SMB나 셸에서 하면 된다.
 
+**심볼릭 링크는 400** 이다. 링크에는 자기 mode 가 없고, `chmod(2)` 는 링크가 가리키는 다른 파일을 바꾼다.
+
 > ⚠️ **ACL이 걸린 파일에 chmod를 하면 ACL이 조용히 무력화될 수 있다.** 그룹 비트에 대한 chmod는 ACL의 `mask` 엔트리를 다시 계산하고, mask는 명명된 모든 엔트리의 상한이다. 실측(karina, ZFS posixacl) 결과 `chmod 600`은 `group:team-a-ro:r--`를 `#effective:---`로 만든다 — 엔트리는 남아 있고 접근만 사라진다. GET의 `acl` 필드가 이 경우 `true`이고, 대화상자는 그때만 경고를 띄운다.
 
 ### 4.7 POST /api/dirs — 재귀가 아니다
@@ -449,12 +456,14 @@ mode 는 경로가 정한다 — 홈 0700, 팀 02770(setgid). 본문은 **읽지
 |---|---|---|
 | 피연산자가 빔 (`/api/files/`) | 400 `no path` | |
 | 권한 도메인 밖 (PUT, POST dirs) | 400 | Go 에러 원문이 새어나온다: `vfs: "stray.txt" is not inside a permission domain` |
-| 권한 도메인 밖 (**DELETE**) | **500** `internal error` | 같은 상황인데 답이 다르다. `handleDelete` 가 자체 도메인 검사를 안 한다 |
-| 끝에 `/` (PUT/DELETE/POST dirs) | **500** `internal error` | 헬퍼의 `EINVAL` 이 표에 없어 default 로 떨어진다 |
+| 권한 도메인 밖 (**DELETE**) | **403** `not inside somebody's folder or a team's` | 같은 상황인데 답이 다르다. `handleDelete` 는 자체 도메인 검사 없이 `vfs` 의 거부를 옮긴다 |
+| 끝에 `/` (PUT/DELETE/POST dirs/POST move) | 400 `that cannot be done with this path` | 마지막 이름이 비어 헬퍼가 `EINVAL` 로 답한다. 예전엔 500 이었다 |
+| 폴더를 자기 자신 안으로 이동 (POST move) | 400 | 경로를 어떻게 적었든(`a//b`, 끝의 `/`) 같다. WebDAV `MOVE` 는 403 |
+| 파일도 디렉터리도 아닌 것(FIFO·장치·소켓) 열기 | 400 `not supported for this kind of file` | 헬퍼의 `EOPNOTSUPP` |
 | 권한 도메인을 넘는 이동·이름 바꾸기 (공유 폴더 경계 포함) | 409 | 다른 접근 권한으로 파일을 옮기지 않는다. 예전엔 500 이었다 |
 | 공유 폴더(양쪽 끝)나 그것을 담은 폴더의 삭제·이동·이름 바꾸기 | 409 | 공유는 roster 에서 끝낸다 |
 
-마지막 두 줄은 **의도된 계약이 아니라 코드의 현재 동작**이다.
+권한 도메인 밖의 두 줄이 서로 다른 것은 **의도된 계약이 아니라 코드의 현재 동작**이다.
 
 ---
 
@@ -569,7 +578,7 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 | `POST /api/teams/<team>/members` | `{"user": string, "member": bool}` → 200 `{"generation"}` |
 | `POST /api/teams/apply` | `{"changes": [{"team","user","member"}]}` → 200 `{"generation"}` — 한 번에, 최대 256 |
 | `POST /api/teams/grants` | `{"grants": [{"team","field","name","on"}], "reason"?}` → 200 `{"generation"}` — 관리자만 |
-| `GET /api/teams/status?generation=N` | SSE — 파드마다 N 을 적용했는지 |
+| `GET /api/teams/status?generation=N` | SSE — 파드마다 N 을 적용했는지. 관리자 또는 팀 소유자만 |
 
 앞의 둘은 **모든 로그인 사용자**가 쓸 수 있다. 대부분에게 `whoami` 의 답은 빈 배열이다.
 
@@ -598,6 +607,10 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 | 이미 그런 상태 | 아무것도 쓰지 않는다 (같은 generation) |
 
 `grants` 의 `field` 는 `members`·`owners`·`readers`. 소유자는 **자기 팀의 `members`** 만, 나머지는 관리자만 — 아니면 404. `all` 그룹의 구성원, 자기 자신을 읽는 그룹, 없는 그룹은 **400**. 한 건이라도 거부되면 전체가 거부된다.
+
+무엇을 기록할지는 방금 읽은 roster 를 보고 정한다. 그 사이 다른 변경이 끼어들면 다시 읽어 최대 3 번까지 시도하고, 그래도 어긋나면 아무것도 쓰지 않고 **409** 다 — 다시 요청하면 된다.
+
+`GET /api/teams/status` 는 **관리자이거나 팀을 하나 이상 소유한 사용자**만 읽는다. 파드 이름과 오류, 세션이 닫힌 계정의 이름이 그대로 실리기 때문이다. 그 밖의 사용자에게는 **평문 404**, 권한을 확인할 수 없으면 **503** 이다. 확인은 스트림을 열 때 한 번 한다.
 
 응답의 `generation` 을 `GET /api/teams/status?generation=N` 으로 따라간다. 이벤트마다 `{"stage", "generation", "pods": [{"name","generation","ok","error"?,"closed_sessions"?}]}` 가 오고, `stage` 가 `pending` 이 아니게 되면 스트림이 끝난다:
 
@@ -637,6 +650,5 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 
 1. **등록되지 않은 메서드가 200 + HTML 을 준다**(§2.3). `/api/` 에 catch-all 을 등록해 404 로 끊어야 한다. 지금은 클라이언트의 메서드 오타가 성공처럼 보인다.
 2. **`smb` 키의 부재가 두 가지를 뜻한다**(§6). `internal/admin/users.go:150` 이 "물어볼 수 없었음" 과 "계정이 없음" 을 같은 `nil` 로 만든다. 구조체 주석은 전자만 뜻한다고 적고 있어 코드와 어긋난다. 관리 페이지는 이 값을 "확인 불가" 로 렌더하므로, **Samba 계정이 없는 관리 대상 사용자가 "확인 불가" 로 보인다.**
-3. **같은 상황에 다른 코드**(§4.6). 권한 도메인 밖은 PUT 에서 400, DELETE 에서 500 이다. 끝의 `/` 도 500 이다.
-4. **업로드 초과가 500 이다**(§4.4). 413 이어야 한다.
+3. **같은 상황에 다른 코드**(§4.8). 권한 도메인 밖은 PUT 에서 400, DELETE 에서 403 이다.
 

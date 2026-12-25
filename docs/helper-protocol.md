@@ -36,7 +36,9 @@
 
 - **그룹 변경 시 교체.** 헬퍼는 기동 시점의 보조 그룹을 평생 유지한다. 그래서 팀에 추가해도 교체 전까지 보이지 않고, **더 나쁘게는 팀에서 빼도 접근이 계속 된다.** 풀은 기동 시 넘긴 집합을 기억해 두고 재해석한 값과 비교해 다르면 교체한다. 순서·중복은 이름 서비스 마음이므로 정렬·중복제거 후 비교한다 — 그러지 않으면 아무 이유 없이 재기동한다.
 - **자격증명 조회는 TTL 캐시**(기본 30초). 요청마다 NSS 를 왕복하지 않기 위한 것이고, 그 값이 곧 **팀 변경이 반영되기까지의 지연**이다. 그룹 변경은 드물고 요청은 잦다는 판단.
+- **축출은 즉시 효력이 있다.** 팀에서 뺄 때 서버는 TTL 을 기다리지 않고 그 사용자의 헬퍼를 축출한다. 그 순간 이미 진행 중이던 자격증명 조회의 답은 변경 전 것일 수 있으므로 버리고 다시 조회한다.
 - **유휴 회수**(기본 5분)와 **동시 헬퍼 상한**(기본 64, LRU 축출). 진행 중인 요청이 있는 헬퍼는 절대 종료하지 않는다 — 이미 허용된 작업을 그와 무관한 이유로 끊는 것이기 때문이다.
+- **종료는 기한이 있다.** 소켓을 닫으면 헬퍼는 스스로 끝난다. 5초 안에 끝나지 않으면(응답 없는 네트워크 파일시스템에 묶인 경우 등) `SIGKILL` 한다 — 그러지 않으면 프로세스와 그것을 기다리는 고루틴이 서버가 사는 동안 남는다.
 - 상한에 걸렸고 축출할 유휴 헬퍼가 없으면 **대기가 아니라 실패**한다. 대기시키면 호출자가 자기와 무관한 사용자의 작업을, 기약 없이 기다리게 된다.
 
 ---
@@ -51,6 +53,14 @@ openat2(rootfd, rel, &{ .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS })
 
 `RESOLVE_BENEATH` 는 `..`·절대 경로 심볼릭 링크·루트 밖으로 나가는 모든 해석을 **커널이** 거부한다. 문자열 검사를 하지 않는 이유가 이것이다.
 
+### 여는 것은 일반 파일과 디렉터리뿐
+
+FIFO 를 그냥 열면 반대쪽이 나타날 때까지 `openat2` 가 돌아오지 않는다. 서버의 요청은 context 로 끝나도 헬퍼의 고루틴은 남고, 그 헬퍼는 종료도 하지 못한다. 이 프로토콜로는 FIFO 를 만들 수 없지만 셸로는 만들 수 있다.
+
+그래서 `O_PATH` 가 아닌 모든 열기(`OPEN`·`SETXATTR`·`GETXATTR`·`READDIR`)는 `O_NONBLOCK` 을 붙여 연 뒤 `fstat` 으로 확인한다. 일반 파일과 디렉터리가 아니면(FIFO·소켓·장치) `EOPNOTSUPP` 다. 통과한 fd 에서는 `O_NONBLOCK` 을 다시 떼므로, 서버가 받는 것은 보통의 블로킹 fd 다.
+
+다른 프로세스(Samba, NFS 서버)가 lease 를 쥔 파일은 `O_NONBLOCK` 이면 `EAGAIN` 으로 실패한다. 이때는 inode 를 `O_PATH` 로 붙들어 일반 파일임을 확인한 뒤 `/proc/self/fd/N` 으로 다시 열어, 보통의 open 처럼 lease 가 풀리기를 기다린다.
+
 ### 네임스페이스 연산은 부모 dirfd + basename 으로
 
 `renameat2`·`linkat`·`unlinkat`·`mkdirat` 에는 `openat2` 의 resolve 플래그가 **적용되지 않는다.** 이들에게 `..` 이 든 경로를 그대로 넘기면 루트를 벗어난다.
@@ -61,6 +71,14 @@ openat2(rootfd, rel, &{ .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS })
 2. `dir` 을 `openat2(RESOLVE_BENEATH, O_PATH|O_DIRECTORY)` 로 연 dirfd 를 얻고, 그 dirfd 와 `base` 로 `*at()` 을 호출한다.
 
 `base` 는 단일 컴포넌트이므로 `*at()` 이 해석할 여지가 없고, dirfd 는 이미 커널이 루트 안임을 보장한 것이다.
+
+### mode 변경은 이름이 아니라 연 inode 에
+
+위 논리는 **이름 자체**에 작용하는 호출에만 성립한다. `fchmodat` 은 마지막 컴포넌트가 심볼릭 링크면 따라가므로, 부모가 루트 안이어도 링크가 가리키는 루트 밖의 파일이 바뀐다. 그래서 `CHMOD` 는 대상 자체를 `openat2(O_PATH|O_NOFOLLOW)` 로 열고 그 fd 의 inode 를 `/proc/self/fd/N` 을 통해 바꾼다. `MKDIR` 이 setgid 를 붙일 때도 방금 만든 이름을 `O_PATH|O_DIRECTORY|O_NOFOLLOW` 로 열어 같은 방식으로 한다.
+
+- 대상이 심볼릭 링크면 `EOPNOTSUPP`. 링크에는 자기 mode 가 없다. 링크가 루트 안을 가리켜도 같다.
+- `O_RDONLY` + `fchmod` 가 아닌 이유: 소유자가 읽을 수 없는 파일(`0200`, `0000`)의 mode 를 바꿀 수 없게 된다. `O_PATH` fd 에는 `fchmod` 가 `EBADF` 다.
+- `/proc` 이 마운트되어 있어야 한다. `fchmodat2(AT_SYMLINK_NOFOLLOW)` 는 Linux 6.6 과 그 syscall 을 아는 seccomp 프로필이 필요해 호스트마다 동작이 달라지므로 쓰지 않는다.
 
 ---
 
@@ -105,14 +123,14 @@ openat2(rootfd, rel, &{ .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS })
 
 | op | 인자 | 결과 | 비고 |
 |---|---|---|---|
-| `OPEN` | `path`, `flags`, `mode` | fd | `O_CREAT` 포함. `openat2` 가 직접 해석 |
+| `OPEN` | `path`, `flags`, `mode` | fd | `O_CREAT` 포함. `openat2` 가 직접 해석. 일반 파일·디렉터리가 아니면 `EOPNOTSUPP` (§3) |
 | `MKDIR` | `path`, `mode` | — | 부모 dirfd + base |
 | `UNLINK` | `path` | — | 〃 |
 | `RMDIR` | `path` | — | 〃 |
 | `RENAME` | `path`, `path2`, `flags` | — | `renameat2`. `RENAME_NOREPLACE` 등 |
 | `LINK` | `path`, `path2` | — | 휴지통 규약이 쓴다 |
 | `STAT` | `path`, `flags` | stat | `flags` 비트 0 = 심볼릭 링크를 따라가지 않음 |
-| `CHMOD` | `path`, `mode` | — | `O_PATH` + `/proc/self/fd/N` |
+| `CHMOD` | `path`, `mode` | — | `O_PATH` + `/proc/self/fd/N` (§3). 심볼릭 링크는 `EOPNOTSUPP` |
 | `SETXATTR` | `path`, `name`, `value` | — | |
 | `READDIR` | `path`, `flags` | 엔트리 목록 | `flags` 비트 1 = 각 엔트리의 stat 포함 |
 

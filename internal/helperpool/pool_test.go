@@ -389,3 +389,144 @@ func TestConcurrentUsersDoNotRaceOverHelpers(t *testing.T) {
 		t.Errorf("spawned %d helpers for 3 users, want 3", sp.count())
 	}
 }
+
+// resolverFunc is a Resolver that is just a function.
+type resolverFunc func(ctx context.Context, user string) (Creds, error)
+
+func (f resolverFunc) Resolve(ctx context.Context, user string) (Creds, error) { return f(ctx, user) }
+
+// An eviction says that what was known about the user no longer holds, and a
+// lookup still running then was asked before the change. Starting a helper with
+// its answer would hand back the access that was just taken away, for as long
+// as CredsTTL.
+func TestEvictDuringALookupDiscardsItsAnswer(t *testing.T) {
+	before := Creds{UID: 3001, GID: 3001, Groups: []uint32{3001, 10001}}
+	after := Creds{UID: 3001, GID: 3001, Groups: []uint32{3001}}
+
+	for name, ttl := range map[string]time.Duration{
+		"no helper yet":              time.Hour,
+		"refreshing a running one's": time.Nanosecond,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, sp, _ := newPool(t, Config{CredsTTL: ttl})
+			current, evict := before, true
+			p.cfg.Resolver = resolverFunc(func(_ context.Context, user string) (Creds, error) {
+				answer := current
+				if evict {
+					evict, current = false, after
+					p.Evict(user)
+				}
+				return answer, nil
+			})
+			if ttl == time.Nanosecond {
+				evict = false
+				statDot(t, p, "alice")
+				evict = true
+			}
+
+			statDot(t, p, "alice")
+
+			p.mu.Lock()
+			got := p.helpers["alice"].helper.Creds()
+			p.mu.Unlock()
+			if !got.SameGroups(after) {
+				t.Errorf("the helper holds groups %v, want %v as they are after the eviction", got.Groups, after.Groups)
+			}
+			if last := sp.specs[len(sp.specs)-1].Creds; !last.SameGroups(after) {
+				t.Errorf("the last helper was started with groups %v", last.Groups)
+			}
+		})
+	}
+}
+
+// A request that saw a fresh entry looks nothing up. If the entry is gone by the
+// time it comes back for it, it holds no credentials at all, and must go and get
+// them rather than ask for a helper as nobody in particular, which is root.
+func TestEvictBetweenLookingAndTakingResolvesAgain(t *testing.T) {
+	p, sp, res := newPool(t, Config{CredsTTL: time.Hour})
+	statDot(t, p, "alice")
+
+	evict := true
+	p.cfg.unlocked = func() {
+		if evict {
+			evict = false
+			p.Evict("alice")
+		}
+	}
+	statDot(t, p, "alice")
+
+	if sp.count() != 2 {
+		t.Fatalf("spawned %d helpers, want 2", sp.count())
+	}
+	if got := sp.specs[1].Creds; got.UID != 3001 {
+		t.Errorf("the second helper was started as uid %d, want 3001", got.UID)
+	}
+	if res.calls != 2 {
+		t.Errorf("resolver called %d times, want 2", res.calls)
+	}
+}
+
+// Evictions that never stop coming must end in an error: the answers cannot be
+// used, and a request cannot go on asking for ever.
+func TestEndlessEvictionFailsTheRequest(t *testing.T) {
+	p, sp, res := newPool(t, Config{})
+	calls := 0
+	p.cfg.Resolver = resolverFunc(func(ctx context.Context, user string) (Creds, error) {
+		calls++
+		p.Evict(user)
+		return res.Resolve(ctx, user)
+	})
+
+	if _, _, err := p.Do(context.Background(), "alice", &wire.Request{Op: wire.OpStat, Path: "."}); err == nil {
+		t.Fatal("expected an error when every lookup is overtaken by an eviction")
+	}
+	if sp.count() != 0 {
+		t.Errorf("spawned %d helpers with credentials known to be stale", sp.count())
+	}
+	if calls != acquireAttempts {
+		t.Errorf("resolver called %d times, want %d", calls, acquireAttempts)
+	}
+}
+
+// A helper retired while it is busy is stopped by whoever ends its last request.
+// By then the user may well have a new one, which says nothing about the old: it
+// still runs with the groups it was retired for, and nobody else will stop it.
+func TestARetiredHelperIsStoppedWhenItsLastRequestEnds(t *testing.T) {
+	for name, retire := range map[string]func(*Pool, *staticResolver){
+		"evicted": func(p *Pool, _ *staticResolver) { p.Evict("alice") },
+		"replaced on a group change": func(p *Pool, res *staticResolver) {
+			res.set("alice", Creds{UID: 3001, GID: 3001, Groups: []uint32{3001}})
+			p.mu.Lock()
+			p.helpers["alice"].credsAt = time.Time{} // due for another lookup
+			p.mu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, sp, res := newPool(t, Config{CredsTTL: time.Hour})
+			first, err := p.acquire(context.Background(), "alice")
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := p.acquire(context.Background(), "alice")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			retire(p, res)
+			statDot(t, p, "alice")
+			if sp.count() != 2 {
+				t.Fatalf("spawned %d helpers, want 2", sp.count())
+			}
+
+			p.release(first)
+			if sp.stopped(0) {
+				t.Fatal("the retired helper was stopped with a request still in flight")
+			}
+			p.release(second)
+			waitStopped(t, sp, 0, "the retired helper is still running after its last request ended")
+			if sp.stopped(1) {
+				t.Error("the user's new helper was stopped along with the old one")
+			}
+		})
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -250,6 +251,121 @@ func TestFailedWriteLeavesTheTargetAlone(t *testing.T) {
 	assertNoTempFiles(t, root, "homes/alice")
 }
 
+// doerFunc is a Doer that steps in front of another: a disk that is full, or a
+// reply that never comes, is not something a real helper can be asked for.
+type doerFunc func(ctx context.Context, user string, req *wire.Request) (*wire.Response, *os.File, error)
+
+func (f doerFunc) Do(ctx context.Context, user string, req *wire.Request) (*wire.Response, *os.File, error) {
+	return f(ctx, user, req)
+}
+
+// A disk that fills up while the content is being copied is the kernel's verdict
+// as much as one that refuses the create, and has to reach the caller as one.
+// It comes from the descriptor and not from the helper, so nothing had put it in
+// the form the rest of them have.
+func TestDiskFullDuringTheCopyIsAnErrno(t *testing.T) {
+	fs, root := newFS(t)
+	under := fs.Pool
+	var created, unlinked []string
+	fs.Pool = doerFunc(func(ctx context.Context, user string, req *wire.Request) (*wire.Response, *os.File, error) {
+		resp, file, err := under.Do(ctx, user, req)
+		switch {
+		case req.Op == wire.OpOpen && req.Flags&unix.O_CREAT != 0 && file != nil:
+			created = append(created, req.Path)
+			file.Close()
+			// Opens like any file, and every write to it is ENOSPC.
+			if file, err = os.OpenFile("/dev/full", os.O_WRONLY, 0); err != nil {
+				t.Fatal(err)
+			}
+		case req.Op == wire.OpUnlink:
+			unlinked = append(unlinked, req.Path)
+		}
+		return resp, file, err
+	})
+
+	const p = "homes/alice/x.txt"
+	err := fs.Write(context.Background(), "alice", p, strings.NewReader("content"), 0o600)
+	var e *Errno
+	if !errors.As(err, &e) {
+		t.Fatalf("err = %#v, want an *Errno", err)
+	}
+	if e.Err != unix.ENOSPC || e.Op != "write" || e.Path != p {
+		t.Errorf("err = %+v, want ENOSPC from writing %s", e, p)
+	}
+	if len(created) != 1 || !slices.Equal(created, unlinked) {
+		t.Errorf("created %v and removed %v; want the one temp file, removed", created, unlinked)
+	}
+	assertNoTempFiles(t, root, "homes/alice")
+}
+
+// The commonest failed upload is a client that went away, and then the request's
+// context is over by the time there is something to clean up. The temp file has
+// to go all the same, so the unlink cannot be sent on that context.
+func TestAnInterruptedUploadRemovesItsTempFile(t *testing.T) {
+	const p = "homes/alice/x.txt"
+
+	for _, tt := range []struct {
+		name     string
+		inCreate bool // else while the content is being copied
+	}{
+		{"during the copy", false},
+		// The helper made the file, and the reply was no longer waited for.
+		{"during the create", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fs, root := newFS(t)
+			under := fs.Pool
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var created, unlinked []string
+			fs.Pool = doerFunc(func(ctx context.Context, user string, req *wire.Request) (*wire.Response, *os.File, error) {
+				if req.Op == wire.OpUnlink {
+					unlinked = append(unlinked, req.Path)
+					if err := ctx.Err(); err != nil {
+						t.Errorf("the unlink was sent on a context already over: %v", err)
+					}
+					if _, ok := ctx.Deadline(); !ok {
+						t.Error("the unlink has no time limit: a helper that never answers would hold the request for good")
+					}
+				}
+				resp, file, err := under.Do(ctx, user, req)
+				if req.Op == wire.OpOpen && req.Flags&unix.O_CREAT != 0 {
+					created = append(created, req.Path)
+					if tt.inCreate {
+						file.Close()
+						cancel()
+						return nil, nil, ctx.Err()
+					}
+				}
+				return resp, file, err
+			})
+
+			err := fs.Write(ctx, "alice", p, io.MultiReader(
+				strings.NewReader("partial"), cancelReader{ctx, cancel},
+			), 0o600)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("err = %v, want the cancellation", err)
+			}
+			if len(created) != 1 || !slices.Equal(created, unlinked) {
+				t.Errorf("created %v and removed %v; want the one temp file, removed", created, unlinked)
+			}
+			assertNoTempFiles(t, root, "homes/alice")
+		})
+	}
+}
+
+// cancelReader is the body of a client that went away.
+type cancelReader struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (r cancelReader) Read([]byte) (int, error) {
+	r.cancel()
+	return 0, r.ctx.Err()
+}
+
 func TestRemoveMovesToTrashAndEmptyingActuallyDeletes(t *testing.T) {
 	fs, root := newFS(t)
 	ctx := context.Background()
@@ -280,6 +396,64 @@ func TestRemoveMovesToTrashAndEmptyingActuallyDeletes(t *testing.T) {
 	}
 	if got := trashOf(t, root, "homes/alice"); len(got) != 0 {
 		t.Errorf("trash = %v, want empty", got)
+	}
+}
+
+// Only the domain's own trash is where a delete is for good. Anybody can have a
+// folder called `.trash` further down — made over SMB, or carried in with a tree
+// copied from elsewhere — and deleting from that one is deleting a file, which
+// has to be as recoverable as deleting it from anywhere else.
+func TestOnlyADomainsOwnTrashDeletesForGood(t *testing.T) {
+	fs, root := shareFS(t)
+	ctx := context.Background()
+	put := func(p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(root, path.Dir(p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, p), []byte(content), 0o660); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tt := range []struct{ name, p, domain string }{
+		{"a folder that only has the name", "teams/design/sub/.trash/a.txt", "teams/design"},
+		{"one inside a share", "teams/design/proj/sub/.trash/b.txt", "teams/design/proj"},
+		// Not where a deleted file is put, so not a second delete of one either.
+		{"a folder inside the trash", "homes/alice/.trash/old/c.txt", "homes/alice"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			put(tt.p, "kept")
+			if err := fs.Remove(ctx, "alice", tt.p); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(root, tt.p)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s is still there: %v", tt.p, err)
+			}
+			kept, _ := filepath.Glob(filepath.Join(root, tt.domain, TrashDir, "*_"+path.Base(tt.p)))
+			if len(kept) != 1 {
+				t.Fatalf("%s holds %v; want the deleted %s", tt.domain+"/"+TrashDir, trashOf(t, root, tt.domain), tt.p)
+			}
+			if b, err := os.ReadFile(kept[0]); err != nil || string(b) != "kept" {
+				t.Errorf("trashed copy = %q, %v", b, err)
+			}
+		})
+	}
+
+	for _, tt := range []struct{ name, p, domain string }{
+		{"a team's trash", "teams/ops/.trash/a.txt", "teams/ops"},
+		{"however it is spelled", "teams/ops//.trash/./a.txt", "teams/ops"},
+		{"a share's trash", "teams/ops/collab/proj/.trash/b.txt", "teams/ops/collab/proj"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			put(tt.p, "gone")
+			if err := fs.Remove(ctx, "alice", tt.p); err != nil {
+				t.Fatal(err)
+			}
+			if got := trashOf(t, root, tt.domain); len(got) != 0 {
+				t.Errorf("%s = %v; want it empty", tt.domain+"/"+TrashDir, got)
+			}
+		})
 	}
 }
 
@@ -653,5 +827,16 @@ func TestShareRootsCannotBeMovedOrDeleted(t *testing.T) {
 		if err := fs.Move(ctx, "alice", p, path.Join(path.Dir(path.Clean(p)), "renamed")); !errors.Is(err, ErrShareRoot) {
 			t.Errorf("Move(%q) = %v; want ErrShareRoot", p, err)
 		}
+	}
+}
+
+// EOPNOTSUPP has two readings, and this one is not a refusal: a filesystem that
+// cannot store an ACL has a file without one.
+func TestAFilesystemWithoutACLsHasNone(t *testing.T) {
+	fs := &FS{Pool: doerFunc(func(context.Context, string, *wire.Request) (*wire.Response, *os.File, error) {
+		return &wire.Response{Errno: uint32(unix.EOPNOTSUPP)}, nil, nil
+	})}
+	if has, err := fs.HasACL(context.Background(), "alice", "homes/alice/x.txt"); has || err != nil {
+		t.Errorf("HasACL = %v, %v; want no ACL and no error", has, err)
 	}
 }

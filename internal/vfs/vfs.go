@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lesomnus/darak/internal/wire"
@@ -28,6 +29,13 @@ const TrashDir = ".trash"
 // tmpPrefix marks a partial upload. A crash leaves one behind, and a cron sweep
 // removes them; the name has to be recognisable for that to be possible.
 const tmpPrefix = ".upload-"
+
+// cleanupTimeout bounds removing the temp file of an upload that failed. It is
+// done after the request it was for may be over, so nothing else would end it:
+// a helper that does not answer would hold the handler for good. An unlink is
+// immediate when it works at all, and one that is not leaves the file to the
+// sweep.
+const cleanupTimeout = 5 * time.Second
 
 // Errno is a kernel verdict, passed through so callers can map it to a status
 // code without this layer deciding what it means.
@@ -57,6 +65,22 @@ var ErrNoDomain = errors.New("vfs: not inside a permission domain")
 // the mount into the trash with it, where the receiving team keeps writing into
 // a folder nobody can find. Ending a share is done in the roster.
 var ErrShareRoot = errors.New("vfs: a shared folder, or a folder holding one, cannot be moved or deleted")
+
+// contentError puts a failure to store a file's content in the form every other
+// kernel verdict has.
+//
+// Content is written through the descriptor, in this process, so what the kernel
+// says about it comes back inside an *os.PathError and not in a reply from the
+// helper. A full disk is met here far more often than at the create. Anything
+// that carries no errno is the source's own — an upload cut short, one over its
+// limit — and is passed on for the caller to recognise.
+func contentError(p string, err error) error {
+	var code syscall.Errno
+	if errors.As(err, &code) {
+		return &Errno{Op: "write", Path: p, Err: code}
+	}
+	return err
+}
 
 func errnoOf(op, p string, code uint32) error {
 	if code == 0 {
@@ -470,6 +494,9 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 		Flags: unix.O_CREAT | unix.O_EXCL | unix.O_WRONLY, Mode: mode,
 	})
 	if err != nil {
+		// No reply is not a refusal: the request may have been sent, and the file
+		// made, before the wait for it was given up.
+		f.discard(ctx, user, tmp)
 		return err
 	}
 	if !resp.OK() {
@@ -480,20 +507,20 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 		// the only thing to clean up.
 		if err != nil {
 			file.Close()
-			_ = f.unlink(ctx, user, tmp)
+			f.discard(ctx, user, tmp)
 		}
 	}()
 
 	// 2. Content, then fsync: a rename that publishes a name whose data is not on
 	// disk turns a crash into a zero-length file where the old one used to be.
 	if _, err = io.Copy(file, src); err != nil {
-		return err
+		return contentError(p, err)
 	}
 	if err = file.Sync(); err != nil {
-		return err
+		return contentError(p, err)
 	}
 	if err = file.Close(); err != nil {
-		return err
+		return contentError(p, err)
 	}
 
 	// 3. Pin the current version in the trash. The target keeps existing.
@@ -517,6 +544,18 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 	}
 	f.note(ctx, user, "write", p, "")
 	return nil
+}
+
+// discard removes the temp file of an upload that failed.
+//
+// The usual reason for failing is that the client went away, which is also what
+// ends ctx, so the unlink is sent on a context of its own. Whether it worked is
+// not reported: the upload's own error is the one that matters, and there may
+// have been no file.
+func (f *FS) discard(ctx context.Context, user, tmp string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	_ = f.unlink(ctx, user, tmp)
 }
 
 // linkToTrash hard-links the current version of p into its domain's trash.
@@ -601,7 +640,15 @@ func (f *FS) Remove(ctx context.Context, user, p string) error {
 	if err := f.guardShares(ctx, p); err != nil {
 		return err
 	}
-	if path.Base(path.Dir(p)) == TrashDir {
+	// This domain's trash and no other folder of that name. `.trash` is a name
+	// anybody can give a folder, over SMB or by copying a tree in, and going by
+	// the name alone made a delete inside one of those final without saying so.
+	// Cleaned for the comparison only: the helper is still sent p as it came.
+	//
+	// A file in a folder inside the trash is not directly in it, and is moved to
+	// the top of the trash like any other delete, which errs on the side of
+	// keeping it.
+	if path.Dir(path.Clean(p)) == path.Join(domain, TrashDir) {
 		// Already in the trash: emptying it has to actually remove things.
 		if err := f.unlink(ctx, user, p); err != nil {
 			return err

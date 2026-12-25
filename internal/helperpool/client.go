@@ -174,8 +174,21 @@ func (c *Client) Do(ctx context.Context, req *wire.Request) (*wire.Response, *os
 		return r.resp, r.file, nil
 
 	case <-ctx.Done():
-		// Leave the id registered: the reply may still arrive, and readLoop needs
-		// to find it in order to close any descriptor that comes with it.
+		// Whoever takes the id out of pending is the one to deal with the reply.
+		// Taken out here, readLoop finds no caller for one that still arrives and
+		// closes its descriptor, and one that never arrives leaves nothing behind.
+		c.mu.Lock()
+		_, waiting := c.pending[req.ID]
+		delete(c.pending, req.ID)
+		c.mu.Unlock()
+		if !waiting {
+			// readLoop took it first, so the reply is in the channel or about to
+			// be, or shutdown closed the channel. The receive does not block for
+			// long either way, and nobody else will close the descriptor.
+			if r := <-ch; r.file != nil {
+				r.file.Close()
+			}
+		}
 		return nil, nil, ctx.Err()
 	}
 }
