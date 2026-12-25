@@ -298,6 +298,74 @@ func TestDiskFullDuringTheCopyIsAnErrno(t *testing.T) {
 	assertNoTempFiles(t, root, "homes/alice")
 }
 
+// The commonest failed upload is a client that went away, and then the request's
+// context is over by the time there is something to clean up. The temp file has
+// to go all the same, so the unlink cannot be sent on that context.
+func TestAnInterruptedUploadRemovesItsTempFile(t *testing.T) {
+	const p = "homes/alice/x.txt"
+
+	for _, tt := range []struct {
+		name     string
+		inCreate bool // else while the content is being copied
+	}{
+		{"during the copy", false},
+		// The helper made the file, and the reply was no longer waited for.
+		{"during the create", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fs, root := newFS(t)
+			under := fs.Pool
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var created, unlinked []string
+			fs.Pool = doerFunc(func(ctx context.Context, user string, req *wire.Request) (*wire.Response, *os.File, error) {
+				if req.Op == wire.OpUnlink {
+					unlinked = append(unlinked, req.Path)
+					if err := ctx.Err(); err != nil {
+						t.Errorf("the unlink was sent on a context already over: %v", err)
+					}
+					if _, ok := ctx.Deadline(); !ok {
+						t.Error("the unlink has no time limit: a helper that never answers would hold the request for good")
+					}
+				}
+				resp, file, err := under.Do(ctx, user, req)
+				if req.Op == wire.OpOpen && req.Flags&unix.O_CREAT != 0 {
+					created = append(created, req.Path)
+					if tt.inCreate {
+						file.Close()
+						cancel()
+						return nil, nil, ctx.Err()
+					}
+				}
+				return resp, file, err
+			})
+
+			err := fs.Write(ctx, "alice", p, io.MultiReader(
+				strings.NewReader("partial"), cancelReader{ctx, cancel},
+			), 0o600)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("err = %v, want the cancellation", err)
+			}
+			if len(created) != 1 || !slices.Equal(created, unlinked) {
+				t.Errorf("created %v and removed %v; want the one temp file, removed", created, unlinked)
+			}
+			assertNoTempFiles(t, root, "homes/alice")
+		})
+	}
+}
+
+// cancelReader is the body of a client that went away.
+type cancelReader struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (r cancelReader) Read([]byte) (int, error) {
+	r.cancel()
+	return 0, r.ctx.Err()
+}
+
 func TestRemoveMovesToTrashAndEmptyingActuallyDeletes(t *testing.T) {
 	fs, root := newFS(t)
 	ctx := context.Background()

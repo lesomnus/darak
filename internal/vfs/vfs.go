@@ -30,6 +30,13 @@ const TrashDir = ".trash"
 // removes them; the name has to be recognisable for that to be possible.
 const tmpPrefix = ".upload-"
 
+// cleanupTimeout bounds removing the temp file of an upload that failed. It is
+// done after the request it was for may be over, so nothing else would end it:
+// a helper that does not answer would hold the handler for good. An unlink is
+// immediate when it works at all, and one that is not leaves the file to the
+// sweep.
+const cleanupTimeout = 5 * time.Second
+
 // Errno is a kernel verdict, passed through so callers can map it to a status
 // code without this layer deciding what it means.
 type Errno struct {
@@ -487,6 +494,9 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 		Flags: unix.O_CREAT | unix.O_EXCL | unix.O_WRONLY, Mode: mode,
 	})
 	if err != nil {
+		// No reply is not a refusal: the request may have been sent, and the file
+		// made, before the wait for it was given up.
+		f.discard(ctx, user, tmp)
 		return err
 	}
 	if !resp.OK() {
@@ -497,7 +507,7 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 		// the only thing to clean up.
 		if err != nil {
 			file.Close()
-			_ = f.unlink(ctx, user, tmp)
+			f.discard(ctx, user, tmp)
 		}
 	}()
 
@@ -534,6 +544,18 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 	}
 	f.note(ctx, user, "write", p, "")
 	return nil
+}
+
+// discard removes the temp file of an upload that failed.
+//
+// The usual reason for failing is that the client went away, which is also what
+// ends ctx, so the unlink is sent on a context of its own. Whether it worked is
+// not reported: the upload's own error is the one that matters, and there may
+// have been no file.
+func (f *FS) discard(ctx context.Context, user, tmp string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	_ = f.unlink(ctx, user, tmp)
 }
 
 // linkToTrash hard-links the current version of p into its domain's trash.
