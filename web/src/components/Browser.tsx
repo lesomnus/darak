@@ -9,6 +9,7 @@ import { useWindowVirtual } from '../lib/useVirtual'
 import { useViewPrefs } from '../lib/useViewPrefs'
 import { useDeepSearch } from '../lib/useDeepSearch'
 import { latestFor } from '../lib/latest'
+import { removeFailure, removeQuestion } from '../lib/removing'
 import { DeepResults } from './DeepResults'
 import { FileRow, type Row } from './FileRow'
 import { ViewControls } from './ViewControls'
@@ -283,17 +284,12 @@ export function Browser({
   )
 
   async function remove(entry: Entry) {
-    const ok = await dialogs.confirm(
-      inTrash
-        ? { title: '완전히 지울까요?', message: `"${entry.name}"을(를) 되돌릴 수 없이 지웁니다.`, danger: true, confirmLabel: '완전히 지우기' }
-        : { title: '휴지통으로 보낼까요?', message: `"${entry.name}"을(를) 휴지통으로 보냅니다.`, confirmLabel: '휴지통으로' },
-    )
-    if (!ok) return
+    if (!(await dialogs.confirm(removeQuestion(entry, inTrash)))) return
     try {
       await api.remove(path + '/' + entry.name)
       await reload()
     } catch (e) {
-      onError(e instanceof Error ? e.message : '지우지 못했습니다.')
+      onError(removeFailure(e, entry, inTrash))
     }
   }
 
