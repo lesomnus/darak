@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -96,6 +97,19 @@ type Config struct {
 // either (see ready).
 const askTimeout = 10 * time.Second
 
+// signatures are the algorithms whose signature shows who made a token: made
+// with a key only the provider has, and checked with the one it publishes.
+//
+// What the provider advertises is held against this list and never taken as it
+// stands. `none` is a signature by nobody, and an HMAC is checked with the secret
+// it was made with, so whoever can check one can make one.
+var signatures = []string{
+	oidc.RS256, oidc.RS384, oidc.RS512,
+	oidc.ES256, oidc.ES384, oidc.ES512,
+	oidc.PS256, oidc.PS384, oidc.PS512,
+	oidc.EdDSA,
+}
+
 // multiTenantPaths are the Microsoft endpoints whose issuer identifies no
 // particular directory.
 var multiTenantPaths = []string{"/common/", "/organizations/", "/consumers/"}
@@ -109,6 +123,9 @@ type Provider struct {
 	oauth    *oauth2.Config
 	verifier *oidc.IDTokenVerifier
 	keys     oidc.KeySet
+	// algs is what the provider says it signs with, of what is taken at all, and
+	// is empty where it says nothing usable.
+	algs []string
 	// finding is closed when the discovery now under way has ended, and is nil
 	// when none is.
 	finding chan struct{}
@@ -214,7 +231,7 @@ func (p *Provider) ready(ctx context.Context) (*oauth2.Config, *oidc.IDTokenVeri
 // The lock is not held while the provider is being asked: what waits for the
 // lock cannot be told to stop waiting.
 func (p *Provider) discover(ctx context.Context, finding chan struct{}) {
-	oauth, verifier, keys, err := p.find(ctx)
+	found, err := p.find(ctx)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -225,34 +242,46 @@ func (p *Provider) discover(ctx context.Context, finding chan struct{}) {
 		p.nextTry = time.Now().Add(p.cfg.Retry)
 		return
 	}
-	p.oauth, p.verifier, p.keys = oauth, verifier, keys
+	p.oauth, p.verifier, p.keys, p.algs = found.oauth, found.verifier, found.keys, found.algs
 	p.lastErr = nil
 }
 
-// find asks the provider for its metadata, and makes of it what a sign-in and a
-// token are checked with.
-func (p *Provider) find(ctx context.Context) (*oauth2.Config, *oidc.IDTokenVerifier, oidc.KeySet, error) {
+// metadata is what a provider's discovery document comes to: what a sign-in and
+// a token are checked with.
+type metadata struct {
+	oauth    *oauth2.Config
+	verifier *oidc.IDTokenVerifier
+	keys     oidc.KeySet
+	algs     []string
+}
+
+// find asks the provider for its metadata.
+func (p *Provider) find(ctx context.Context) (*metadata, error) {
 	provider, err := oidc.NewProvider(p.ctx(ctx), p.cfg.Issuer)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	var found struct {
-		Keys string `json:"jwks_uri"`
+		Keys string   `json:"jwks_uri"`
+		Algs []string `json:"id_token_signing_alg_values_supported"`
 	}
 	if err := provider.Claims(&found); err != nil || found.Keys == "" {
-		return nil, nil, nil, fmt.Errorf("the provider says nowhere its keys are: %v", err)
+		return nil, fmt.Errorf("the provider says nowhere its keys are: %v", err)
 	}
-	scopes := append([]string{oidc.ScopeOpenID, "profile", "email"}, p.cfg.Scopes...)
-	return &oauth2.Config{
+	return &metadata{
+		oauth: &oauth2.Config{
 			ClientID:     p.cfg.ClientID,
 			ClientSecret: p.cfg.ClientSecret,
 			Endpoint:     provider.Endpoint(),
 			RedirectURL:  p.cfg.RedirectURL,
-			Scopes:       scopes,
+			Scopes:       append([]string{oidc.ScopeOpenID, "profile", "email"}, p.cfg.Scopes...),
 		},
-		provider.Verifier(&oidc.Config{ClientID: p.cfg.ClientID}),
-		oidc.NewRemoteKeySet(p.ctx(context.Background()), found.Keys),
-		nil
+		verifier: provider.Verifier(&oidc.Config{ClientID: p.cfg.ClientID}),
+		keys:     oidc.NewRemoteKeySet(p.ctx(context.Background()), found.Keys),
+		algs: slices.DeleteFunc(found.Algs, func(alg string) bool {
+			return !slices.Contains(signatures, alg)
+		}),
+	}, nil
 }
 
 // Warm attempts discovery once, so a misconfigured issuer is reported at

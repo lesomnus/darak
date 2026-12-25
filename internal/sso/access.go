@@ -37,7 +37,11 @@ func (p *Provider) Access(ctx context.Context, raw, audience string) (*Access, e
 	ctx = p.ctx(ctx)
 
 	keys := &heard{KeySet: p.keys}
-	tok, err := oidc.NewVerifier(p.cfg.Issuer, keys, &oidc.Config{ClientID: audience}).Verify(ctx, raw)
+	// Said, because the library knows it only of the verifier it makes for ID
+	// tokens and takes nothing but RS256 here: people would sign in, and every
+	// token of an issuer that signs otherwise would be refused.
+	want := &oidc.Config{ClientID: audience, SupportedSigningAlgs: p.algs}
+	tok, err := oidc.NewVerifier(p.cfg.Issuer, keys, want).Verify(ctx, raw)
 	if err != nil {
 		if keys.unreachable() {
 			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
