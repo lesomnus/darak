@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lesomnus/darak/internal/share"
 	"github.com/lesomnus/darak/internal/vfs"
@@ -261,5 +263,111 @@ func TestAnUnsupportedKindOfFileIs400(t *testing.T) {
 	writeFSError(rec, &vfs.Errno{Op: "open", Path: "homes/alice/fifo", Err: unix.EOPNOTSUPP})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("EOPNOTSUPP = %d %s, want 400", rec.Code, rec.Body)
+	}
+}
+
+// filesDownloads is each way to download homes/alice/f.txt, as a function that
+// does it.
+func filesDownloads(t *testing.T, h *harness) map[string]func() *httptest.ResponseRecorder {
+	t.Helper()
+	c := h.login("alice")
+	link := createShare(t, h, c, "homes/alice/f.txt", "")
+	return map[string]func() *httptest.ResponseRecorder{
+		"api":  func() *httptest.ResponseRecorder { return h.do("GET", "/api/files/homes/alice/f.txt", nil, c) },
+		"dav":  func() *httptest.ResponseRecorder { return h.dav("GET", "/dav/homes/alice/f.txt", "rt_read", "") },
+		"link": func() *httptest.ResponseRecorder { return h.do("GET", "/s/"+link.Token, nil, nil) },
+	}
+}
+
+// filesValidators is what a file's ETag and Last-Modified have to be, worked out
+// from the disk and not by the code that is under test.
+func filesValidators(t *testing.T, p string) (etag, modified string) {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Stat(p, &st); err != nil {
+		t.Fatal(err)
+	}
+	hex := func(v int64) string { return strconv.FormatInt(v, 16) }
+	etag = `"` + hex(int64(st.Ino)) + "-" + hex(st.Size) + "-" + hex(st.Mtim.Sec) + "." + hex(st.Mtim.Nsec) + `"`
+	return etag, time.Unix(st.Mtim.Sec, 0).UTC().Format(http.TimeFormat)
+}
+
+// Every client that holds a copy holds the ETag it was given with it. Writing it
+// any other way, for a file that has not changed, would have each of them
+// download everything again.
+func TestTheETagOfAnUnchangedFileStaysWhatItWas(t *testing.T) {
+	h, _ := filesHarness(t, 0)
+	p := filepath.Join(h.root, "homes/alice/f.txt")
+	if err := os.WriteFile(p, []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 8, 8, 13, 22, 5, 1234567, time.UTC)
+	if err := os.Chtimes(p, at, at); err != nil {
+		t.Fatal(err)
+	}
+	etag, modified := filesValidators(t, p)
+	for name, get := range filesDownloads(t, h) {
+		rec := get()
+		if got := rec.Header().Get("ETag"); rec.Code != http.StatusOK || got != etag {
+			t.Errorf("%s: %d, ETag = %s, want %s", name, rec.Code, got, etag)
+		}
+		if got := rec.Header().Get("Last-Modified"); got != modified {
+			t.Errorf("%s: Last-Modified = %s, want %s", name, got, modified)
+		}
+	}
+	// And a folder's listing gives the same one.
+	v := h.propfind("/dav/homes/alice/f.txt", "0", "")
+	if got := v.Responses[0].Propstat[0].Prop.ETag; got == nil || *got != etag {
+		t.Errorf("PROPFIND's ETag = %v, want %s", got, etag)
+	}
+}
+
+// A write replaces the file by a rename, and one can land between looking at the
+// path and opening it. The validators have to be of the version that is sent:
+// the old ones on the new content have a client resume with half of each.
+func TestValidatorsAreOfTheVersionThatIsSent(t *testing.T) {
+	h, d := filesHarness(t, 0)
+	p := filepath.Join(h.root, "homes/alice/f.txt")
+	put := func(p, content string, at time.Time) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Date(2026, 8, 8, 13, 22, 5, 0, time.UTC)
+	put(p, "old", old)
+
+	for name, get := range filesDownloads(t, h) {
+		t.Run(name, func(t *testing.T) {
+			put(p, "old", old)
+			next := filepath.Join(h.root, "next")
+			put(next, "the new version", old.Add(time.Hour))
+			swapped := false
+			d.before = func(req *wire.Request) (*wire.Response, *os.File) {
+				if req.Op == wire.OpOpen && !swapped {
+					swapped = true
+					if err := os.Rename(next, p); err != nil {
+						t.Error(err)
+					}
+				}
+				return nil, nil
+			}
+			defer func() { d.before = nil }()
+
+			rec := get()
+			if !swapped || rec.Code != http.StatusOK || rec.Body.String() != "the new version" {
+				t.Fatalf("got %d %q (swapped: %v), want the new version", rec.Code, rec.Body, swapped)
+			}
+			etag, modified := filesValidators(t, p)
+			if got := rec.Header().Get("ETag"); got != etag {
+				t.Errorf("ETag = %s, want that of what was sent, %s", got, etag)
+			}
+			if got := rec.Header().Get("Last-Modified"); got != modified {
+				t.Errorf("Last-Modified = %s, want that of what was sent, %s", got, modified)
+			}
+		})
 	}
 }

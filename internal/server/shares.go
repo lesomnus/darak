@@ -275,8 +275,7 @@ func (s *Server) renderUnlock(w http.ResponseWriter, r *http.Request, token stri
 // — dropped from the team, the file deleted — the link stops working on its own,
 // with no bookkeeping to remember to do.
 func (s *Server) serveShared(w http.ResponseWriter, r *http.Request, l *share.Link) {
-	st, err := s.cfg.FS.Stat(r.Context(), l.Owner, l.Path)
-	if err != nil {
+	if _, err := s.cfg.FS.Stat(r.Context(), l.Owner, l.Path); err != nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -286,6 +285,12 @@ func (s *Server) serveShared(w http.ResponseWriter, r *http.Request, l *share.Li
 		return
 	}
 	defer f.Close()
+	// Of what was opened, and not of the path as it was a moment before.
+	st, err := statOpened(f)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
 
 	w.Header().Set("ETag", etagOf(st))
 	w.Header().Set("X-Content-Type-Options", "nosniff")

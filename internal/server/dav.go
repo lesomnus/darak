@@ -142,7 +142,7 @@ func (s *Server) davGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !isDir(st) {
-			s.serveFile(w, r, user, p, st)
+			s.serveFile(w, r, user, p)
 			return
 		}
 	}

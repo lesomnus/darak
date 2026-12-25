@@ -12,9 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lesomnus/darak/internal/activity"
@@ -465,7 +467,7 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		s.listDir(w, r, user, p)
 		return
 	}
-	s.serveFile(w, r, user, p, st)
+	s.serveFile(w, r, user, p)
 }
 
 // listPublicTeams answers the anonymous listing of the `teams` root with only
@@ -560,13 +562,18 @@ func (s *Server) listDir(w http.ResponseWriter, r *http.Request, user, p string)
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, user, p string, st *wire.Stat) {
+func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, user, p string) {
 	f, err := s.cfg.FS.Open(r.Context(), user, p)
 	if err != nil {
 		writeFSError(w, err)
 		return
 	}
 	defer f.Close()
+	st, err := statOpened(f)
+	if err != nil {
+		writeFSError(w, err)
+		return
+	}
 
 	// The descriptor is a ReadSeeker, so ServeContent handles Range, If-Range and
 	// If-Modified-Since. Reimplementing byte ranges is a classic source of
@@ -577,6 +584,35 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, user, p strin
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+urlEscape(path.Base(p)))
 	http.ServeContent(w, r, path.Base(p), modTime, f)
+}
+
+// statOpened is the state of the file that was opened, which is what the headers
+// about its content are made from.
+//
+// Not the state of the path, asked for beforehand: a write replaces the file by
+// a rename, and one that lands between the two requests leaves the old version's
+// ETag on the new version's bytes. A client resuming with If-Range would then
+// join pieces of both. A descriptor stays with the version it was opened on,
+// whatever becomes of the name.
+func statOpened(f *os.File) (*wire.Stat, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, fmt.Errorf("server: no stat for %q", f.Name())
+	}
+	return &wire.Stat{
+		Mode:      st.Mode,
+		UID:       st.Uid,
+		GID:       st.Gid,
+		Size:      st.Size,
+		MtimeSec:  st.Mtim.Sec,
+		MtimeNsec: uint32(st.Mtim.Nsec),
+		Ino:       st.Ino,
+		Nlink:     uint64(st.Nlink),
+	}, nil
 }
 
 // etagOf identifies a specific version of a file.

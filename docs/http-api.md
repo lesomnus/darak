@@ -337,7 +337,7 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 
 원본 바이트. `http.ServeContent` 에 위임하므로 **Range(206) / If-None-Match(304) / If-Modified-Since / 416 / 412** 가 전부 동작한다.
 
-핸들러가 붙이는 헤더: `ETag: "<ino>-<size>-<mtime>"` (전부 16진수), `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment; filename*=UTF-8''…`.
+핸들러가 붙이는 헤더: `ETag: "<ino>-<size>-<mtime>"` (전부 16진수), `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment; filename*=UTF-8''…`. `ETag` 와 `Last-Modified` 는 경로가 아니라 **실제로 연 파일**의 것이다 — 그 사이에 파일이 교체되어도 보낸 내용과 어긋나지 않는다.
 
 ### 4.3 DELETE 는 삭제가 아니다 ⚠
 
