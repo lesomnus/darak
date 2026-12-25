@@ -1295,6 +1295,15 @@ func writeFSError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "is a directory")
 	case unix.ENOTEMPTY:
 		writeError(w, http.StatusConflict, "directory is not empty")
+	case unix.EBUSY:
+		// Something is mounted there: a folder shared with another team, inside one
+		// that is being removed for good. Not to be answered as a fault, since what
+		// it takes is to end the share.
+		writeError(w, http.StatusConflict, "something in it is mounted from elsewhere")
+	case unix.ELOOP:
+		// Links that lead round in a circle, or any link at all on the way to a
+		// folder that is to be removed for good.
+		writeError(w, http.StatusBadRequest, "the path goes through a link")
 	case unix.EXDEV:
 		// RESOLVE_BENEATH answers this way when a path would leave the root.
 		writeError(w, http.StatusBadRequest, "path is outside the served tree")

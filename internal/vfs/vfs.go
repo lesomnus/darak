@@ -705,7 +705,17 @@ func (f *FS) Remove(ctx context.Context, user, p string) error {
 	// keeping it.
 	if f.isTrash(ctx, path.Dir(path.Clean(p))) {
 		// Already in the trash: emptying it has to actually remove things.
-		if err := f.unlink(ctx, user, p); err != nil {
+		err := f.unlink(ctx, user, p)
+		if isErrno(err, unix.EISDIR) {
+			// A folder goes with everything in it. The kernel says EISDIR only once it
+			// has found that this user may remove the name, so a folder they could
+			// not remove is not emptied first.
+			//
+			// Cleaned, because that is the path isTrash was asked about: with a `..`
+			// after a link in it, the one that came may lead somewhere else.
+			err = f.removeTree(ctx, user, path.Clean(p))
+		}
+		if err != nil {
 			return err
 		}
 		f.note(ctx, user, "delete", p, "")
@@ -776,6 +786,35 @@ func (f *FS) unlink(ctx context.Context, user, p string) error {
 		return err
 	}
 	return errnoOf("unlink", p, resp.Errno)
+}
+
+// removeTree removes a folder and everything in it, for good.
+//
+// Remove is its only caller, for a folder that is directly in the trash. The
+// helper does not know what a trash is, so that condition is all that stands
+// between this and somebody's home.
+//
+// The helper does it in pieces and says after each whether there is more. Going
+// back to the pool for every one is what lets a removal end: when the client has
+// gone, and when the user has been taken out of the team since, whose next
+// helper no longer has its group. What has been removed by then stays removed,
+// and deleting the folder again goes on from there.
+func (f *FS) removeTree(ctx context.Context, user, p string) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		resp, _, err := f.do(ctx, user, &wire.Request{Op: wire.OpRemoveTree, Path: p})
+		if err != nil {
+			return err
+		}
+		if !resp.OK() {
+			return errnoOf("removetree", p, resp.Errno)
+		}
+		if resp.Has&wire.HasMore == 0 {
+			return nil
+		}
+	}
 }
 
 // syncDir flushes a directory so a newly published name survives a crash.
