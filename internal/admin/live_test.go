@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lesomnus/darak/internal/helperpool"
 	"github.com/lesomnus/darak/internal/live"
@@ -398,5 +399,43 @@ func TestWithoutALiveLayerChangesAreRefused(t *testing.T) {
 	}
 	if _, err := a.Suspend(context.Background(), "root", "bob", ""); !errors.Is(err, ErrNoLive) {
 		t.Errorf("= %v, want ErrNoLive", err)
+	}
+}
+
+// Suspending an account that is suspended already is how an administrator tries
+// again to close its sessions, and says nothing new about why or since when. A
+// reason that is given does, and replaces only the reason.
+func TestSuspendingAgainKeepsWhenAndWhy(t *testing.T) {
+	a := liveAdmin(t)
+	ctx := context.Background()
+	first := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a.cfg.Now = func() time.Time { return first }
+	gen, err := a.Suspend(ctx, "root", "bob", "퇴사")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.Now = func() time.Time { return first.Add(time.Hour) }
+
+	for _, tc := range []struct {
+		reason, want string
+		wrote        bool
+	}{
+		{"", "퇴사", false},
+		{"  ", "퇴사", false},
+		{"퇴사", "퇴사", false},
+		{"계정 도용", "계정 도용", true},
+		{"", "계정 도용", false},
+	} {
+		if tc.wrote {
+			gen++
+		}
+		got, err := a.Suspend(ctx, "root", "bob", tc.reason)
+		if err != nil || got != gen {
+			t.Errorf("again with %q = generation %d, %v; want %d", tc.reason, got, err, gen)
+		}
+		us := overlayOf(t, a).Users
+		if len(us) != 1 || us[0].Reason != tc.want || !us[0].At.Equal(first) || us[0].By != "root" || us[0].Status != live.Suspended {
+			t.Errorf("again with %q: %+v, want %q since %v", tc.reason, us, tc.want, first)
+		}
 	}
 }

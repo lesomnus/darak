@@ -763,7 +763,7 @@ SMB 쪽 기록은 smbd 의 `full_audit` 로그를 읽어 만든다. 그 형식�
 
 이 서버가 그 자리에서 하는 것: 권한이 줄어든 사용자의 **헬퍼를 끝내고**(그룹을 기동 시점에 고정하므로), 정지된 계정의 **웹 세션을 모두 닫는다**. SMB 세션은 SMB 파드의 usersync 가 닫고 `closed_sessions` 로 보고한다.
 
-정지는 기록했는데 웹 세션을 닫지 못했으면 **503** `{"error", "code": "sessions-open"}` 이다. 정지는 그대로 반영되지만 그 계정의 쿠키는 만료까지 통한다. 같은 요청을 다시 보내는 것이 재시도다.
+정지는 기록했는데 웹 세션을 닫지 못했으면 **503** `{"error", "code": "sessions-open"}` 이다. 정지는 그대로 반영되지만 그 계정의 쿠키는 만료까지 통한다. 같은 요청을 다시 보내는 것이 재시도다. 이미 정지된 계정을 다시 정지해도 세션은 다시 닫고, 처음 정지한 시각과 사람은 그대로 두며 `reason` 은 비어 있지 않은 새 값을 줄 때만 바꾼다.
 
 `GET /api/admin/live` 는 `{"enabled", "generation", "source": {"roster_sha256","overlay_generation","issues"}, "pods", "overlay", "effective", "effective_error"?}` — `effective` 는 `usersync roster --annotated` 의 출력 그대로다. live 레이어가 없으면 쓰기 라우트는 모두 **409** 다.
 

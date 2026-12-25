@@ -326,3 +326,34 @@ func TestAnUnreadableRecordKeepsTheCookiesItCannotJudge(t *testing.T) {
 		ask(path, good, http.StatusOK, "the same cookie once it can be read")
 	}
 }
+
+// The retry need not say why again, and what was said the first time stays. The
+// sessions are closed by it all the same, though nothing is written.
+func TestTryingASuspensionAgainClosesSessionsAndKeepsTheReason(t *testing.T) {
+	h, epochs, _ := sessionHarness(t)
+	alice, bob := h.login("alice"), h.login("bob")
+	reason := func() any {
+		t.Helper()
+		var st struct {
+			Overlay struct {
+				Users []struct{ Name, Reason, At string }
+			}
+		}
+		if err := json.Unmarshal(h.do("GET", "/api/admin/live", nil, alice).Body.Bytes(), &st); err != nil || len(st.Overlay.Users) != 1 {
+			t.Fatalf("live = %+v, %v", st, err)
+		}
+		return st.Overlay.Users[0]
+	}
+	const path = "/api/admin/users/bob/suspend"
+	mend := sessionBreak(t, epochs)
+	sessionPost(t, h, alice, path, `{"suspended":true,"reason":"퇴사"}`, http.StatusServiceUnavailable)
+	was := reason()
+	sessionIs(t, h, bob, http.StatusOK, "not closed")
+
+	mend()
+	sessionPost(t, h, alice, path, `{"suspended":true}`, http.StatusOK)
+	sessionIs(t, h, bob, http.StatusUnauthorized, "after the retry")
+	if now := reason(); now != was {
+		t.Errorf("the suspension is %+v after the retry, and was %+v", now, was)
+	}
+}
