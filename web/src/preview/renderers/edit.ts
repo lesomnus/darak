@@ -20,8 +20,9 @@ import htmlWorker from 'monaco-editor/language/html/html.worker.js?worker'
 import tsWorker from 'monaco-editor/language/typescript/ts.worker.js?worker'
 
 import { api } from '../../api'
-import { binaryNotice } from '../binary'
-import { decodeText } from '../bytes'
+import { binaryNotice, notUtf8Notice } from '../binary'
+import { looksBinary } from '../bytes'
+import { decodeForEdit, encodeForSave } from '../encoding'
 import { language, type RenderCtx, type RendererModule } from '../registry'
 
 // Save reuses PUT /api/files, the write protocol: temp file, fsync, the old
@@ -69,15 +70,24 @@ function monacoLang(lang: string): string {
 const mod: RendererModule = {
   async mount(ctx: RenderCtx) {
     const bytes = await ctx.fetchBytes() // the whole file — you edit all of it
-    const { text: original, binary } = await decodeText(bytes)
+    const buf = new Uint8Array(await bytes.arrayBuffer())
 
     // Editing a binary as UTF-8 text and PUTting it back would corrupt the file.
     // Refuse rather than let a save mangle it — the same reason VS Code will not
     // open a binary in the text editor.
-    if (binary) {
+    if (looksBinary(buf)) {
       binaryNotice(ctx.el, '편집할')
       return () => ctx.el.replaceChildren()
     }
+
+    // Text in another encoding is refused for the same reason, and told apart
+    // because the person can see that it is text.
+    const decoded = decodeForEdit(buf)
+    if (decoded === null) {
+      notUtf8Notice(ctx.el)
+      return () => ctx.el.replaceChildren()
+    }
+    const { text: original, bom } = decoded
 
     const host = document.createElement('div')
     host.className = 'preview-editor'
@@ -96,7 +106,8 @@ const mod: RendererModule = {
     let saved = original
     const doSave = async () => {
       const text = editor.getValue()
-      await api.upload(ctx.file.path, new File([text], ctx.file.name, { type: 'text/plain' }))
+      const body = encodeForSave(text, bom)
+      await api.upload(ctx.file.path, new File([body], ctx.file.name, { type: 'text/plain' }))
       saved = text
       ctx.setDirty?.(false)
     }
