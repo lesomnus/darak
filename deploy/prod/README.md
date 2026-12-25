@@ -59,7 +59,7 @@ DARAK_BRAND_LOGO=/etc/darak/logo.svg
 
 ## 회사 계정으로 로그인 (SSO)
 
-선택입니다. `DARAK_OIDC_ISSUER`가 비어 있으면 버튼도 없고 `/api/sso/*`는 전부 404이며, 지금까지처럼 모두 비밀번호로 들어옵니다.
+선택입니다. `DARAK_OIDC_ISSUER`가 비어 있으면 버튼도 없고 `/api/sso/login`과 `/api/sso/callback`은 404이며(`/api/sso/notice`는 언제나 200이고, 이때는 늘 빈 답 `{"kind":""}`입니다), 지금까지처럼 모두 비밀번호로 들어옵니다.
 
 ```
 DARAK_OIDC_ISSUER=https://sso.example.com

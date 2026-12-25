@@ -102,61 +102,25 @@ not that it is complete.
 Root is required: helpers are started as the requesting user. `winbindd` must be
 running even on a standalone Samba, because `ntlm_auth` is a winbind client.
 
+The routes that say what this is. [`docs/http-api.md`](docs/http-api.md) has all
+of them:
+
 ```
 POST   /api/login              {"user":..., "password":...}
-POST   /api/logout
-GET    /api/whoami
-POST   /api/password           {"current":..., "new":...} — asks for the current
-                               one even though a session exists, and closes this
-                               person's other sessions
-
-GET    /api/sso/login          off unless -oidc-issuer is set, 404 otherwise
-GET    /api/sso/callback       identity in, account name out; the gate decides
-GET    /api/sso/notice         one-off message for the page it redirects to
-
-GET    /api/branding           no session — the login page carries the mark too
-GET    /api/branding/logo      the -brand-logo image, or 404
-
-GET    /api/search/<path>?q=   walks below <path>, streams matching names as NDJSON
-
 GET    /api/files/<path>       directory -> JSON listing; file -> content (Range, ETag)
 PUT    /api/files/<path>       upload
 DELETE /api/files/<path>       move to the trash — NOT a delete
-POST   /api/dirs/<path>        mkdir, not mkdir -p
-GET    /api/mode/<path>        {"mode":"0640","dir":bool,"acl":bool} — acl says the
-                               file carries a POSIX ACL the mode bits do not show
-POST   /api/mode/<path>        {"mode":"0640"} — octal as a STRING; the kernel
-                               decides, except that dropping setgid from a team
-                               folder is refused
-
-POST   /api/shares             {"path":..., "password":..., "ttl_hours":...}
-GET    /api/shares             your own links
-DELETE /api/shares/<token>     revoke
+GET    /api/search/<path>?q=   walks below <path>, streams matching names as NDJSON
+POST   /api/shares             a link to a file for somebody with no account
 GET    /s/<token>              the public side; no session — the URL is the credential
-POST   /s/<token>              password=... for a protected link
-
-GET    /api/teams              teams, owners, members
-GET    /api/teams/whoami       which teams you own
-POST   /api/teams/<team>/members   {"user":..., "member":...}   → live layer
-POST   /api/teams/apply        several membership changes, one generation
-POST   /api/teams/grants       owners / readers / members, admins only
-GET    /api/teams/status?generation=N   SSE: each pod applying it
-
-GET    /api/admin/whoami       every signed-in user may ask
-GET    /api/admin/users        admin group only, below here
-GET    /api/admin/disk
-GET    /api/admin/audit
-GET    /api/admin/activity
-POST   /api/admin/users/<user>/smb        {"enabled":...}
-POST   /api/admin/users/<user>/password   {"password":...}
-POST   /api/admin/users/<user>/suspend    {"suspended":..., "reason":...}
-GET    /api/admin/live         the live layer, each pod's state, effective roster
+POST   /api/teams/apply        who is on a team → live layer; its owner, or an admin
+GET    /api/admin/...          the admin group only; 404 to everybody else (but whoami)
 ```
 
 Anything not matching a route is the browser interface — including a request
 that matches a path but not its method, which gets 200 and index.html rather
-than 405. [`docs/http-api.md`](docs/http-api.md) is the spec: exact shapes,
-status codes, and the several places where what the code does is not what the
+than 405. `docs/http-api.md` is the spec: every route, exact shapes, status
+codes, and the several places where what the code does is not what the
 method name suggests.
 
 The file routes also take a person's key, `Authorization: Bearer rt_…`, where

@@ -101,8 +101,9 @@ type Config struct {
 	// built-in mark and DefaultBrandName; see LoadBrand.
 	Brand Brand
 
-	// SessionTTL bounds how long a login lasts. Sessions are held in memory, so
-	// they are also dropped by a restart.
+	// SessionTTL bounds how long a login lasts. A session is the signed cookie
+	// itself and nothing is held here, so a restart ends one only where there is
+	// no CookieKey to go on verifying it with.
 	SessionTTL time.Duration
 	// SecureCookies marks the session cookie Secure. It has no default on
 	// purpose: silently omitting it in production is worse than making the
@@ -207,9 +208,10 @@ func (s *Server) Handler() http.Handler {
 	// user who never received their SMB password.
 	mux.HandleFunc("GET /api/password/initial", s.authed(s.handleMyInitialPassword))
 
-	// The sign-on routes take no session — they are how one is obtained — and
-	// answer 404 when no provider is configured, so a deployment without it looks
-	// like a build without it.
+	// The sign-on routes take no session — they are how one is obtained. login and
+	// callback answer 404 when no provider is configured, so a deployment without
+	// one starts no sign-in. notice does not ask: it is 200 either way, with an
+	// empty kind where there is nothing to say, which without a provider is always.
 	mux.HandleFunc("GET /api/sso/login", s.handleSSOLogin)
 	mux.HandleFunc("GET /api/sso/callback", s.handleSSOCallback)
 	mux.HandleFunc("GET /api/sso/notice", s.handleSSONotice)

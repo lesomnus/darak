@@ -166,14 +166,16 @@ func (s *Server) handleAdminUserRead(w http.ResponseWriter, r *http.Request) {
 //
 // POST /api/admin/users/<name>/smb   {"enabled": bool}
 // POST /api/admin/users/<name>/password  {"password": "..."}
+// POST /api/admin/users/<name>/suspend   {"suspended": bool, "reason": "..."}
 //
-// Both answer 204, or 503 with the code `sessions-open` where they were done but
+// The last is the live layer's and answers for itself (handleSuspend). The other
+// two answer 204, or 503 with the code `sessions-open` where they were done but
 // the account's web sessions could not be closed.
 func (s *Server) handleAdminUserOp(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/admin/users/")
 	name, op, ok := strings.Cut(rest, "/")
 	if !ok || name == "" {
-		writeError(w, http.StatusBadRequest, "expected /api/admin/users/<user>/<smb|password>")
+		writeError(w, http.StatusBadRequest, "expected /api/admin/users/<user>/<smb|password|suspend>")
 		return
 	}
 
