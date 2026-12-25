@@ -24,7 +24,7 @@ test('a server or a proxy that failed says nothing about the session', () => {
 })
 
 test('a sign-out the server could not finish is told in its words', () => {
-  assert.equal(signOutFailure(new ApiError(503, '세션을 닫지 못했습니다.', 'session-open')), '세션을 닫지 못했습니다.')
+  assert.equal(signOutFailure(new ApiError(503, '세션을 닫지 못했습니다.', 'sign-out-not-recorded')), '세션을 닫지 못했습니다.')
 })
 
 test('a sign-out that never got there says the browser may still be signed in', () => {

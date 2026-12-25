@@ -256,7 +256,7 @@ func sessionsStillOpen(w http.ResponseWriter, did string) {
 func signOutNotDone(w http.ResponseWriter) {
 	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 		"error": "이 브라우저에서는 로그아웃했지만 서버에서 세션을 닫지 못했습니다. 쿠키가 복사된 적이 있다면 만료될 때까지 통합니다. 관리자에게 알려주세요.",
-		"code":  "session-open",
+		"code":  "sign-out-not-recorded",
 	})
 }
 

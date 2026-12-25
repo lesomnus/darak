@@ -252,7 +252,7 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 
 | 코드 | 언제 |
 |---|---|
-| 503 | 기록을 읽거나 쓸 수 없어 세션을 끝내지 못했다 → `{"error", "code": "session-open"}`. **브라우저의 쿠키는 지운다.** 그래서 같은 요청을 다시 보낼 수는 없고, 쿠키의 사본이 있다면 만료까지 통한다 |
+| 503 | 기록을 읽거나 쓸 수 없어 세션을 끝내지 못했다 → `{"error", "code": "sign-out-not-recorded"}`. **브라우저의 쿠키는 지운다.** 그래서 같은 요청을 다시 보낼 수는 없고, 쿠키의 사본이 있다면 만료까지 통한다 |
 
 > 인증 게이트가 없으므로 `darak_session` 값을 실어 보내는 요청은 무엇이든 그 세션을 끝낸다. 다른 출처의 페이지가 시킨 것은 쿠키의 `SameSite=Lax` 와 출처 검사(§1)가 막는다.
 

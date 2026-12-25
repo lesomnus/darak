@@ -158,7 +158,7 @@ func TestASignOutThatCouldNotBeRecordedSaysSo(t *testing.T) {
 		// The code is what makes the page show this sentence and not its own for
 		// a 503.
 		var v struct{ Error, Code string }
-		if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil || v.Code != "session-open" || v.Error == "" {
+		if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil || v.Code != "sign-out-not-recorded" || v.Error == "" {
 			t.Errorf("%s: answer = %s, %v", when, rec.Body, err)
 		}
 	}
