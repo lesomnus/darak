@@ -92,11 +92,9 @@ fi
 # directory is where each pod's `usersync watch --status-dir` reports what it
 # applied. Unset, permissions are changed in the roster only.
 if [[ -n ${DARAK_LIVE_OVERLAY:-} ]]; then
-	install -d -m 0755 "$(dirname "$DARAK_LIVE_OVERLAY")"
 	args+=(-live-overlay "$DARAK_LIVE_OVERLAY")
 fi
 if [[ -n ${DARAK_LIVE_STATUS:-} ]]; then
-	install -d -m 0755 "$DARAK_LIVE_STATUS"
 	args+=(-live-status "$DARAK_LIVE_STATUS")
 fi
 
@@ -164,6 +162,12 @@ fi
 # roster declares one (lesomnus/darak#59) — and whether that account may sign in
 # is still answered by tdbsam on every attempt (the gate reads it with pdbedit).
 # So `status: disabled` in the roster keeps closing SMB and the web together.
+#
+# The client secret leaves the environment here, issuer or not: helpers are
+# exec'd from the server and inherit its environment. What is kept is a shell
+# variable, which nothing this script starts can see.
+oidc_secret=${DARAK_OIDC_CLIENT_SECRET:-}
+unset DARAK_OIDC_CLIENT_SECRET
 if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 	[[ -n ${DARAK_OIDC_CLIENT_ID:-} ]] || die "DARAK_OIDC_ISSUER is set but DARAK_OIDC_CLIENT_ID is not"
 	[[ -n ${DARAK_OIDC_REDIRECT_URL:-} ]] ||
@@ -210,14 +214,9 @@ if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 	fi
 
 	# The secret goes in as a FILE, never as an argument and never as an
-	# environment variable. argv is world-readable through /proc, and helpers are
-	# exec'd from the server and inherit its environment.
-	if [[ -n ${DARAK_OIDC_CLIENT_SECRET:-} ]]; then
-		(
-			umask 077
-			printf '%s' "$DARAK_OIDC_CLIENT_SECRET" >"$STATE_DIR/oidc.secret"
-		)
-		unset DARAK_OIDC_CLIENT_SECRET
+	# environment variable. argv is world-readable through /proc. One given by
+	# value is written below, once there is a state directory to write it in.
+	if [[ -n $oidc_secret ]]; then
 		args+=(-oidc-client-secret-file "$STATE_DIR/oidc.secret")
 	elif [[ -n ${DARAK_OIDC_CLIENT_SECRET_FILE:-} ]]; then
 		[[ -r ${DARAK_OIDC_CLIENT_SECRET_FILE} ]] ||
@@ -226,15 +225,38 @@ if [[ -n ${DARAK_OIDC_ISSUER:-} ]]; then
 	fi
 fi
 
+# The roster last: a static check with no system access, so a typo in it is a
+# refusal to start like the ones above, not a half-applied set of accounts.
+(cd "$CONFIG_DIR" && usersync validate)
+
+# `mode: audit` means a directory service owns the accounts; usersync refuses to
+# create any. Read the mode rather than assuming this pod still makes accounts.
+mode=$(cd "$CONFIG_DIR" && usersync config 2>/dev/null | sed -n 's/^mode:[[:space:]]*//p' | tr -d '"' | head -1)
+
 # --- layout -----------------------------------------------------------------
 #
 # The SMB pod's usersync owns the per-user and per-group folders; this pod only
 # ensures the shared ROOTS exist so darak can serve straight away on a cold
 # start, and it sets them to the SAME modes the SMB pod does — so the two agree
-# rather than fight. State is this pod's own.
+# rather than fight. State is this pod's own, and comes after the live layer so
+# that it ends 0700 even where the overlay is kept inside it.
 install -d -m 0755 "$DATA_ROOT" "$DATA_ROOT/teams"
 install -d -m 0711 "$DATA_ROOT/homes"
+if [[ -n ${DARAK_LIVE_OVERLAY:-} ]]; then
+	install -d -m 0755 "$(dirname "$DARAK_LIVE_OVERLAY")"
+fi
+if [[ -n ${DARAK_LIVE_STATUS:-} ]]; then
+	install -d -m 0755 "$DARAK_LIVE_STATUS"
+fi
 install -d -m 0700 "$STATE_DIR"
+
+# Made empty and 0600 first and written second: a umask would only apply to a
+# new file, and one left here with a looser mode would have kept it.
+if [[ -n ${DARAK_OIDC_ISSUER:-} && -n $oidc_secret ]]; then
+	install -m 0600 /dev/null "$STATE_DIR/oidc.secret"
+	printf '%s' "$oidc_secret" >"$STATE_DIR/oidc.secret"
+fi
+unset oidc_secret
 
 # Read by HEALTHCHECK in deploy/prod/Dockerfile, which hands it to `darak
 # healthcheck` as DARAK_HEALTH_URL unless an operator has set that.
@@ -277,13 +299,6 @@ cd "$CONFIG_DIR"
 source /usr/local/lib/usersync/accounts-cache.sh
 accounts_cache_init
 
-# Static check first, with no system access: a typo in the roster should be a
-# refusal to start, not a half-applied set of accounts.
-usersync validate
-
-# `mode: audit` means a directory service owns the accounts; usersync refuses to
-# create any. Read the mode rather than assuming this pod still makes accounts.
-mode=$(usersync config 2>/dev/null | sed -n 's/^mode:[[:space:]]*//p' | tr -d '"' | head -1)
 case "${mode:-manage}" in
 audit)
 	log "mode: audit — a directory owns the accounts; verifying instead of applying"
