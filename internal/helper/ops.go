@@ -4,6 +4,7 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/lesomnus/darak/internal/wire"
@@ -25,6 +26,21 @@ func (h *Helper) resolve(rel string, flags uint64, mode uint64) (int, error) {
 	})
 }
 
+// split cuts a path into its parent directory and final component, refusing one
+// whose last component does not name an entry.
+func split(rel string) (dir, base string, err error) {
+	dir, base = path.Split(rel)
+	// path.Split guarantees base holds no separator; the rest are the components
+	// that would still mean "somewhere other than here".
+	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, 0) {
+		return "", "", unix.EINVAL
+	}
+	if dir == "" {
+		dir = "."
+	}
+	return dir, base, nil
+}
+
 // resolveParent splits a path into its parent directory and final component,
 // opens the parent under the same guarantee, and returns both.
 //
@@ -34,21 +50,49 @@ func (h *Helper) resolve(rel string, flags uint64, mode uint64) (int, error) {
 // openat2 and passing a single, validated component leaves them nothing to
 // resolve: the directory is already known to be inside, and the name cannot
 // refer anywhere else.
+//
+// That last part holds only for calls that act on the name itself. fchmodat is
+// not one of them: it follows a link in the final component, to wherever the
+// link points. Changing a mode therefore goes through chmodFD instead.
 func (h *Helper) resolveParent(rel string) (dirfd int, base string, err error) {
-	dir, base := path.Split(rel)
-	// path.Split guarantees base holds no separator; the rest are the components
-	// that would still mean "somewhere other than here".
-	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, 0) {
-		return -1, "", unix.EINVAL
-	}
-	if dir == "" {
-		dir = "."
+	dir, base, err := split(rel)
+	if err != nil {
+		return -1, "", err
 	}
 	fd, err := h.resolve(dir, unix.O_PATH|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return -1, "", err
 	}
 	return fd, base, nil
+}
+
+// chmodFD changes the mode of the inode an O_PATH descriptor refers to.
+//
+// The descriptor is what was resolved and checked, so nothing swapped in under
+// the name afterwards can receive the mode. It is O_PATH because opening for
+// reading would make a file its owner cannot read (0200, 0000) impossible to
+// chmod, and fchmod refuses an O_PATH descriptor with EBADF. Its entry in
+// /proc/self/fd leads to that same inode, and chmod follows it there.
+//
+// This depends on /proc being mounted. The alternative is fchmodat2 with
+// AT_SYMLINK_NOFOLLOW, which needs Linux 6.6 and a seccomp profile that knows
+// the call: it would work on one host and not on the next, whereas every place
+// this runs has /proc.
+func chmodFD(fd int, mode uint32) error {
+	return unix.Fchmodat(unix.AT_FDCWD, "/proc/self/fd/"+strconv.Itoa(fd), mode, 0)
+}
+
+// chmodNewDir sets the mode of a directory just made as base in dirfd.
+//
+// Anyone else who can write to the parent may have replaced the name since. A
+// link put there is refused rather than followed.
+func chmodNewDir(dirfd int, base string, mode uint32) error {
+	fd, err := unix.Openat(dirfd, base, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return chmodFD(fd, mode)
 }
 
 func statOf(st *unix.Stat_t) *wire.Stat {
@@ -91,7 +135,7 @@ func (h *Helper) dispatch(req *wire.Request) (*wire.Response, int) {
 			return fail(req.ID, err)
 		}
 		if req.Mode&^uint32(0o777) != 0 {
-			if err := unix.Fchmodat(dirfd, base, req.Mode&0o7777, 0); err != nil {
+			if err := chmodNewDir(dirfd, base, req.Mode&0o7777); err != nil {
 				// Leaving a half-made directory would be worse than failing: a team
 				// folder missing its setgid bit looks fine and behaves wrongly.
 				_ = unix.Unlinkat(dirfd, base, unix.AT_REMOVEDIR)
@@ -159,16 +203,31 @@ func (h *Helper) dispatch(req *wire.Request) (*wire.Response, int) {
 
 	case wire.OpChmod:
 		if req.Flags&wire.FlagNoFollow != 0 {
-			// fchmodat's AT_SYMLINK_NOFOLLOW is unimplemented on Linux, and a
-			// symlink has no mode of its own to change. Saying so beats pretending.
+			// A symlink has no mode of its own to change. Saying so beats
+			// pretending.
 			return fail(req.ID, unix.EOPNOTSUPP)
 		}
-		dirfd, base, err := h.resolveParent(req.Path)
+		// The root itself is not a name in the tree, and a trailing slash would
+		// have the kernel follow a link despite O_NOFOLLOW.
+		if _, _, err := split(req.Path); err != nil {
+			return fail(req.ID, err)
+		}
+		fd, err := h.resolve(req.Path, unix.O_PATH|unix.O_NOFOLLOW, 0)
 		if err != nil {
 			return fail(req.ID, err)
 		}
-		defer unix.Close(dirfd)
-		if err := unix.Fchmodat(dirfd, base, req.Mode, 0); err != nil {
+		defer unix.Close(fd)
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return fail(req.ID, err)
+		}
+		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			// The same answer as above, for a caller that did not know it had
+			// named a link. Its target is a different file, and may be one
+			// outside the root.
+			return fail(req.ID, unix.EOPNOTSUPP)
+		}
+		if err := chmodFD(fd, req.Mode); err != nil {
 			return fail(req.ID, err)
 		}
 		return ok(req.ID)

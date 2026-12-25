@@ -62,6 +62,14 @@ openat2(rootfd, rel, &{ .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS })
 
 `base` 는 단일 컴포넌트이므로 `*at()` 이 해석할 여지가 없고, dirfd 는 이미 커널이 루트 안임을 보장한 것이다.
 
+### mode 변경은 이름이 아니라 연 inode 에
+
+위 논리는 **이름 자체**에 작용하는 호출에만 성립한다. `fchmodat` 은 마지막 컴포넌트가 심볼릭 링크면 따라가므로, 부모가 루트 안이어도 링크가 가리키는 루트 밖의 파일이 바뀐다. 그래서 `CHMOD` 는 대상 자체를 `openat2(O_PATH|O_NOFOLLOW)` 로 열고 그 fd 의 inode 를 `/proc/self/fd/N` 을 통해 바꾼다. `MKDIR` 이 setgid 를 붙일 때도 방금 만든 이름을 `O_PATH|O_DIRECTORY|O_NOFOLLOW` 로 열어 같은 방식으로 한다.
+
+- 대상이 심볼릭 링크면 `EOPNOTSUPP`. 링크에는 자기 mode 가 없다. 링크가 루트 안을 가리켜도 같다.
+- `O_RDONLY` + `fchmod` 가 아닌 이유: 소유자가 읽을 수 없는 파일(`0200`, `0000`)의 mode 를 바꿀 수 없게 된다. `O_PATH` fd 에는 `fchmod` 가 `EBADF` 다.
+- `/proc` 이 마운트되어 있어야 한다. `fchmodat2(AT_SYMLINK_NOFOLLOW)` 는 Linux 6.6 과 그 syscall 을 아는 seccomp 프로필이 필요해 호스트마다 동작이 달라지므로 쓰지 않는다.
+
 ---
 
 ## 4. 프레이밍
@@ -112,7 +120,7 @@ openat2(rootfd, rel, &{ .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS })
 | `RENAME` | `path`, `path2`, `flags` | — | `renameat2`. `RENAME_NOREPLACE` 등 |
 | `LINK` | `path`, `path2` | — | 휴지통 규약이 쓴다 |
 | `STAT` | `path`, `flags` | stat | `flags` 비트 0 = 심볼릭 링크를 따라가지 않음 |
-| `CHMOD` | `path`, `mode` | — | `O_PATH` + `/proc/self/fd/N` |
+| `CHMOD` | `path`, `mode` | — | `O_PATH` + `/proc/self/fd/N` (§3). 심볼릭 링크는 `EOPNOTSUPP` |
 | `SETXATTR` | `path`, `name`, `value` | — | |
 | `READDIR` | `path`, `flags` | 엔트리 목록 | `flags` 비트 1 = 각 엔트리의 stat 포함 |
 

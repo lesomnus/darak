@@ -223,6 +223,104 @@ func TestMkdirModeIncludesSetgid(t *testing.T) {
 	}
 }
 
+// chmod acts on the file the name stands for, whatever its mode is now. A file
+// its owner cannot read is the one a chmod is most likely to be for, so the
+// helper must not need to open it for reading to change it.
+func TestChmodChangesFilesTheirOwnerCannotRead(t *testing.T) {
+	root := t.TempDir()
+	c := newPair(t, root)
+
+	for _, from := range []os.FileMode{0o644, 0o200, 0o000} {
+		t.Run(fmt.Sprintf("%04o", from), func(t *testing.T) {
+			name := fmt.Sprintf("f%04o", from)
+			path := filepath.Join(root, name)
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, from); err != nil {
+				t.Fatal(err)
+			}
+
+			resp, _ := do(t, c, &wire.Request{Op: wire.OpChmod, Path: name, Mode: 0o640})
+			mustOK(t, resp, "chmod")
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode() != 0o640 {
+				t.Errorf("mode = %v, want 0640", fi.Mode())
+			}
+		})
+	}
+}
+
+// chmod(2) follows a link in the last component, and that is the one component
+// resolving the parent beneath the root says nothing about. A link has no mode
+// of its own, so there is nothing to change: not the target outside the root,
+// and not one inside it either, which the caller did not name.
+func TestChmodDoesNotFollowALink(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	c := newPair(t, root)
+
+	for name, target := range map[string]string{
+		"outside the root": filepath.Join(outside, "target"),
+		"inside the root":  filepath.Join(root, "target"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(target, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(root, "link")
+			// Relative, because an absolute one is refused by the root even when
+			// what it names is inside.
+			rel, err := filepath.Rel(root, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(rel, link); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(link)
+
+			resp, _ := do(t, c, &wire.Request{Op: wire.OpChmod, Path: "link", Mode: 0o666})
+			if resp.Errno != uint32(unix.EOPNOTSUPP) {
+				t.Errorf("errno = %v, want EOPNOTSUPP", unix.Errno(resp.Errno))
+			}
+			fi, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode() != 0o600 {
+				t.Errorf("the link's target is now %v; it must keep 0600", fi.Mode())
+			}
+		})
+	}
+}
+
+// Opening the target to chmod it must not widen what can be named: the root
+// itself, and a name that ends in a slash, are refused as they are for every
+// other operation that acts on a name. The slash matters most, since it makes
+// the kernel follow a link that O_NOFOLLOW would otherwise stop at.
+func TestChmodRefusesWhatIsNotAName(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("dir", filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	c := newPair(t, root)
+
+	for _, path := range []string{"", ".", "..", "dir/..", "link/"} {
+		t.Run(path, func(t *testing.T) {
+			resp, _ := do(t, c, &wire.Request{Op: wire.OpChmod, Path: path, Mode: 0o777})
+			if resp.Errno != uint32(unix.EINVAL) {
+				t.Errorf("errno = %v, want EINVAL", unix.Errno(resp.Errno))
+			}
+		})
+	}
+}
+
 // The write protocol from the design doc: temp file, then link the old inode
 // into the trash, then ONE rename. The point of the link is that the target
 // never stops existing — the two-rename version has a window where a reader
