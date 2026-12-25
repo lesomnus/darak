@@ -141,11 +141,18 @@ const mod: RendererModule = {
         ctx.setDirty?.(read() !== text)
       },
     })
-    // Ctrl/Cmd-S saves without leaving the keyboard.
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-      void doSave().catch((e: unknown) =>
-        ctx.onError(e instanceof Error ? e.message : '저장하지 못했습니다.'),
-      )
+    // Ctrl/Cmd-S saves without leaving the keyboard. An action and not a command:
+    // addCommand's shortcut is every editor's on the page, and the last one opened
+    // has it, so in a workspace it saved another tab than the one typed in. An
+    // action's is only for the editor that has the focus, and goes when it does.
+    const shortcut = editor.addAction({
+      id: 'darak.save',
+      label: '저장',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS],
+      run: () =>
+        doSave().catch((e: unknown) =>
+          ctx.onError(e instanceof Error ? e.message : '저장하지 못했습니다.'),
+        ),
     })
 
     const sub = editor.onDidChangeModelContent(() => {
@@ -156,6 +163,7 @@ const mod: RendererModule = {
     return () => {
       ctx.setSaver?.(null)
       sub.dispose()
+      shortcut.dispose()
       last = editor.getValue()
       editor.dispose()
       host.remove()
