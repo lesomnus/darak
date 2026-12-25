@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/lesomnus/darak/internal/helperpool"
@@ -303,7 +304,14 @@ func TestARosterThatNeverCatchesUpWritesNothing(t *testing.T) {
 	_, err := a.SetGrants(context.Background(), "root",
 		[]Grant{{Team: "team-a", Field: live.Members, Name: "alice", On: false}}, "")
 	if !errors.Is(err, ErrRosterMoved) {
-		t.Errorf("= %v, want ErrRosterMoved", err)
+		t.Fatalf("= %v, want ErrRosterMoved", err)
+	}
+	// Which two generations disagree is what tells an operator whether this was
+	// a race or two different files.
+	for _, want := range []string{"merged generation 0", "is at 1"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%q does not say %q", err, want)
+		}
 	}
 	if r.reads != 3 {
 		t.Errorf("the roster was read %d times, want 3", r.reads)

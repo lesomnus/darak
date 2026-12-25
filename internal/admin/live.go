@@ -30,7 +30,9 @@ var ErrGitSuspended = errors.New("admin: the account is suspended in the roster 
 var ErrInvalidGrant = errors.New("admin: invalid change")
 
 // ErrRosterMoved is returned when the live layer kept changing between reading
-// the roster and writing the change decided from it. Nothing was written.
+// the roster and writing the change decided from it. Nothing was written. If it
+// happens on every change, usersync's `overlay:` and -live-overlay are probably
+// not the same file.
 var ErrRosterMoved = errors.New("admin: the roster changed while the change was being made; try again")
 
 // errStaleRoster is one attempt finding that the roster it decided from merged
@@ -81,13 +83,15 @@ func (a *Admin) SetGrants(ctx context.Context, actor string, grants []Grant, rea
 	if a.cfg.Live == nil {
 		return 0, ErrNoLive
 	}
+	var stale error
 	for range grantAttempts {
 		gen, err := a.trySetGrants(ctx, actor, grants, reason)
 		if !errors.Is(err, errStaleRoster) {
 			return gen, err
 		}
+		stale = err
 	}
-	return 0, ErrRosterMoved
+	return 0, fmt.Errorf("%w: %w", ErrRosterMoved, stale)
 }
 
 // trySetGrants is one attempt of SetGrants. It returns errStaleRoster, having
@@ -140,7 +144,8 @@ func (a *Admin) trySetGrants(ctx context.Context, actor string, grants []Grant, 
 	now := a.now()
 	gen, err := a.cfg.Live.Update(func(o *live.Overlay) (bool, error) {
 		if d.Source != nil && d.Source.OverlayGeneration != o.Generation {
-			return false, errStaleRoster
+			return false, fmt.Errorf("%w: the roster merged generation %d, the overlay is at %d",
+				errStaleRoster, d.Source.OverlayGeneration, o.Generation)
 		}
 		// Every operation is decided first, then what git already agrees with
 		// is pruned, then the operations are written. The issues describe the
