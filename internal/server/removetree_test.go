@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -212,6 +213,26 @@ func TestARefusedTreeIsNotAServerFault(t *testing.T) {
 		writeFSError(rec, &vfs.Errno{Op: "purge", Path: "teams/design/.trash/old", Err: errno})
 		if rec.Code != want {
 			t.Errorf("%v = %d %s, want %d", errno, rec.Code, rec.Body, want)
+		}
+	}
+}
+
+// Two refusals are both 400 and need different words from whoever shows them, so
+// each is named.
+func TestARefusalToActOnIsNamed(t *testing.T) {
+	for errno, want := range map[unix.Errno]string{
+		unix.ENAMETOOLONG: "name-too-long",
+		unix.ELOOP:        "through-a-link",
+		unix.EINVAL:       "",
+	} {
+		rec := httptest.NewRecorder()
+		writeFSError(rec, &vfs.Errno{Op: "purge", Path: "homes/alice/.trash/old", Err: errno})
+		var got struct{ Error, Code string }
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusBadRequest || got.Code != want || got.Error == "" {
+			t.Errorf("%v = %d %s, want 400 with the code %q", errno, rec.Code, rec.Body, want)
 		}
 	}
 }

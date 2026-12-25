@@ -54,10 +54,12 @@
 | `EROFS` | 403 | `read-only: this folder can be read but not changed` — reader 의 읽기 전용 뷰 |
 | `EEXIST` | 409 | `already exists` |
 | `ENOTEMPTY` | 409 | `directory is not empty` |
+| `EBUSY` | 409 | `something in it is mounted from elsewhere` — 완전히 지우려는 것에 마운트가 있을 때(§4.3) |
+| `ELOOP` | 400 | `the path goes through a link`, `"code": "through-a-link"` — 링크가 맴돌거나, 완전히 지우려는 경로에 링크가 있을 때(§4.3) |
 | `EISDIR` | 400 | `is a directory` |
 | `EXDEV` | 400 | `path is outside the served tree` |
 | `ENOSPC`, `EDQUOT` | 507 | `out of space` |
-| `ENAMETOOLONG` | 400 | `name too long` |
+| `ENAMETOOLONG` | 400 | `name too long`, `"code": "name-too-long"` — 이름 하나나 경로 전체가 길 때 |
 | `EINVAL` | 400 | `that cannot be done with this path` — 끝이 `/` 라 이름이 없거나, 폴더를 자기 자신 안으로 옮길 때 |
 | `EOPNOTSUPP` | 400 | `not supported for this kind of file` — FIFO·장치·소켓 |
 | (`*http.MaxBytesError`) | 413 | `larger than the <한도> bytes an upload may be` — errno 가 아니라 `-max-upload` 한도다(§4.4) |
@@ -486,7 +488,10 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 | 403 | 지울 권한이 없는 것이 안에 있다. 나머지는 지웠고, 그것과 폴더는 남아 있다 |
 | 409 `something in it is mounted from elsewhere` | 다른 곳에서 마운트된 폴더가 안에 있다. 거기서 멈췄다 |
 | 409 `directory is not empty` | 지우는 동안 새 파일이 들어왔다. 다시 하면 된다 |
-| 400 `the path goes through a link` | `.trash` 나 그 위의 폴더가 심볼릭 링크다. 파일이든 폴더든 아무것도 지우지 않았다 |
+| 400 `the path goes through a link` | `.trash` 나 그 위의 폴더가 심볼릭 링크다. 파일이든 폴더든 아무것도 지우지 않았다. `"code": "through-a-link"` |
+| 400 `name too long` | 안에 있는 것의 경로가 커널이 받는 길이를 넘는다. `"code": "name-too-long"` (아래) |
+
+휴지통에서는 경로가 `.trash/` 와 시각만큼 길어지므로, 아주 깊은 폴더는 휴지통에 들어가고도 거기서 지워지지 않을 수 있다. AppArmor 가 걸린 컨테이너에서는 경로 전체가 8 KB 쯤이면 그렇다. 다시 지워도 답은 같다. **휴지통에서 그 폴더의 이름을 짧게 바꾸고(`POST /api/rename/<domain>/.trash/<이름>`) 다시 `DELETE` 하면 된다.** 본래 이름이 아주 짧았으면 그것만으로는 모자란다. `.trash/` 는 그대로 남기 때문이다. 그때는 안쪽 폴더의 이름을 줄인다. 웹 화면은 휴지통 바로 안의 이름을 바꾸지 못하므로 처음부터 안쪽 폴더를 안내한다.
 
 `<domain>/.trash` 자체를 지우는 요청은 400 이다.
 

@@ -31,6 +31,21 @@ test('a removal whose answer never came can be asked for again', () => {
   }
 })
 
+test('a path that is too long is not something that deleting again gets past', () => {
+  const said = removeFailure(new ApiError(400, 'name too long', 'name-too-long'), folder, true)
+  assert.match(said, /경로가 너무 길어.*안쪽 폴더의 이름을 짧게 바꾼/)
+  assert.doesNotMatch(said, /이어서/)
+})
+
+test('a trash that is a link removes nothing, and says so for a file as well', () => {
+  const e = new ApiError(400, 'the path goes through a link', 'through-a-link')
+  for (const entry of [file, folder]) {
+    const said = removeFailure(e, entry, true)
+    assert.match(said, /링크.*지우지 않았습니다/)
+    assert.doesNotMatch(said, /이어서/)
+  }
+})
+
 test('any other failed delete keeps the words it had', () => {
   const e = new ApiError(403, '권한이 없습니다.')
   assert.equal(removeFailure(e, file, true), e.message)

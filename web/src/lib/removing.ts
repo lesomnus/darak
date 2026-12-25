@@ -33,11 +33,27 @@ export function removeQuestion(entry: Pick<Entry, 'name' | 'dir'>, inTrash: bool
  */
 export function removeFailure(e: unknown, entry: Pick<Entry, 'dir'>, inTrash: boolean): string {
   const said = e instanceof Error ? e.message : '지우지 못했습니다.'
+  if (inTrash && e instanceof ApiError && e.code === 'through-a-link') {
+    return (
+      '휴지통이나 그 위의 폴더가 다른 곳을 가리키는 링크로 바뀌어 있어 지우지 않았습니다. ' +
+      '관리자에게 알려주세요.'
+    )
+  }
   if (!inTrash || !entry.dir) return said
   const again = '다시 지우면 남은 것부터 이어서 지웁니다.'
   // No answer at all, or a proxy that gave up waiting for one.
   if (!(e instanceof ApiError) || e.status === 0 || e.status === 502 || e.status === 504) {
     return `폴더를 지우는 중에 연결이 끊겼습니다. ${again}`
+  }
+  // In the trash the path is longer than it was, by the trash and the date, and
+  // for a very deep folder that can be too long. A folder directly in the trash
+  // has no renaming here, and a shorter name for it may not be enough. Those
+  // inside it do have it.
+  if (e.code === 'name-too-long') {
+    return (
+      '경로가 너무 길어 폴더를 다 지우지 못했습니다. ' +
+      '이 폴더를 열어 안쪽 폴더의 이름을 짧게 바꾼 뒤, 돌아와 다시 지워 주세요.'
+    )
   }
   switch (e.status) {
     case 403:

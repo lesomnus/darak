@@ -1289,7 +1289,7 @@ func writeFSError(w http.ResponseWriter, err error) {
 	case unix.ELOOP:
 		// Links that lead round in a circle, or any link at all on the way to
 		// something that is to be removed for good.
-		writeError(w, http.StatusBadRequest, "the path goes through a link")
+		keyError(w, http.StatusBadRequest, "through-a-link", "the path goes through a link")
 	case unix.EXDEV:
 		// RESOLVE_BENEATH answers this way when a path would leave the root.
 		writeError(w, http.StatusBadRequest, "path is outside the served tree")
@@ -1311,7 +1311,9 @@ func writeFSError(w http.ResponseWriter, err error) {
 		// it never gets this far.
 		writeError(w, http.StatusBadRequest, "not supported for this kind of file")
 	case unix.ENAMETOOLONG:
-		writeError(w, http.StatusBadRequest, "name too long")
+		// A name, or a path as a whole: under AppArmor the kernel refuses one of some
+		// 8 KB, even where every name in it is short and used by itself.
+		keyError(w, http.StatusBadRequest, "name-too-long", "name too long")
 	default:
 		writeError(w, http.StatusInternalServerError, "internal error")
 	}
