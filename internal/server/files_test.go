@@ -224,3 +224,42 @@ func TestAPathEndingInASlashIs400(t *testing.T) {
 		t.Errorf("a refused request must leave the folder intact: %v", err)
 	}
 }
+
+// chmod follows a link, so changing the mode of one changes the file it points
+// at, which may be nowhere near the folder the person is looking at. A link has
+// no mode of its own to change, and that is the answer.
+func TestChmodOfALinkIsRefusedAndLeavesItsTargetAlone(t *testing.T) {
+	h, d := filesHarness(t, 0)
+	c := h.login("alice")
+	target := filepath.Join(h.root, "homes/alice/target.txt")
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("target.txt", filepath.Join(h.root, "homes/alice/link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	rec := h.do("POST", "/api/mode/homes/alice/link.txt", strings.NewReader(`{"mode":"0644"}`), c)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("got %d %s, want 400", rec.Code, rec.Body)
+	}
+	if d.asked(wire.OpChmod) {
+		t.Error("the helper was asked to change it")
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Mode().Perm(); got != 0o600 {
+		t.Errorf("the target's mode = %04o, want it left at 0600", got)
+	}
+}
+
+// The helper refuses what is neither a file nor a folder with EOPNOTSUPP. It is
+// about the thing that was asked for, so it is not a fault of this server.
+func TestAnUnsupportedKindOfFileIs400(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeFSError(rec, &vfs.Errno{Op: "open", Path: "homes/alice/fifo", Err: unix.EOPNOTSUPP})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("EOPNOTSUPP = %d %s, want 400", rec.Code, rec.Body)
+	}
+}

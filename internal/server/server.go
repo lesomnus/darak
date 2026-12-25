@@ -886,6 +886,14 @@ func (s *Server) handleChmod(w http.ResponseWriter, r *http.Request) {
 		writeFSError(w, err)
 		return
 	}
+	// A link has no mode of its own, and chmod(2) goes on to what it points at: a
+	// different file from the one that was named, perhaps in a folder the person
+	// was not thinking of. The helper refuses it as well; here it can be said why.
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		writeError(w, http.StatusBadRequest,
+			"심볼릭 링크에는 자기 권한이 없습니다. 링크가 가리키는 파일의 권한을 바꿔 주세요.")
+		return
+	}
 	isDir := st.Mode&unix.S_IFMT == unix.S_IFDIR
 
 	// A team directory that loses setgid keeps working for everything already in
@@ -1022,6 +1030,12 @@ func writeFSError(w http.ResponseWriter, err error) {
 		// one of those every move and every delete fails, whatever the path (see
 		// vfs.moveToTrash), so nobody is misled for long about which it is.
 		writeError(w, http.StatusBadRequest, "that cannot be done with this path")
+	case unix.EOPNOTSUPP:
+		// The helper's answer for what is neither a file nor a folder — a pipe, a
+		// device, a socket — and for the mode of a link. Not to be confused with
+		// what vfs.HasACL reads it as: there it is a filesystem without ACLs, and
+		// it never gets this far.
+		writeError(w, http.StatusBadRequest, "not supported for this kind of file")
 	case unix.ENAMETOOLONG:
 		writeError(w, http.StatusBadRequest, "name too long")
 	default:

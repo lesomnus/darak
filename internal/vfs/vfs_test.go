@@ -829,3 +829,14 @@ func TestShareRootsCannotBeMovedOrDeleted(t *testing.T) {
 		}
 	}
 }
+
+// EOPNOTSUPP has two readings, and this one is not a refusal: a filesystem that
+// cannot store an ACL has a file without one.
+func TestAFilesystemWithoutACLsHasNone(t *testing.T) {
+	fs := &FS{Pool: doerFunc(func(context.Context, string, *wire.Request) (*wire.Response, *os.File, error) {
+		return &wire.Response{Errno: uint32(unix.EOPNOTSUPP)}, nil, nil
+	})}
+	if has, err := fs.HasACL(context.Background(), "alice", "homes/alice/x.txt"); has || err != nil {
+		t.Errorf("HasACL = %v, %v; want no ACL and no error", has, err)
+	}
+}
