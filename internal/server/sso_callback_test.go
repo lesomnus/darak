@@ -148,3 +148,40 @@ func TestARefusedCodeIsSaidToBeRefused(t *testing.T) {
 		}
 	}
 }
+
+// Somebody who may write another's address into their own profile does not become
+// them, where the provider says that nobody checked it. Where it says they did,
+// or says nothing, the address names the account as it always has, and the
+// subject the roster declares is asked of it all the same.
+func TestAnUnprovedAddressSignsInToNoAccount(t *testing.T) {
+	const (
+		noAddress = "이 계정에는 이 서버가 인정하는 주소가 없습니다"
+		notYou    = "이 계정으로는 지금 로그인할 수 없습니다"
+	)
+	hers, anothers := map[string]string{"alice": "s-alice"}, map[string]string{"alice": "s-other"}
+	for _, tc := range []struct {
+		what     string
+		verified any
+		declared map[string]string
+		told     string
+	}{
+		{"unproved", false, nil, noAddress},
+		{"unproved, of the declared person", false, hers, noAddress},
+		{"proved", true, nil, ""},
+		{"not said", nil, nil, ""},
+		{"proved, of the declared person", true, hers, ""},
+		{"not said, of the declared person", nil, hers, ""},
+		{"proved, of somebody else", true, anothers, notYou},
+		{"not said, of somebody else", nil, anothers, notYou},
+	} {
+		i := newCallbackIssuer(t)
+		i.claims = map[string]any{"preferred_username": "alice@example.com", "email": "mallory@example.com"}
+		if tc.verified != nil {
+			i.claims["email_verified"] = tc.verified
+		}
+		account, v := i.signIn(t, tc.declared)
+		if want := map[bool]string{true: "alice"}[tc.told == ""]; account != want || !strings.HasPrefix(v.Message, tc.told) {
+			t.Errorf("%s: account %q, told %+v; want %q, %q", tc.what, account, v, want, tc.told)
+		}
+	}
+}

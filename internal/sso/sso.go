@@ -23,7 +23,8 @@
 //   - The domain allow-list, which is required. An address's local part is the
 //     name of the account it signs in to, so an address from a domain this
 //     organisation does not control must never be read at all.
-//   - `email_verified`: an address the provider says nobody proved is dropped.
+//   - `email_verified`: where the provider says nobody proved it, no address in
+//     the token is read, whichever claim it is in.
 package sso
 
 import (
@@ -392,9 +393,11 @@ func (p *Provider) assertToken(ctx context.Context, verifier *oidc.IDTokenVerifi
 	}
 
 	// An address the provider itself says nobody proved is what somebody typed,
-	// and an address here names an account.
+	// and an address here names an account. The claim is about `email`, but a
+	// provider that lets people type that may well let them type the other two,
+	// and says nothing about those. So a no is taken for all of them.
 	if v := claims.EmailVerified; v == false || v == "false" {
-		claims.Email = ""
+		claims.UPN, claims.Pref, claims.Email = "", "", ""
 	}
 
 	// upn and preferred_username name the directory account itself; email is

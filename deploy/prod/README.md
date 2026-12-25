@@ -104,6 +104,7 @@ SSO 설정은 웹에서 바꿀 수 없고, 그럴 라우트도 없습니다. 관
 
 - 퇴사 때 `status: disabled`. 지금도 하는 절차이고, SMB·비밀번호·SSO가 함께 닫힙니다.
 - 주소를 다시 줄 때는 새 사람에게 새 계정 이름을 주거나, 계정에 `sso_subject`를 적습니다.
+- **IdP에서 사람이 자기 `upn`이나 `preferred_username`을 바꿀 수 없어야 합니다.** darak은 `email`과 함께 이 둘도 주소로 읽으므로, 바꿀 수 있으면 허용 도메인의 남의 주소를 적어 넣고 그 사람의 계정으로 들어올 수 있습니다. IdP가 `email_verified: false`라고 말하는 로그인에서는 셋 다 읽지 않지만, `true`이거나 아무 말이 없으면 읽습니다. 켜기 전에 IdP 설정에서 확인하세요. 확인할 수 없으면 계정마다 `sso_subject`를 적으세요 — 번호까지 맞아야 하므로 주소를 바꿔도 들어올 수 없습니다.
 - IdP에서 남의 주소를 바꿀 수 있는 사람은 그 이름의 계정으로 들어올 수 있습니다. IdP를 믿는다는 전제와 같습니다.
 
 다른 사람이 같은 계정에 로그인하면 로그(`a different person signed in to an account with the company account`)와 `identity-journal.jsonl`에 남습니다.
