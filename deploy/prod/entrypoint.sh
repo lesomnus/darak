@@ -254,7 +254,9 @@ fi
 
 # `mode: audit` means a directory service owns the accounts; usersync refuses to
 # create any. Read the mode rather than assuming this pod still makes accounts.
-mode=$(cd "$CONFIG_DIR" && usersync config 2>/dev/null | sed -n 's/^mode:[[:space:]]*//p' | tr -d '"' | head -1)
+config=$(cd "$CONFIG_DIR" && usersync config) ||
+	die "usersync config failed, so whether this pod makes the accounts is not known — see its message above, and check $CONFIG_DIR/usersync.yaml"
+mode=$(sed -n 's/^mode:[[:space:]]*//p' <<<"$config" | tr -d '"' | head -1)
 
 # --- layout -----------------------------------------------------------------
 #
@@ -352,7 +354,10 @@ if [[ -n $ADMIN_GROUP ]]; then
 			die "could not create the $ADMIN_GROUP group at gid $ADMIN_GID"
 	fi
 	operators=()
-	for u in ${ADMIN_MEMBERS//,/ }; do
+	# Split by read rather than by an unquoted expansion, which would also expand
+	# a * in a name against the files here. It answers 1 at the end of its input.
+	IFS=$' \t\n' read -r -d '' -a members <<<"${ADMIN_MEMBERS//,/ }" || true
+	for u in "${members[@]}"; do
 		if ! id "$u" >/dev/null 2>&1; then
 			echo "WARNING: $u is in DARAK_ADMIN_MEMBERS but is not an account; skipping" >&2
 			continue
