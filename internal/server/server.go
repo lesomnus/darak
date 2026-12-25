@@ -163,6 +163,10 @@ type Config struct {
 	AnonymousUser string
 	// MaxUpload caps a single request body.
 	MaxUpload int64
+	// UploadIdle is how long an upload that has been taken may go without a byte
+	// of it arriving before it is given up with a 408. It is not a limit on how
+	// long one takes. Zero is no limit.
+	UploadIdle time.Duration
 }
 
 const defaultMaxUpload = 64 << 30 // 64 GiB
@@ -281,7 +285,7 @@ func (s *Server) Handler() http.Handler {
 	// write/create/delete only where world-writable — i.e. the public folders).
 	// They are also the routes a person's key reaches, and all of them.
 	mux.HandleFunc("GET /api/files/", s.keyed(reading, s.handleGet))
-	mux.HandleFunc("PUT /api/files/", s.keyed(writing, s.handlePut))
+	mux.HandleFunc("PUT /api/files/", s.keyed(writing, s.patient(s.handlePut)))
 	mux.HandleFunc("DELETE /api/files/", s.keyed(writing, s.handleDelete))
 	mux.HandleFunc("POST /api/dirs/", s.keyed(writing, s.handleMkdir))
 	mux.HandleFunc("POST /api/rename/", s.keyed(writing, s.handleRename))
@@ -295,7 +299,7 @@ func (s *Server) Handler() http.Handler {
 	// The same files for tools that speak WebDAV (dav.go). Its own way in: a key,
 	// and neither a session nor a visitor.
 	mux.HandleFunc("/dav", s.handleDav)
-	mux.HandleFunc("/dav/", s.handleDav)
+	mux.HandleFunc("/dav/", s.patient(s.handleDav))
 
 	mux.HandleFunc("POST /api/shares", s.authed(s.handleShareCreate))
 	mux.HandleFunc("GET /api/shares", s.authed(s.handleShareList))
@@ -1253,6 +1257,13 @@ func writeFSError(w http.ResponseWriter, err error) {
 	if errors.As(err, &tooBig) {
 		writeError(w, http.StatusRequestEntityTooLarge,
 			fmt.Sprintf("larger than the %d bytes an upload may be", tooBig.Limit))
+		return
+	}
+	// Or how long it may go without arriving. The connection is no use after: what
+	// is left of the body could still come on it.
+	if errors.Is(err, errStalled) {
+		w.Header().Set("Connection", "close")
+		writeError(w, http.StatusRequestTimeout, errStalled.Error())
 		return
 	}
 	var e *vfs.Errno

@@ -69,6 +69,7 @@ func realMain() error {
 		maxHelpers    = flag.Int("max-helpers", helperpool.DefaultMaxHelpers, "cap on concurrently running helpers")
 		credsTTL      = flag.Duration("creds-ttl", helperpool.DefaultCredsTTL, "how long a credential lookup is reused; also the delay before a group change takes effect")
 		maxUpload     = flag.Int64("max-upload", 64<<30, "largest accepted request body in bytes")
+		uploadIdle    = flag.Duration("upload-idle-timeout", 5*time.Minute, "how long an upload may go without a byte of it arriving before it is given up; not a limit on the whole upload. 0 is no limit, and a client that stops then holds a helper for as long as it likes")
 		sharesFile    = flag.String("shares", "/var/lib/darak/shares.json", "where share links are kept; must NOT be on the data volume")
 		freeFailures  = flag.Int("password-free-failures", server.DefaultFreeFailures, "how many times in a row a password may be wrong, on signing in and on a share link's form, before the next attempt has to wait: 1s, doubling with each further failure up to -password-max-wait. Counted per account (or link) and client address, in memory, by each replica for itself. 0 turns the limit off")
 		maxWait       = flag.Duration("password-max-wait", server.DefaultMaxWait, "the longest an attempt at a password has to wait after failures; 0 turns the limit off")
@@ -435,6 +436,7 @@ func realMain() error {
 		FreeFailures:     *freeFailures,
 		MaxWait:          *maxWait,
 		ForwardedFor:     *forwardedFor,
+		UploadIdle:       *uploadIdle,
 		AnonymousUser:    *anonymousUser,
 		Evict:            pool.Evict,
 	})
@@ -460,7 +462,7 @@ func realMain() error {
 		Handler: srv.Handler(),
 		// A stalled client must not hold a helper slot open indefinitely, but an
 		// upload can legitimately take a long time — so bound the handshake and
-		// the headers, and leave the body to MaxUpload and the client's patience.
+		// the headers, and leave the body to MaxUpload and UploadIdle.
 		ReadHeaderTimeout: 20 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}

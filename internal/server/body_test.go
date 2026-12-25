@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,8 +13,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/lesomnus/darak/internal/uiproc"
@@ -417,5 +420,180 @@ func TestAnUploadRefusedBeforeItIsSentIsNotAskedFor(t *testing.T) {
 	line, err := bufio.NewReader(c).ReadString('\n')
 	if err != nil || !strings.HasPrefix(line, "HTTP/1.1 401 ") {
 		t.Errorf("answered %q (%v), want the 401 and nothing before it", line, err)
+	}
+}
+
+// idleHarness serves uploads that are given up after idle without a byte. The
+// file they are of is there already.
+func idleHarness(t *testing.T, idle time.Duration) (*harness, []idleRoute) {
+	t.Helper()
+	h := newHarness(t, fakeAuth{ok: true})
+	cfg := Config{FS: &vfs.FS{Pool: h.doer}, Auth: fakeAuth{ok: true}, UploadIdle: idle}
+	keyed, _, _ := withKeys(t)
+	keyed(&cfg)
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.srv = s.Handler()
+	hardenUpload(t, h, h.login("alice"), "as it was")
+	return h, []idleRoute{
+		{"/api/files/homes/alice/f.txt", "Cookie", h.login("alice").String()},
+		{"/dav/homes/alice/f.txt", "Authorization", "Bearer rt_all"},
+	}
+}
+
+type idleRoute struct{ target, header, value string }
+
+// idlePut uploads what is written to the pipe, and answers with the response's
+// body read.
+func idlePut(t *testing.T, srv *httptest.Server, to idleRoute, body io.Reader) (*http.Response, string) {
+	t.Helper()
+	req, err := http.NewRequest("PUT", srv.URL+to.target, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(to.header, to.value)
+	client := srv.Client()
+	client.Timeout = 3 * time.Second
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("PUT %s: %v", to.target, err)
+	}
+	defer res.Body.Close()
+	got, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("PUT %s: %v", to.target, err)
+	}
+	return res, string(got)
+}
+
+// idleTree is everything in alice's folder, the trash and temporary files with it.
+func idleTree(t *testing.T, h *harness) (names []string) {
+	t.Helper()
+	err := filepath.WalkDir(filepath.Join(h.root, "homes/alice"), func(p string, _ os.DirEntry, err error) error {
+		names = append(names, p)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+// idleEach runs f for every way there is to upload, over each protocol: the
+// deadline is the connection's in one and the stream's in the other.
+func idleEach(t *testing.T, idle time.Duration, f func(t *testing.T, h *harness, srv *httptest.Server, to idleRoute)) {
+	for proto, serve := range map[string]func(*testing.T, http.Handler) *httptest.Server{
+		"HTTP/1.1": hardenServe, "HTTP/2.0": hardenServe2,
+	} {
+		h, routes := idleHarness(t, idle)
+		for _, to := range routes {
+			t.Run(proto+to.target, func(t *testing.T) { f(t, h, serve(t, h.srv), to) })
+		}
+	}
+}
+
+// An upload that was taken and then stops arriving is given up, and told so. It
+// is as if it had not been begun: the file it was to replace is what it was, and
+// there is nothing beside it, in the trash either.
+//
+// The patience for other bodies is far longer here, so that being answered in
+// time also says that what is left of the upload is not waited for again.
+func TestAnUploadThatStopsArrivingIsGivenUp(t *testing.T) {
+	hardenPatience(t, time.Minute)
+	idleEach(t, 60*time.Millisecond, func(t *testing.T, h *harness, srv *httptest.Server, to idleRoute) {
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		// The client waits for its own body before it gives up on an answer.
+		late := time.AfterFunc(2*time.Second, func() { pw.CloseWithError(errors.New("still waited for after two seconds")) })
+		defer late.Stop()
+		was := idleTree(t, h)
+		go func() { _, _ = pw.Write(hardenContent()) }()
+
+		res, body := idlePut(t, srv, to, pr)
+		if res.StatusCode != http.StatusRequestTimeout || !strings.Contains(body, "stopped arriving") {
+			t.Errorf("= %d %s, want 408", res.StatusCode, body)
+		}
+		if res.ProtoMajor == 1 && !res.Close {
+			t.Error("the connection was kept, with the rest of an upload to come on it")
+		}
+		if got := idleTree(t, h); !slices.Equal(got, was) {
+			t.Errorf("there is %q now, and was %q", got, was)
+		}
+		if got, err := os.ReadFile(filepath.Join(h.root, "homes/alice/f.txt")); string(got) != "as it was" {
+			t.Errorf("the file is %q (%v) now", got, err)
+		}
+	})
+}
+
+// It is time without progress that is limited. One that takes several times as
+// long, a byte at a time, is progress.
+func TestAnUploadThatTricklesIsStoredWhole(t *testing.T) {
+	const idle = 240 * time.Millisecond
+	const content = "123456789"
+	idleEach(t, idle, func(t *testing.T, h *harness, srv *httptest.Server, to idleRoute) {
+		t.Parallel()
+		// Its own file, since these run together.
+		to.target += "-" + srv.Listener.Addr().String()
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			for i := range content {
+				_, _ = pw.Write([]byte{content[i]})
+				time.Sleep(idle / 3)
+			}
+		}()
+		if res, body := idlePut(t, srv, to, pr); res.StatusCode/100 != 2 {
+			t.Fatalf("= %d %s, want it taken", res.StatusCode, body)
+		}
+		got, err := os.ReadFile(filepath.Join(h.root, to.target[strings.Index(to.target, "homes/"):]))
+		if string(got) != content {
+			t.Errorf("stored %q (%v), want %q", got, err, content)
+		}
+	})
+}
+
+// Nor does it matter how much there is.
+func TestALargeUploadIsStoredWhole(t *testing.T) {
+	content := bytes.Repeat(hardenContent(), 32) // 10 MiB
+	idleEach(t, 200*time.Millisecond, func(t *testing.T, h *harness, srv *httptest.Server, to idleRoute) {
+		if res, body := idlePut(t, srv, to, bytes.NewReader(content)); res.StatusCode/100 != 2 {
+			t.Fatalf("= %d %s, want it taken", res.StatusCode, body)
+		}
+		if got, err := os.ReadFile(filepath.Join(h.root, "homes/alice/f.txt")); !bytes.Equal(got, content) {
+			t.Errorf("stored %d bytes (%v), want the %d that were sent", len(got), err, len(content))
+		}
+	})
+}
+
+// idleWriter remembers the deadlines it is given.
+type idleWriter struct {
+	*httptest.ResponseRecorder
+	set []time.Time
+}
+
+func (w *idleWriter) SetReadDeadline(at time.Time) error {
+	w.set = append(w.set, at)
+	return nil
+}
+
+// A deadline is a call into the connection, or over HTTP/2 a message to it, and
+// a fast upload is read thousands of times a second. It is moved when there is
+// something to gain by it, and is gone when the body has ended, whatever is done
+// with it then. With no limit it is lifted once and left alone.
+func TestAnUploadsDeadlineIsNotSetForEveryRead(t *testing.T) {
+	for idle, want := range map[time.Duration]int{time.Minute: 3, 0: 2} {
+		s := &Server{cfg: Config{UploadIdle: idle}}
+		w := &idleWriter{ResponseRecorder: httptest.NewRecorder()}
+		r := httptest.NewRequest("PUT", "/api/files/x", iotest.OneByteReader(bytes.NewReader(hardenContent()[:10000])))
+		punctual(s.patient(func(w http.ResponseWriter, r *http.Request) {
+			if n, err := io.Copy(io.Discard, r.Body); n != 10000 || err != nil {
+				t.Errorf("read %d, %v", n, err)
+			}
+		})).ServeHTTP(w, r)
+		if len(w.set) != want || !w.set[len(w.set)-1].IsZero() {
+			t.Errorf("with a limit of %v the deadline was set to %v, want %d of them and none at the end", idle, w.set, want)
+		}
 	}
 }
