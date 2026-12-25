@@ -392,8 +392,10 @@ wbinfo -p >/dev/null 2>&1 || die "winbindd did not become ready; web logins woul
 
 # --- hot-reload (nss-only) --------------------------------------------------
 #
-# Keep /etc/passwd in step with the roster without a restart: sessions live in
-# process memory, so a restart logs everyone out. `usersync watch --nss-only`
+# Keep /etc/passwd in step with the roster without a restart: a restart takes the
+# web down until this script is through again and cuts off a long upload, and
+# with no DARAK_COOKIE_KEY_FILE it also logs everyone out, because the key that
+# signs the sessions is then made anew. `usersync watch --nss-only`
 # re-applies the NSS accounts on every roster change (the SMB pod's own watch
 # reconciles tdbsam and the folders). In `audit` mode usersync must not apply and
 # watch refuses it, so the watcher is only started in manage mode.

@@ -33,7 +33,7 @@ usersync는 아직 태그된 릴리즈가 없어서 **커밋 해시**로 고정�
 |---|---|
 | `DARAK_DATA` → `/srv/data` | 파일. 실제 데이터셋(bind), docker 볼륨이 아닙니다 |
 | `samba` 볼륨 → `/var/lib/samba` | tdbsam. **비밀번호는 roster에서 재생성할 수 없습니다** |
-| `state` 볼륨 → `/var/lib/darak` | 공유 링크 토큰, SSO 매핑·요청 큐·변경 이력 |
+| `state` 볼륨 → `/var/lib/darak` | 공유 링크 토큰, 활동 기록, 닫힌 세션 기록, SSO 로그인 기록과 이력 |
 | `DARAK_CONFIG` → `/etc/darak` (ro) | roster.yaml, usersync.yaml — **입력**이지 상태가 아닙니다 |
 | **`/etc/passwd`** | **유지되지 않습니다.** 부팅마다 roster에서 재구성됩니다 |
 
