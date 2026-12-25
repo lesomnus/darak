@@ -8,6 +8,10 @@
 #
 # The image is built from a tar on stdin, so this works when the docker daemon is
 # a sidecar and cannot see the local filesystem.
+#
+# One test mounts a directory, which an ordinary container may not do, and is
+# skipped. DARAK_TEST_MOUNTS=1 runs it as well, in a container of its own that is
+# given CAP_SYS_ADMIN and no AppArmor profile.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -20,3 +24,20 @@ tar -c --exclude=.git --exclude=node_modules --exclude=./dist . | docker build -
 
 echo "==> running"
 docker run --rm "$tag"
+
+if [ "${DARAK_TEST_MOUNTS:-}" != 1 ]; then
+	echo "==> TestARemovalStopsAtAMount was skipped; DARAK_TEST_MOUNTS=1 runs it, with CAP_SYS_ADMIN"
+	exit 0
+fi
+echo "==> running what mounts"
+out="$(docker run --rm --cap-add SYS_ADMIN --security-opt apparmor=unconfined "$tag" \
+	go test -tags integration -count 1 -v -run '^TestARemovalStopsAtAMount$' ./internal/integration/ 2>&1)" || {
+	echo "$out"
+	exit 1
+}
+echo "$out"
+# A skip is a success to `go test`, and here it is what was asked not to happen.
+grep -q '^--- PASS: TestARemovalStopsAtAMount' <<<"$out" || {
+	echo "==> it was skipped all the same: this docker does not allow the mount" >&2
+	exit 1
+}

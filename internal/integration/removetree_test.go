@@ -419,7 +419,7 @@ func TestATrashThatIsALinkIsNotEmptied(t *testing.T) {
 //
 // Mounting needs a privilege the container is not given by default:
 //
-//	docker run --rm --cap-add SYS_ADMIN --security-opt apparmor=unconfined <image>
+//	DARAK_TEST_MOUNTS=1 scripts/verify-integration.sh
 func TestARemovalStopsAtAMount(t *testing.T) {
 	home, _ := treeWorld(t)
 	live := filepath.Join(dataRoot, "homes/alice/live")
