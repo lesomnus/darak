@@ -55,6 +55,25 @@ func main() {
 	}
 }
 
+// logLevels are what -log-level takes, from the most that is written to the least.
+var logLevels = []slog.Level{slog.LevelDebug, slog.LevelInfo, slog.LevelWarn, slog.LevelError}
+
+// setLogLevel has the log written from this level up. It is the level of the
+// logger slog starts with and not another logger, so a line looks as it always
+// has. Only these names: slog reads others, such as info+2, which nothing here
+// writes anything at.
+func setLogLevel(name string) error {
+	names := make([]string, len(logLevels))
+	for i, v := range logLevels {
+		names[i] = strings.ToLower(v.String())
+		if name == names[i] {
+			slog.SetLogLoggerLevel(v)
+			return nil
+		}
+	}
+	return fmt.Errorf("-log-level %q: want one of %s", name, strings.Join(names, ", "))
+}
+
 func realMain() error {
 	var (
 		addr          = flag.String("addr", ":8080", "listen address")
@@ -90,6 +109,7 @@ func realMain() error {
 		activityDir   = flag.String("activity", "/var/lib/darak/activity", "where the who-changed-what record is kept; empty disables it")
 		activityKeep  = flag.Duration("activity-keep", activity.DefaultKeep, "how long to keep activity records (permanent retention is a backup's job)")
 		smbLog        = flag.String("smb-log", "/var/log/samba/audit.log", "smbd's log, read for full_audit records; empty disables the SMB half")
+		logLevel      = flag.String("log-level", "info", "the least that is written to the log: debug, info, warn or error. debug adds why each key that does not work was refused; anybody can send those, so it is for finding something out and not for every day. warn and error leave out records of who changed or was shown a password")
 		trusted       []string
 		brandName     = flag.String("brand-name", server.DefaultBrandName, "what the interface calls this installation, in the corner and in the page title")
 		brandLogo     = flag.String("brand-logo", "", "image file to draw in the corner instead of the built-in mark (svg, png, jpg, webp, gif, avif, ico; read once at startup)")
@@ -118,6 +138,11 @@ func realMain() error {
 		return nil
 	})
 	flag.Parse()
+
+	// First, so that it holds for everything said below.
+	if err := setLogLevel(*logLevel); err != nil {
+		return err
+	}
 
 	// Starting a process as another user needs privilege. Without it every
 	// request would fail at its first file access, which is a confusing way to

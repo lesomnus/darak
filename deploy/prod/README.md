@@ -305,6 +305,8 @@ docker compose exec darak cat /proc/self/uid_map   # "0 0 4294967295"
 2. `/run/darak-health-url` — entrypoint가 HTTP인지 HTTPS인지 정한 뒤 적어 둔 주소
 3. `http://localhost:8080/`
 
+**로그 수준은 `DARAK_LOG_LEVEL`입니다.** `debug`·`info`·`warn`·`error` 중 하나이고 기본은 `info`입니다. 다른 값이면 기동을 거부합니다. `debug`는 통하지 않는 키를 왜 거절했는지(만료, 발급자가 알리지 않은 알고리즘, 다른 API의 토큰 등)를 더 적습니다. 원인을 찾을 때만 켜세요 — 틀린 키는 누구나 얼마든지 보낼 수 있어 로그가 그것으로 찹니다. `warn`·`error`로 올리면 비밀번호를 바꾸거나 초기 비밀번호를 본 기록도 빠집니다.
+
 **시드 파일은 호스트에서 `0600`으로 두세요.** 읽기 전용으로 마운트되므로 컨테이너가 고칠 수 없고, usersync가 기동할 때마다 경고합니다.
 
 ```sh

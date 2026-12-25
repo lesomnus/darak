@@ -157,6 +157,14 @@ if [[ -n ${DARAK_BRAND_LOGO:-} ]]; then
 	args+=(-brand-logo "$DARAK_BRAND_LOGO")
 fi
 
+# How much darak writes to the log. Unset leaves it at its default, info.
+if [[ -n ${DARAK_LOG_LEVEL:-} ]]; then
+	case $DARAK_LOG_LEVEL in
+	debug | info | warn | error) args+=(-log-level "$DARAK_LOG_LEVEL") ;;
+	*) die "DARAK_LOG_LEVEL=$DARAK_LOG_LEVEL is not a log level — use debug, info, warn or error" ;;
+	esac
+fi
+
 # Signing in with the company account. Off unless an issuer is given.
 #
 # It adds a way to prove WHO somebody is and nothing else: which account that is

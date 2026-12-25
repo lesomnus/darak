@@ -109,6 +109,7 @@ services:
       DARAK_ADMIN_GID:
       DARAK_ADMIN_MEMBERS:
       DARAK_ANONYMOUS_USER:
+      DARAK_LOG_LEVEL:
       # The three *_KEY_FILE and *_SECRET_FILE settings name a file inside the
       # container, and nothing above mounts one: see "시크릿" in README.md.
       DARAK_COOKIE_KEY_FILE:
