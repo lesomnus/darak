@@ -89,7 +89,7 @@ func snapshot(t *testing.T, dir string) []string {
 func removeTree(t *testing.T, h *helperpool.Helper, p string) (pieces int, errno unix.Errno) {
 	t.Helper()
 	for pieces = 1; ; pieces++ {
-		resp, _ := do(t, h, &wire.Request{Op: wire.OpRemoveTree, Path: p})
+		resp, _ := do(t, h, &wire.Request{Op: wire.OpPurge, Path: p})
 		if resp.Has&wire.HasMore == 0 {
 			return pieces, unix.Errno(resp.Errno)
 		}
@@ -281,7 +281,7 @@ func TestALargeTreeDoesNotHoldUpItsUser(t *testing.T) {
 	}
 	alice := alicesHelper(t)
 
-	resp, _ := do(t, alice, &wire.Request{Op: wire.OpRemoveTree, Path: "homes/alice/.trash/big"})
+	resp, _ := do(t, alice, &wire.Request{Op: wire.OpPurge, Path: "homes/alice/.trash/big"})
 	if !resp.OK() || resp.Has&wire.HasMore == 0 {
 		t.Fatalf("the first piece: errno = %v, has = %b; want more", unix.Errno(resp.Errno), resp.Has)
 	}
@@ -385,7 +385,7 @@ func TestALinkExchangedForADirectoryDoesNotLeadToAlicesFiles(t *testing.T) {
 }
 
 // Bob puts a link where the team's trash was. What alice then removes "from the
-// trash" would be a folder of her own.
+// trash" would be a folder of her own, or a file.
 func TestATrashThatIsALinkIsNotEmptied(t *testing.T) {
 	_, team := treeWorld(t)
 	s := newStack(t)
@@ -393,16 +393,20 @@ func TestATrashThatIsALinkIsNotEmptied(t *testing.T) {
 	plantDir(t, live, aliceUID, aliceGID, 0o700)
 	plantDir(t, live+"/photos", aliceUID, aliceGID, 0o700)
 	plantFile(t, live+"/photos/kept.txt", "kept", aliceUID, aliceGID, 0o600)
+	plantFile(t, live+"/note.txt", "kept too", aliceUID, aliceGID, 0o600)
 	t.Cleanup(func() { os.RemoveAll(live) })
 	before := snapshot(t, live)
 
 	if err := errors.Join(os.Remove(team), os.Symlink("../../homes/alice/live", team)); err != nil {
 		t.Fatal(err)
 	}
-	resp := s.do(s.client("alice"), "DELETE", "/api/files/teams/team-a/.trash/photos", nil)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("DELETE = %d, want 400", resp.StatusCode)
+	alice := s.client("alice")
+	for _, p := range []string{"photos", "note.txt"} {
+		resp := s.do(alice, "DELETE", "/api/files/teams/team-a/.trash/"+p, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("DELETE %s = %d, want 400", p, resp.StatusCode)
+		}
 	}
 	if after := snapshot(t, live); !slices.Equal(before, after) {
 		t.Errorf("alice's files changed:\n before %q\n after  %q", before, after)

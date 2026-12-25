@@ -7,7 +7,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// One REMOVETREE does at most this much and then answers that there is more.
+// One PURGE does at most this much and then answers that there is more.
 //
 // Nobody waits behind it, since requests run concurrently. But one that is
 // running cannot be told that the client has left, and a helper is not replaced
@@ -61,13 +61,14 @@ type treeWalk struct {
 	opening func(name string)
 }
 
-// removeTree removes a directory and all that is in it, or a piece of that.
+// purge removes a name for good: a file or a link by itself, and a directory with
+// all that is in it, or a piece of that.
 //
 // It answers HasMore when it stopped early or left something it has yet to try
 // again. Asking again is how it goes on: nothing is remembered in between, and a
 // tree that is half removed is simply a smaller one. An answer with HasMore has
 // always removed something, so asking until there is no more comes to an end.
-func (h *Helper) removeTree(req *wire.Request) (*wire.Response, int) {
+func (h *Helper) purge(req *wire.Request) (*wire.Response, int) {
 	dir, base, err := split(req.Path)
 	if err != nil {
 		return fail(req.ID, err)
@@ -76,7 +77,7 @@ func (h *Helper) removeTree(req *wire.Request) (*wire.Response, int) {
 	// The server decided that this may be removed for good by reading the path, and
 	// with a link in it the path is not where the folder is: whoever can write to
 	// a team's folder could put one where its trash was, and have a colleague who
-	// empties the trash remove something else, all of it.
+	// empties the trash remove something live.
 	parent, err := unix.Openat2(h.rootFD, dir, &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
 		Resolve: resolveFlags | unix.RESOLVE_NO_SYMLINKS,
@@ -89,7 +90,18 @@ func (h *Helper) removeTree(req *wire.Request) (*wire.Response, int) {
 	w := &treeWalk{low: 1, buf: make([]byte, 32<<10), opening: h.opening}
 	defer w.close()
 
-	// Anything that is not a directory is refused here, a link to one included.
+	// Removed first and asked about after, as in list. What is not a directory is
+	// done with here, and a link goes without what it points to. EISDIR is said only
+	// once the kernel has found that this user may remove the name, so a folder
+	// they could not remove is not emptied for nothing.
+	if err := unix.Unlinkat(parent, base, 0); err != unix.EISDIR {
+		if err != nil {
+			return fail(req.ID, err)
+		}
+		return ok(req.ID)
+	}
+
+	// Should it no longer be a directory, or be a link to one, that is refused.
 	fd, err := w.open(parent, base)
 	if err != nil {
 		return fail(req.ID, err)

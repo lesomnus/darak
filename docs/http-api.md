@@ -486,7 +486,7 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 | 403 | 지울 권한이 없는 것이 안에 있다. 나머지는 지웠고, 그것과 폴더는 남아 있다 |
 | 409 `something in it is mounted from elsewhere` | 다른 곳에서 마운트된 폴더가 안에 있다. 거기서 멈췄다 |
 | 409 `directory is not empty` | 지우는 동안 새 파일이 들어왔다. 다시 하면 된다 |
-| 400 `the path goes through a link` | `.trash` 나 그 위의 폴더가 심볼릭 링크다. 폴더는 지우지 않는다 |
+| 400 `the path goes through a link` | `.trash` 나 그 위의 폴더가 심볼릭 링크다. 파일이든 폴더든 아무것도 지우지 않았다 |
 
 `<domain>/.trash` 자체를 지우는 요청은 400 이다.
 

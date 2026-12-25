@@ -33,7 +33,7 @@ func watchTrees(fs *FS) *[]string {
 	var asked []string
 	under := fs.Pool
 	fs.Pool = doerFunc(func(ctx context.Context, user string, req *wire.Request) (*wire.Response, *os.File, error) {
-		if req.Op == wire.OpRemoveTree {
+		if req.Op == wire.OpPurge {
 			asked = append(asked, req.Path)
 		}
 		return under.Do(ctx, user, req)
@@ -140,6 +140,29 @@ func TestTheTreeRemovedIsTheOneThatWasDecidedAbout(t *testing.T) {
 	}
 }
 
+// `.trash` is a name in a folder that others can write to, and one of them can put
+// a link there. What is in the folder it leads to is not in the trash, whether it
+// is a file or a folder that is asked for.
+func TestNothingIsRemovedForGoodThroughATrashThatIsALink(t *testing.T) {
+	fs, root := newFS(t)
+	fs.Record = func(_ context.Context, _, action, p, _ string) { t.Errorf("recorded %s %s", action, p) }
+	putFile(t, root, "teams/design/live/a.txt")
+	putFile(t, root, "teams/design/live/docs/b.txt")
+	if err := os.Symlink("live", filepath.Join(root, "teams/design", TrashDir)); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.txt", "docs"} {
+		if err := fs.Remove(context.Background(), "alice", "teams/design/.trash/"+name); !isErrno(err, unix.ELOOP) {
+			t.Errorf("%s: err = %v, want ELOOP", name, err)
+		}
+	}
+	for _, p := range []string{"a.txt", "docs/b.txt"} {
+		if got := read(t, root, "teams/design/live/"+p); got != "x" {
+			t.Errorf("%s = %q", p, got)
+		}
+	}
+}
+
 // The condition above is in one place, and holds for as long as that is the only
 // one there is. So the server's source is read for others.
 func TestOnlyRemoveAsksForATreeToBeRemoved(t *testing.T) {
@@ -170,7 +193,7 @@ func TestOnlyRemoveAsksForATreeToBeRemoved(t *testing.T) {
 					in = fn.Name.Name
 				}
 				ast.Inspect(decl, func(n ast.Node) bool {
-					if sel, ok := n.(*ast.SelectorExpr); ok && (sel.Sel.Name == "OpRemoveTree" || sel.Sel.Name == "removeTree") {
+					if sel, ok := n.(*ast.SelectorExpr); ok && (sel.Sel.Name == "OpPurge" || sel.Sel.Name == "purge") {
 						uses = append(uses, filepath.Base(p)+": "+in+" uses "+sel.Sel.Name)
 					}
 					return true
@@ -183,7 +206,7 @@ func TestOnlyRemoveAsksForATreeToBeRemoved(t *testing.T) {
 		}
 	}
 	slices.Sort(uses)
-	want := []string{"vfs.go: Remove uses removeTree", "vfs.go: removeTree uses OpRemoveTree"}
+	want := []string{"vfs.go: Remove uses purge", "vfs.go: purge uses OpPurge"}
 	if !slices.Equal(uses, want) {
 		t.Errorf("uses = %q, want %q", uses, want)
 	}
@@ -191,10 +214,7 @@ func TestOnlyRemoveAsksForATreeToBeRemoved(t *testing.T) {
 
 // pieces is a helper whose tree takes n requests to remove.
 func pieces(n int, asked *int, each func()) Doer {
-	return doerFunc(func(_ context.Context, _ string, req *wire.Request) (*wire.Response, *os.File, error) {
-		if req.Op != wire.OpRemoveTree {
-			return &wire.Response{Errno: uint32(unix.EISDIR)}, nil, nil
-		}
+	return doerFunc(func(context.Context, string, *wire.Request) (*wire.Response, *os.File, error) {
 		*asked++
 		each()
 		if *asked < n {

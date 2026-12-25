@@ -49,9 +49,9 @@ func treeLink(t *testing.T, to, p string) {
 	}
 }
 
-// ask sends one REMOVETREE.
+// ask sends one PURGE.
 func ask(h *Helper, p string) (more bool, errno unix.Errno) {
-	resp, _ := h.dispatch(&wire.Request{Op: wire.OpRemoveTree, Path: p})
+	resp, _ := h.dispatch(&wire.Request{Op: wire.OpPurge, Path: p})
 	return resp.Has&wire.HasMore != 0, unix.Errno(resp.Errno)
 }
 
@@ -323,12 +323,13 @@ func TestWhatMayNotBeRemovedStaysAndTheRestGoes(t *testing.T) {
 	treeGone(t, old+"/z")
 }
 
-// It is for a directory, at the very path that was asked about.
-func TestRemoveTreeRefusesWhatIsNotADirectoryThere(t *testing.T) {
+// It is for what is at the very path that was asked about, and takes no path that
+// leads elsewhere, for a file no more than for a folder.
+func TestARemovalForGoodIsOfWhatIsAtThatVeryPath(t *testing.T) {
 	h, root := treeHelper(t)
 	kept := treeFile(t, filepath.Join(root, "docs/sub/kept.txt"), "kept")
-	treeFile(t, filepath.Join(root, "file"), "file")
-	treeLink(t, "docs", filepath.Join(root, "link"))
+	live := treeFile(t, filepath.Join(root, "docs/live.txt"), "live")
+	file := treeFile(t, filepath.Join(root, "file"), "file")
 	treeLink(t, "../docs", filepath.Join(root, "team/.trash"))
 
 	for _, tt := range []struct {
@@ -340,11 +341,12 @@ func TestRemoveTreeRefusesWhatIsNotADirectoryThere(t *testing.T) {
 		{"docs/..", []unix.Errno{unix.EINVAL}},
 		{"docs/", []unix.Errno{unix.EINVAL}},
 		{"none", []unix.Errno{unix.ENOENT}},
-		{"file", []unix.Errno{unix.ENOTDIR}},
-		{"link", []unix.Errno{unix.ELOOP, unix.ENOTDIR}},
-		// The helper would open this path for anything else. Here it is not the
-		// place that was decided about.
+		{"file/", []unix.Errno{unix.EINVAL}},
+		{"file/x", []unix.Errno{unix.ENOTDIR}},
+		// The helper would open these paths for anything else. Here they are not
+		// the place that was decided about.
 		{"team/.trash/sub", []unix.Errno{unix.ELOOP}},
+		{"team/.trash/live.txt", []unix.Errno{unix.ELOOP}},
 		{"../" + filepath.Base(root) + "/docs", []unix.Errno{unix.EXDEV}},
 		{filepath.Join(root, "docs"), []unix.Errno{unix.EXDEV}},
 	} {
@@ -358,5 +360,27 @@ func TestRemoveTreeRefusesWhatIsNotADirectoryThere(t *testing.T) {
 		}
 	}
 	treeHolds(t, kept, "kept")
-	treeHolds(t, filepath.Join(root, "file"), "file")
+	treeHolds(t, live, "live")
+	treeHolds(t, file, "file")
+}
+
+// What is not a folder goes at once, and a link as a link, one to a folder
+// included.
+func TestAFileOrALinkIsRemovedForGoodAsItself(t *testing.T) {
+	h, root := treeHelper(t)
+	kept := treeFile(t, filepath.Join(root, "docs/kept.txt"), "kept")
+	file := treeFile(t, filepath.Join(root, "trash/a.txt"), "a")
+	treeLink(t, "../docs/kept.txt", filepath.Join(root, "trash/to-file"))
+	treeLink(t, "../docs", filepath.Join(root, "trash/to-folder"))
+	if err := unix.Mkfifo(filepath.Join(root, "trash/pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.txt", "to-file", "to-folder", "pipe"} {
+		if more, errno := ask(h, "trash/"+name); more || errno != 0 {
+			t.Errorf("%s: more = %v, errno = %v", name, more, errno)
+		}
+		treeGone(t, filepath.Join(root, "trash", name))
+	}
+	treeGone(t, file)
+	treeHolds(t, kept, "kept")
 }

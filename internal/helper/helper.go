@@ -39,7 +39,7 @@ type Helper struct {
 	// merely probably correct.
 	sendMu sync.Mutex
 
-	// opening, if set, runs in removeTree between finding a directory and opening
+	// opening, if set, runs in purge between finding a directory and opening
 	// it, so a test can put something else under the name exactly there.
 	opening func(name string)
 }

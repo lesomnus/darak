@@ -38,17 +38,18 @@ const (
 	OpSetXattr
 	OpGetXattr
 	OpReadDir
-	// OpRemoveTree removes a directory and everything in it, for good. It is one
-	// operation, and not a loop of the others driven by the server, because the
+	// OpPurge removes a name for good, and a directory with everything in it. It is
+	// one operation, and not a loop of the others driven by the server, because the
 	// server could only name what it had been listed: each name would be resolved
 	// again from the root, and be whatever it was by then. The helper holds on to
-	// the directories instead.
+	// the directories instead. For the same reason it takes no link on the way to
+	// the name, which UNLINK does.
 	//
 	// It knows nothing of what may be removed for good. That is decided where it is
 	// asked for, which is one place: vfs.FS.Remove.
-	OpRemoveTree
+	OpPurge
 
-	opMax = OpRemoveTree
+	opMax = OpPurge
 )
 
 var opNames = [...]string{
@@ -63,8 +64,7 @@ var opNames = [...]string{
 	OpSetXattr: "SETXATTR",
 	OpGetXattr: "GETXATTR",
 	OpReadDir:  "READDIR",
-
-	OpRemoveTree: "REMOVETREE",
+	OpPurge:    "PURGE",
 }
 
 func (o Op) String() string {
@@ -138,7 +138,7 @@ const (
 	// HasMore means the listing was truncated to fit MaxFrame. Resume by asking
 	// again with Request.Name set to the last entry returned.
 	//
-	// From REMOVETREE it means that the tree is not gone yet. Resume by asking the
+	// From PURGE it means that the tree is not gone yet. Resume by asking the
 	// same again; there is no cursor, because what is left is the tree.
 	HasMore uint8 = 1 << 3
 	// HasValue means a byte string follows — the value read by GETXATTR. It is

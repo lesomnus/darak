@@ -708,17 +708,8 @@ func (f *FS) Remove(ctx context.Context, user, p string) error {
 	// keeping it.
 	if f.isTrash(ctx, path.Dir(path.Clean(p))) {
 		// Already in the trash: emptying it has to actually remove things.
-		err := f.unlink(ctx, user, p)
-		if isErrno(err, unix.EISDIR) {
-			// A folder goes with everything in it. The kernel says EISDIR only once it
-			// has found that this user may remove the name, so a folder they could
-			// not remove is not emptied first.
-			//
-			// Cleaned, because that is the path isTrash was asked about: with a `..`
-			// after a link in it, the one that came may lead somewhere else.
-			err = f.removeTree(ctx, user, path.Clean(p))
-		}
-		if err != nil {
+		// A folder goes with everything in it.
+		if err := f.purge(ctx, user, p); err != nil {
 			return err
 		}
 		f.note(ctx, user, "delete", p, "")
@@ -791,28 +782,36 @@ func (f *FS) unlink(ctx context.Context, user, p string) error {
 	return errnoOf("unlink", p, resp.Errno)
 }
 
-// removeTree removes a folder and everything in it, for good.
+// purge removes p for good, and a folder with everything in it.
 //
-// Remove is its only caller, for a folder that is directly in the trash. The
-// helper does not know what a trash is, so that condition is all that stands
-// between this and somebody's home.
+// Remove is its only caller, for what is directly in the trash. The helper does
+// not know what a trash is, so that condition is all that stands between this and
+// somebody's home.
 //
 // The helper does it in pieces and says after each whether there is more. Going
 // back to the pool for every one is what lets a removal end: when the client has
 // gone, and when the user has been taken out of the team since, whose next
 // helper no longer has its group. What has been removed by then stays removed,
 // and deleting the folder again goes on from there.
-func (f *FS) removeTree(ctx context.Context, user, p string) error {
+func (f *FS) purge(ctx context.Context, user, p string) error {
+	// The path isTrash was asked about is the cleaned one, so that is what is sent:
+	// with a `..` after a link in it, the one that came may lead somewhere else.
+	// Cleaning must not make a name of a path that does not end in one, though,
+	// which the helper refuses in any other request.
+	_, last := path.Split(p)
+	if p = path.Clean(p); last != path.Base(p) {
+		return errnoOf("purge", p, uint32(unix.EINVAL))
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		resp, _, err := f.do(ctx, user, &wire.Request{Op: wire.OpRemoveTree, Path: p})
+		resp, _, err := f.do(ctx, user, &wire.Request{Op: wire.OpPurge, Path: p})
 		if err != nil {
 			return err
 		}
 		if !resp.OK() {
-			return errnoOf("removetree", p, resp.Errno)
+			return errnoOf("purge", p, resp.Errno)
 		}
 		if resp.Has&wire.HasMore == 0 {
 			return nil

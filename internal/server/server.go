@@ -1287,8 +1287,8 @@ func writeFSError(w http.ResponseWriter, err error) {
 		// it takes is to end the share.
 		writeError(w, http.StatusConflict, "something in it is mounted from elsewhere")
 	case unix.ELOOP:
-		// Links that lead round in a circle, or any link at all on the way to a
-		// folder that is to be removed for good.
+		// Links that lead round in a circle, or any link at all on the way to
+		// something that is to be removed for good.
 		writeError(w, http.StatusBadRequest, "the path goes through a link")
 	case unix.EXDEV:
 		// RESOLVE_BENEATH answers this way when a path would leave the root.
