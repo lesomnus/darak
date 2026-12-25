@@ -109,17 +109,40 @@ if [[ -n ${DARAK_COOKIE_KEY_FILE:-} ]]; then
 		die "cannot read $DARAK_COOKIE_KEY_FILE — is the cookie-key secret mounted?"
 	args+=(-cookie-key-file "$DARAK_COOKIE_KEY_FILE")
 fi
-if [[ -n ${DARAK_TLS_CERT:-} ]]; then
+
+# Who terminates TLS. The proxy is asked about first: the compose file always
+# names a certificate and a key, because it has defaults for the two paths, so
+# their being set says nothing about what was meant. Saying 1 here does.
+if [[ ${DARAK_BEHIND_PROXY:-} == "1" ]]; then
+	log "DARAK_BEHIND_PROXY=1: serving plain HTTP; DARAK_TLS_CERT and DARAK_TLS_KEY are not looked at"
+	scheme=http
+elif [[ -n ${DARAK_TLS_CERT:-} ]]; then
 	[[ -n ${DARAK_TLS_KEY:-} ]] || die "DARAK_TLS_CERT is set but DARAK_TLS_KEY is not"
 	[[ -r ${DARAK_TLS_CERT} ]] || die "cannot read $DARAK_TLS_CERT — is the TLS directory mounted?"
 	[[ -r ${DARAK_TLS_KEY} ]] || die "cannot read $DARAK_TLS_KEY"
 	args+=(-tls-cert "$DARAK_TLS_CERT" -tls-key "$DARAK_TLS_KEY")
-elif [[ ${DARAK_BEHIND_PROXY:-} != "1" ]]; then
+	scheme=https
+else
 	# Session cookies are Secure, so over plain HTTP the browser never sends one
 	# back: logins appear to work and nothing happens. Either terminate TLS here
 	# or say explicitly that something in front does.
 	die "no TLS: set DARAK_TLS_CERT and DARAK_TLS_KEY, or DARAK_BEHIND_PROXY=1 if a reverse proxy terminates it"
 fi
+
+# Where the container's health check finds the server, which only this script
+# knows: the scheme was just decided, and the address is darak's own default
+# unless the arguments this script passes on say otherwise. An address that
+# listens on everything is reached as localhost.
+addr=:8080
+previous=
+for arg in "$@"; do
+	case $previous in -addr | --addr) addr=$arg ;; esac
+	case $arg in -addr=* | --addr=*) addr=${arg#*=} ;; esac
+	previous=$arg
+done
+health_host=${addr%:*}
+case $health_host in '' | 0.0.0.0 | '[::]') health_host=localhost ;; esac
+health_url="$scheme://$health_host:${addr##*:}/"
 
 # The mark in the corner and in the tab title. Both optional; without them the
 # interface uses its own glyph and calls itself "파일 서버".
@@ -210,6 +233,10 @@ fi
 install -d -m 0755 "$DATA_ROOT" "$DATA_ROOT/teams"
 install -d -m 0711 "$DATA_ROOT/homes"
 install -d -m 0700 "$STATE_DIR"
+
+# Read by HEALTHCHECK in deploy/prod/Dockerfile, which hands it to `darak
+# healthcheck` as DARAK_HEALTH_URL unless an operator has set that.
+printf '%s\n' "$health_url" >/run/darak-health-url
 
 # --- samba (client only) ----------------------------------------------------
 #

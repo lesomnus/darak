@@ -257,7 +257,13 @@ grep userns-remap /etc/docker/daemon.json    # 없어야 정상
 docker compose exec darak cat /proc/self/uid_map   # "0 0 4294967295"
 ```
 
-**TLS가 필요합니다.** 세션 쿠키가 `Secure`라서 평문 HTTP에서는 브라우저가 되돌려 보내지 않습니다 — 로그인이 성공한 것처럼 보이고 아무 일도 일어나지 않습니다. `DARAK_TLS_CERT`/`DARAK_TLS_KEY`를 주거나, 앞단이 종단한다면 `DARAK_BEHIND_PROXY=1`을 명시하세요. 둘 다 없으면 기동을 거부합니다.
+**TLS가 필요합니다.** 세션 쿠키가 `Secure`라서 평문 HTTP에서는 브라우저가 되돌려 보내지 않습니다 — 로그인이 성공한 것처럼 보이고 아무 일도 일어나지 않습니다. `DARAK_TLS_CERT`/`DARAK_TLS_KEY`를 주거나, 앞단이 종단한다면 `DARAK_BEHIND_PROXY=1`을 명시하세요. 둘 다 없으면 기동을 거부합니다. `DARAK_BEHIND_PROXY=1`이 먼저입니다 — 이 값이 있으면 평문 HTTP로 뜨고 인증서와 키는 보지 않으므로, 두 경로는 그대로 두어도 됩니다.
+
+**헬스체크 주소는 정하지 않아도 됩니다.** 컨테이너의 헬스체크(`Dockerfile`의 `HEALTHCHECK`)가 다음 순서로 주소를 고릅니다.
+
+1. `DARAK_HEALTH_URL` — 비어 있으면 없는 것으로 봅니다
+2. `/run/darak-health-url` — entrypoint가 HTTP인지 HTTPS인지 정한 뒤 적어 둔 주소
+3. `http://localhost:8080/`
 
 **시드 파일은 호스트에서 `0600`으로 두세요.** 읽기 전용으로 마운트되므로 컨테이너가 고칠 수 없고, usersync가 기동할 때마다 경고합니다.
 
@@ -301,7 +307,7 @@ server {
 }
 ```
 
-그리고 `DARAK_BEHIND_PROXY=1`을 주세요. 세션 쿠키는 프록시 뒤에서도 `Secure`로 남습니다 — 브라우저와 프록시 사이가 HTTPS이므로 그게 맞습니다.
+그리고 `.env`에 `DARAK_BEHIND_PROXY=1`을 주세요. TLS 설정은 지우지 않아도 됩니다. 세션 쿠키는 프록시 뒤에서도 `Secure`로 남습니다 — 브라우저와 프록시 사이가 HTTPS이므로 그게 맞습니다.
 
 **서브패스에는 마운트할 수 없습니다.** `https://example.com/darak/` 같은 배치는 지금 동작하지 않습니다: 인터페이스가 `/api/…`를 절대 경로로 부르고, 번들도 `/assets/…`를 절대 경로로 참조합니다. 하위 도메인이나 전용 호스트를 쓰세요. 서브패스가 필요해지면 Vite의 `base`와 `api.ts`의 URL 조립을 함께 고쳐야 하는 일이지, 프록시 설정으로 해결되지 않습니다.
 

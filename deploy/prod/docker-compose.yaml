@@ -73,11 +73,16 @@ services:
       - ${DARAK_TLS_DIR:-./tls}:/etc/darak/tls:ro
 
     environment:
+      # Read unless DARAK_BEHIND_PROXY is 1. The defaults are where DARAK_TLS_DIR
+      # is mounted above.
       DARAK_TLS_CERT: ${DARAK_TLS_CERT:-/etc/darak/tls/fullchain.pem}
       DARAK_TLS_KEY: ${DARAK_TLS_KEY:-/etc/darak/tls/privkey.pem}
-      # Set to 1 instead of the two above when something in front terminates TLS.
+      # Set to 1 when something in front terminates TLS: darak then serves plain
+      # HTTP and the two above are not looked at, so they can stay as they are.
       DARAK_BEHIND_PROXY: ${DARAK_BEHIND_PROXY:-}
-      DARAK_HEALTH_URL: ${DARAK_HEALTH_URL:-https://localhost:8080/}
+      # What the health check asks. Empty means the address the entrypoint
+      # decided on, http or https; set it only to ask something else.
+      DARAK_HEALTH_URL: ${DARAK_HEALTH_URL:-}
       # What the interface calls this installation, and the image beside it.
       # The logo has to be a path the container can see — put it in DARAK_CONFIG
       # (mounted at /etc/darak) and name it from there.

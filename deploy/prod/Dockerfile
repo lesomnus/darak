@@ -163,8 +163,12 @@ RUN chmod 0755 /usr/local/bin/darak /usr/local/bin/darak-helper \
 # the interface. The SMB pod (usersync-smb) owns 445.
 EXPOSE 8080
 
+# What to ask, in order: DARAK_HEALTH_URL if it is set and not empty, else the
+# address the entrypoint started the API server on, http or https, which it left
+# in /run. The interface run alone leaves no file, and an empty variable is
+# darak's own default, http://localhost:8080/.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-	CMD ["/usr/local/bin/darak", "healthcheck"]
+	CMD DARAK_HEALTH_URL="${DARAK_HEALTH_URL:-$(cat /run/darak-health-url 2>/dev/null)}" exec /usr/local/bin/darak healthcheck
 
 # Unprivileged by default, so that running the image with nothing said serves
 # the interface and nothing else (`darak ui`). The API server needs root to
