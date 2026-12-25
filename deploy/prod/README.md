@@ -387,7 +387,7 @@ rsync -aHAX --numeric-ids /srv/data/ /backup/darak/
 
 ## 이 구성이 하지 않는 것
 
-- **감사 로그** — 아직 없습니다(Phase 2)
+- **SMB 감사 로그를 스스로 만드는 것** — 웹에서 한 일은 활동 기록에 바로 남지만, SMB에서 한 일은 SMB 쪽 smbd가 `full_audit`으로 쓴 로그를 darak이 `-smb-log`(기본 `/var/log/samba/audit.log`)에서 읽어 같은 기록에 남깁니다. 이 compose 파일은 그 로그를 마운트하지 않으므로 직접 이어 주어야 합니다. 그 로그로 알 수 없는 것은 [`docs/http-api.md` §6](../../docs/http-api.md)에 있습니다
 - **정리 cron** — 30일 경과 휴지통, 고아 임시 파일 정리가 아직 없습니다
 - **썸네일** — 없습니다. 있게 되면 비특권 seccomp 워커로 분리해야 합니다
-- **SMB 휴지통·감사** — [의도적으로](../../nas-design.md) 제공하지 않습니다
+- **SMB 휴지통** — [의도적으로](../../nas-design.md) 제공하지 않습니다
