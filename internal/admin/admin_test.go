@@ -135,12 +135,18 @@ func TestIsAdminUsesPOSIXGroupMembership(t *testing.T) {
 	}
 }
 
+// exitError is a command that ran and exited with a status, without running one.
+type exitError int
+
+func (e exitError) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
+func (e exitError) ExitCode() int { return int(e) }
+
 // A missing admin group must mean "nobody", never "everybody". Failing open
 // here would turn "the operator has not made the group yet" into an open API.
 func TestIsAdminFailsClosedWhenGroupIsAbsent(t *testing.T) {
 	r := &fakeRunner{
 		out: map[string]string{"getent group admin": ""},
-		err: map[string]error{"getent group admin": errors.New("exit status 2")},
+		err: map[string]error{"getent group admin": fmt.Errorf("getent group admin: %w: ", exitError(2))},
 	}
 	res := fakeResolver{"alice": {UID: 3001, GID: 3001, Groups: []uint32{3001}}}
 
@@ -150,6 +156,27 @@ func TestIsAdminFailsClosedWhenGroupIsAbsent(t *testing.T) {
 	}
 	if got {
 		t.Error("IsAdmin = true with no admin group on the system")
+	}
+}
+
+// Only getent's status 2 says there is no such group. A lookup that could not be
+// made has not said that nobody is an admin, and must not read as if it had.
+func TestIsAdminReportsALookupThatFailed(t *testing.T) {
+	for what, failure := range map[string]error{
+		"getent could not run":      errors.New("exec: no getent"),
+		"getent was killed":         exitError(-1),
+		"getent had another status": exitError(1),
+	} {
+		r := &fakeRunner{err: map[string]error{"getent group admin": fmt.Errorf("getent group admin: %w: ", failure)}}
+		res := fakeResolver{"alice": {UID: 3001, GID: 3001, Groups: []uint32{3001, 2000}}}
+
+		got, err := newTestAdmin(t, r, res).IsAdmin(context.Background(), "alice")
+		if !errors.Is(err, failure) {
+			t.Errorf("%s: err = %v, want %v", what, err, failure)
+		}
+		if got {
+			t.Errorf("%s: IsAdmin = true", what)
+		}
 	}
 }
 

@@ -151,8 +151,18 @@ func (a *Admin) IsAdmin(ctx context.Context, user string) (bool, error) {
 // distinction is the same one usersync's audit had to learn.
 func (a *Admin) lookupGroupGID(ctx context.Context, name string) (uint32, bool, error) {
 	out, err := a.cfg.Runner.Run(ctx, "", "getent", "group", name)
-	if err != nil || strings.TrimSpace(out) == "" {
-		// getent exits 2 for "not found", which is not a failure of the lookup.
+	// getent exits 2 for "not found", which is an answer. Anything else that
+	// went wrong — it could not run, it was killed, the name service failed —
+	// is a lookup that was not made, and saying "no such group" for it would
+	// tell an administrator they are not one.
+	var exit interface{ ExitCode() int }
+	if errors.As(err, &exit) && exit.ExitCode() == 2 {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("admin: look up group %q: %w", name, err)
+	}
+	if strings.TrimSpace(out) == "" {
 		return 0, false, nil
 	}
 	// name:x:gid:members
