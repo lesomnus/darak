@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -157,12 +158,14 @@ func (s *Server) handleMyInitialPassword(w http.ResponseWriter, r *http.Request)
 	user := userOf(r)
 	password, err := s.cfg.Admin.InitialPassword(r.Context(), user)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "초기 비밀번호를 계산할 수 없습니다: "+err.Error())
+		initialUnknown(r.Context(), user, err)
+		passwordError(w, http.StatusServiceUnavailable, "initial-password-unknown", "초기 비밀번호를 계산할 수 없습니다. 관리자에게 알려주세요.")
 		return
 	}
 	ok, err = s.cfg.Auth.Authenticate(r.Context(), user, password)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "지금 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
+		passwordUnchecked(r.Context(), user, err)
+		passwordError(w, http.StatusServiceUnavailable, "password-unchecked", "지금 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
 		return
 	}
 	// Disclosure of a credential — logged, like the admin reveal, since it hands
@@ -175,6 +178,17 @@ func (s *Server) handleMyInitialPassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"still_initial": true, "password": password})
+}
+
+// initialUnknown says in the log why an initial password could not be worked out.
+// The answer does not: what a failed usersync wrote names files on this machine,
+// and whoever asked can do nothing about any of them. The error has the command
+// and what it wrote to stderr, and not its output, which is where the password
+// would be (run.Exec).
+func initialUnknown(ctx context.Context, user string, err error) {
+	if !left(ctx, err) {
+		slog.Error("an initial password could not be worked out", "user", user, "err", err)
+	}
 }
 
 // passwordRuleText turns a rule into something worth reading.

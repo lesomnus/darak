@@ -249,14 +249,7 @@ func (s *Server) guessPassword(ctx context.Context, key, user, password string) 
 
 	ok, err = s.cfg.Auth.Authenticate(ctx, user, password)
 	if err != nil {
-		// Said in the log as well as in the answer, or the right system is never
-		// found: the answer goes to somebody who cannot do anything about it. Not
-		// for a request whose client left, which is no news about the store. The
-		// error names what could not be asked and never what was typed (see
-		// auth.Authenticate).
-		if !errors.Is(err, context.Canceled) {
-			slog.Error("a password could not be checked", "user", user, "err", err)
-		}
+		passwordUnchecked(ctx, user, err)
 		return false, 0, err
 	}
 	if !ok {
@@ -265,6 +258,24 @@ func (s *Server) guessPassword(ctx context.Context, key, user, password string) 
 	}
 	s.signins.passed(key)
 	return true, 0, nil
+}
+
+// passwordUnchecked says in the log that a password could not be checked.
+//
+// In the log as well as in the answer, or the right system is never found: the
+// answer goes to somebody who cannot do anything about it. The error names what
+// could not be asked and never the password (see auth.Authenticate).
+func passwordUnchecked(ctx context.Context, user string, err error) {
+	if !left(ctx, err) {
+		slog.Error("a password could not be checked", "user", user, "err", err)
+	}
+}
+
+// left reports whether something failed because whoever asked for it is gone,
+// which is no news about what was asked. The request is what knows: a command
+// ended along with it says that it was killed, and not why.
+func left(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled)
 }
 
 // retryAfter puts a wait on an answer, and returns it in whole seconds. Rounded
