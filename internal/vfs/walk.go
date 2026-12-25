@@ -102,7 +102,12 @@ func (f *FS) Walk(
 				// is a different question from "where is my file" -- a deleted copy
 				// surfacing next to live ones, looking identical, is worse than not
 				// finding it.
-				if IsTempName(e.Name) || e.Name == TrashDir {
+				//
+				// Only a domain's own trash, and the domain of where the entry is:
+				// one walk can pass through several, from `teams/` or over a share.
+				// Where the walk starts is not asked about, so one that starts in
+				// the trash searches it.
+				if IsTempName(e.Name) || e.Name == TrashDir && f.isTrash(ctx, full+"/"+e.Name) {
 					continue
 				}
 				if res.Visited >= limits.Visit {

@@ -182,6 +182,18 @@ func (f *FS) Domain(ctx context.Context, p string) (string, error) {
 	return f.domainRoot(ctx, p)
 }
 
+// isTrash reports whether p is the trash of the domain it is in, and not some
+// other folder of that name. `.trash` is a name anybody can give a folder, over
+// SMB or by copying a tree in, and going by the name alone made a delete inside
+// one of those final without saying so and hid what was in it from a search.
+//
+// p is cleaned for the comparison only: the helper is still sent a path as it
+// came.
+func (f *FS) isTrash(ctx context.Context, p string) bool {
+	domain, err := f.domainRoot(ctx, p)
+	return err == nil && path.Clean(p) == path.Join(domain, TrashDir)
+}
+
 // guardShares refuses to move or delete p when it is a share root or holds one.
 func (f *FS) guardShares(ctx context.Context, p string) error {
 	if f.Shares == nil {
@@ -677,15 +689,10 @@ func (f *FS) Remove(ctx context.Context, user, p string) error {
 	if err := f.guardShares(ctx, p); err != nil {
 		return err
 	}
-	// This domain's trash and no other folder of that name. `.trash` is a name
-	// anybody can give a folder, over SMB or by copying a tree in, and going by
-	// the name alone made a delete inside one of those final without saying so.
-	// Cleaned for the comparison only: the helper is still sent p as it came.
-	//
 	// A file in a folder inside the trash is not directly in it, and is moved to
 	// the top of the trash like any other delete, which errs on the side of
 	// keeping it.
-	if path.Dir(path.Clean(p)) == path.Join(domain, TrashDir) {
+	if f.isTrash(ctx, path.Dir(path.Clean(p))) {
 		// Already in the trash: emptying it has to actually remove things.
 		if err := f.unlink(ctx, user, p); err != nil {
 			return err

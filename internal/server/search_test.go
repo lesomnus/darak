@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -139,6 +140,50 @@ func TestSearchSkipsTrashAndPartialUploads(t *testing.T) {
 			got = append(got, x.Path)
 		}
 		t.Errorf("hits = %v, want only report.pdf", got)
+	}
+}
+
+// Only the folder deleted files go to is the trash. One that merely has its name
+// is a folder of somebody's, everywhere else as well, and what is in it is what
+// they are looking for.
+func TestSearchLeavesOutOnlyADomainsOwnTrash(t *testing.T) {
+	h := shareHarness(t)
+	c := h.login("alice")
+	for _, p := range []string{
+		"homes/alice/x/.trash/report.txt",
+		"homes/alice/.trash/report.txt",
+		"homes/alice/.trash/old/.trash/report.txt",
+		"teams/design/x/.trash/report.txt",
+		"teams/design/.trash/report.txt",
+		// A share is a domain of its own, inside the team's.
+		"teams/design/proj/x/.trash/report.txt",
+		"teams/design/proj/.trash/report.txt",
+	} {
+		mustWrite(t, filepath.Join(h.root, p))
+	}
+	for _, tt := range []struct {
+		name, from string
+		want       []string
+	}{
+		{"a home", "homes/alice", []string{"x/.trash/report.txt"}},
+		{"a team, with a share in it", "teams/design", []string{"proj/x/.trash/report.txt", "x/.trash/report.txt"}},
+		{"the share", "teams/design/proj", []string{"x/.trash/report.txt"}},
+		// From above, where no one domain is being searched.
+		{"every team", "teams", []string{"design/proj/x/.trash/report.txt", "design/x/.trash/report.txt"}},
+		{"however it is spelled", "homes/alice/", []string{"x/.trash/report.txt"}},
+		{"the folder with the name", "homes/alice/x/.trash", []string{"report.txt"}},
+		// Whoever goes into the trash and searches there is asking about it.
+		{"the trash itself", "homes/alice/.trash", []string{"old/.trash/report.txt", "report.txt"}},
+	} {
+		hits, _ := searchLines(t, h, c, "/api/search/"+tt.from+"?q=report")
+		var got []string
+		for _, hit := range hits {
+			got = append(got, hit.Path)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("%s: found %v, want %v", tt.name, got, tt.want)
+		}
 	}
 }
 
