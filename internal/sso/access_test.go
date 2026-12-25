@@ -122,8 +122,20 @@ func TestAnIssuerThatIsDownIsNotABadToken(t *testing.T) {
 		}
 	}
 	i.keys = nil
-	if _, err := p.Access(t.Context(), raw, api); err != nil {
-		t.Errorf("once it is back: %v", err)
+	// Asked until it is past, and not once. The library wakes whoever waited for a
+	// fetch of the keys before it puts that fetch away (go-oidc, jwks.go), so
+	// somebody asking in the moment between is handed the failure that has just
+	// been. That is one "cannot be reached" too many in a gap nobody can aim at,
+	// and on a busy machine it is wide enough to fail this for nothing.
+	var back error
+	for range 200 {
+		if _, back = p.Access(t.Context(), raw, api); !errors.Is(back, ErrUnavailable) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if back != nil {
+		t.Errorf("once it is back: %v", back)
 	}
 	i.Close()
 	// Keys it has are enough: the issuer is not asked about each token.
