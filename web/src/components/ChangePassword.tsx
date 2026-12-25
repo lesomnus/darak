@@ -1,9 +1,19 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { flushSync } from 'react-dom'
 import { api } from '../api'
+import { useNotice } from '../lib/useNotice'
+import { ApiError } from '../types'
 
 /** Kept in step with auth.MinPasswordLength, so the form refuses what the
  *  server would refuse rather than asking and being told no. */
 const MIN_LENGTH = 8
+
+/** Whether what went wrong is the current password: that it is not the one, or
+ *  that it has been got wrong too often or could not be checked. */
+function aboutCurrent(e: unknown): boolean {
+  if (!(e instanceof ApiError)) return false
+  return e.status === 429 || e.code === 'wrong-password' || e.code === 'password-unchecked'
+}
 
 /**
  * Changing your own password.
@@ -19,12 +29,18 @@ const MIN_LENGTH = 8
  */
 export function ChangePassword({
   onClose,
-  onError,
+  onError: onPageError,
 }: {
   onClose: () => void
   onError: (message: string) => void
 }) {
+  const [notice, onError] = useNotice(onPageError, { stays: true })
+  // What the notice stands next to.
+  const [about, setAbout] = useState<'current' | 'next' | 'initial'>('current')
   const ref = useRef<HTMLDialogElement>(null)
+  const currentRef = useRef<HTMLInputElement>(null)
+  const nextRef = useRef<HTMLInputElement>(null)
+  const revealRef = useRef<HTMLButtonElement>(null)
   useEffect(() => ref.current?.showModal(), [])
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
@@ -36,13 +52,16 @@ export function ChangePassword({
 
   async function reveal() {
     setRevealing(true)
+    onError('')
     try {
       setInitial(await api.myInitialPassword())
     } catch (err) {
+      setAbout('initial')
       onError(err instanceof Error ? err.message : '초기 비밀번호를 가져오지 못했습니다.')
-    } finally {
-      setRevealing(false)
     }
+    // A button that is disabled loses the focus, and this one was while it asked.
+    flushSync(() => setRevealing(false))
+    revealRef.current?.focus()
   }
 
   const mismatch = again.length > 0 && next !== again
@@ -52,19 +71,33 @@ export function ChangePassword({
   async function submit(e: FormEvent) {
     e.preventDefault()
     setBusy(true)
+    onError('')
     try {
       const res = await api.changePassword(current, next)
       setClosed(res.sessions_closed)
     } catch (err) {
+      const current = aboutCurrent(err)
+      setAbout(current ? 'current' : 'next')
       onError(err instanceof Error ? err.message : '바꾸지 못했습니다.')
+      // The button had the focus and lost it by being disabled, so without this
+      // the next Tab starts from the top.
+      const field = (current ? currentRef : nextRef).current
+      field?.focus()
+      field?.select()
     } finally {
       setBusy(false)
     }
   }
 
+  const said = notice && (
+    <p className="error small" role="alert">
+      {notice}
+    </p>
+  )
+
   return (
     <dialog ref={ref} onClose={onClose} onCancel={onClose}>
-      <form onSubmit={(e) => void submit(e)}>
+      <form onSubmit={(e) => void submit(e)} onChange={() => onError('')}>
         <h3>비밀번호 변경</h3>
 
         {closed !== null ? (
@@ -99,6 +132,7 @@ export function ChangePassword({
             <label>
               지금 비밀번호
               <input
+                ref={currentRef}
                 type="password"
                 autoFocus
                 autoComplete="current-password"
@@ -106,9 +140,11 @@ export function ChangePassword({
                 onChange={(e) => setCurrent(e.target.value)}
               />
             </label>
+            {about === 'current' && said}
             <label>
               새 비밀번호
               <input
+                ref={nextRef}
                 type="password"
                 autoComplete="new-password"
                 value={next}
@@ -135,6 +171,7 @@ export function ChangePassword({
                 새 비밀번호가 서로 다릅니다.
               </p>
             )}
+            {about === 'next' && said}
 
             {/* Self-service reveal of the seed-derived initial password, for
                 someone who signed in with the company account and never received
@@ -143,6 +180,7 @@ export function ChangePassword({
             <div className="initial-pw">
               {initial === null ? (
                 <button
+                  ref={revealRef}
                   type="button"
                   className="ghost small"
                   onClick={() => void reveal()}
@@ -163,6 +201,7 @@ export function ChangePassword({
                 </p>
               )}
             </div>
+            {about === 'initial' && said}
 
             <div className="dialog-actions">
               <button type="button" className="ghost" onClick={onClose}>

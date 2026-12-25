@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import { formatDate, formatShareUntil, formatSize } from '../lib/format'
+import { useNotice } from '../lib/useNotice'
 import { Icon } from './Icon'
 import { UserKeysDialog } from './KeysDialog'
 import { Identities } from './Identities'
@@ -741,12 +742,14 @@ function AddMember({
 function PasswordDialog({
   user,
   onClose,
-  onError,
+  onError: onPageError,
 }: {
   user: string
   onClose: () => void
   onError: (message: string) => void
 }) {
+  const [notice, onError] = useNotice(onPageError, { stays: true })
+  const inputRef = useRef<HTMLInputElement>(null)
   const [value, setValue] = useState('')
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState(false)
@@ -754,11 +757,14 @@ function PasswordDialog({
   async function submit(e: React.FormEvent) {
     e.preventDefault()
     setBusy(true)
+    onError('')
     try {
       await api.adminSetPassword(user, value)
       setDone(true)
     } catch (err) {
       onError(err instanceof Error ? err.message : '변경하지 못했습니다.')
+      // The button lost the focus by being disabled.
+      inputRef.current?.focus()
     } finally {
       setBusy(false)
     }
@@ -784,13 +790,22 @@ function PasswordDialog({
               있습니다. 바꾸면 이 계정으로 열려 있던 웹 로그인은 지금 이 화면을 빼고 모두 닫힙니다.
             </p>
             <input
+              ref={inputRef}
               type="password"
               autoFocus
               autoComplete="new-password"
               value={value}
-              onChange={(e) => setValue(e.target.value)}
+              onChange={(e) => {
+                setValue(e.target.value)
+                onError('')
+              }}
               placeholder="새 비밀번호"
             />
+            {notice && (
+              <p className="error small" role="alert">
+                {notice}
+              </p>
+            )}
             <div className="dialog-actions">
               <button type="button" className="ghost" onClick={onClose}>
                 취소
