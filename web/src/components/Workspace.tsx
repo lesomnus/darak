@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, filesUrl } from '../api'
 import { useDialogs } from '../lib/dialogs'
-import { conflictQuestion } from '../lib/saving'
+import { conflictQuestion, discardQuestion } from '../lib/saving'
+import { useNotice } from '../lib/useNotice'
 import { fetchBytes, resolveTheme } from '../preview/bytes'
 import { renderersFor, toPreviewFile, type Cleanup, type Renderer } from '../preview/registry'
 import type { Entry } from '../types'
@@ -24,7 +25,7 @@ import { Icon } from './Icon'
  */
 export function Workspace({
   root,
-  onError,
+  onError: onPageError,
   onClose,
 }: {
   /** The directory this workspace is rooted at, e.g. "teams/design". */
@@ -33,6 +34,7 @@ export function Workspace({
   onClose: () => void
 }) {
   const dialogs = useDialogs()
+  const [notice, onError] = useNotice(onPageError)
   const [tabs, setTabs] = useState<Tab[]>([])
   const [active, setActive] = useState<string | null>(null)
   // path -> whether that tab has unsaved changes. Kept here, not in the tab
@@ -51,16 +53,7 @@ export function Workspace({
 
   const close = useCallback(
     async (path: string) => {
-      if (
-        dirty[path] &&
-        !(await dialogs.confirm({
-          title: '이 탭을 닫을까요?',
-          message: '저장하지 않은 변경이 사라집니다.',
-          danger: true,
-          confirmLabel: '닫기',
-        }))
-      )
-        return
+      if (dirty[path] && !(await dialogs.confirm(discardQuestion([baseName(path)])))) return
       setTabs((cur) => {
         const next = cur.filter((t) => t.path !== path)
         // Closing the active tab moves focus to its neighbour, not to nothing.
@@ -75,20 +68,11 @@ export function Workspace({
     [dirty, dialogs],
   )
 
-  const anyDirty = Object.values(dirty).some(Boolean)
   const requestClose = useCallback(async () => {
-    if (
-      anyDirty &&
-      !(await dialogs.confirm({
-        title: '편집기를 닫을까요?',
-        message: '저장하지 않은 변경이 있는 탭이 있습니다.',
-        danger: true,
-        confirmLabel: '닫기',
-      }))
-    )
-      return
+    const unsaved = Object.keys(dirty).filter((path) => dirty[path])
+    if (unsaved.length > 0 && !(await dialogs.confirm(discardQuestion(unsaved.map(baseName))))) return
     onClose()
-  }, [anyDirty, dialogs, onClose])
+  }, [dirty, dialogs, onClose])
 
   // Escape closes the workspace (with the dirty guard), matching the modal.
   useEffect(() => {
@@ -114,6 +98,12 @@ export function Workspace({
           <Icon name="close" size={18} />
         </button>
       </header>
+
+      {notice && (
+        <p className="error bar" role="alert">
+          {notice}
+        </p>
+      )}
 
       <div className="ws-body">
         <aside className="ws-tree" aria-label="파일 트리">

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from './api'
 import type { Me, PublicFolder } from './types'
 import { usePath } from './lib/usePath'
 import { useTheme } from './lib/useTheme'
 import { useBranding } from './lib/useBranding'
+import { useNotice } from './lib/useNotice'
 import { usePlaces, type Places } from './lib/usePlaces'
 import { describePath } from './lib/format'
 import { signOutFailure, whoamiFailure } from './lib/session'
@@ -35,7 +36,7 @@ export function App() {
   const [path, navigate] = usePath()
   const [theme, setTheme] = useTheme()
   const brand = useBranding()
-  const [error, setError] = useState('')
+  const [error, report] = useNotice()
   // Lives here rather than in Browser because the box that fills it is in the
   // header, which Browser is not inside of.
   const [query, setQuery] = useState('')
@@ -144,12 +145,6 @@ export function App() {
   // Above the session gate below, because hooks cannot be called conditionally.
   // The empty user before sign-in reads and records nothing.
   const places = usePlaces(session.state === 'in' ? session.me.user : '', path)
-
-  const report = useCallback((message: string) => {
-    setError(message)
-    // Long enough to read, short enough not to become furniture.
-    window.setTimeout(() => setError((current) => (current === message ? '' : current)), 8000)
-  }, [])
 
   async function signOut() {
     let failure = ''

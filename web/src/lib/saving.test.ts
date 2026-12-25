@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ApiError } from '../types.ts'
-import { conflictQuestion, createSaver, matchable, type ConflictAnswer } from './saving.ts'
+import { conflictQuestion, createSaver, discardQuestion, matchable, type ConflictAnswer } from './saving.ts'
 
 /**
  * A server holding one file, and an editor over it. `answers` are what the
@@ -183,6 +183,14 @@ test('a file whose version is not known is saved without naming one', async () =
   await save()
   await save()
   assert.deepEqual(sent, [undefined, undefined])
+})
+
+test('what would be lost is named, and how many files it is in', () => {
+  assert.equal(discardQuestion(['a.txt']).message, 'a.txt에서 고친 내용이 사라집니다.')
+  assert.equal(
+    discardQuestion(['a.txt', 'b.txt', 'c.txt']).message,
+    'a.txt 외 2개 파일에서 고친 내용이 사라집니다.',
+  )
 })
 
 test('a tag weakened on the way is sent as the server made it', () => {

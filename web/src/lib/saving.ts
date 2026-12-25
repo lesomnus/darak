@@ -1,4 +1,4 @@
-import type { ChooseOptions } from './dialogs'
+import type { ChooseOptions, ConfirmOptions } from './dialogs'
 import { ApiError } from '../types.ts'
 
 // Saving over a file somebody else may have saved meanwhile. The server keeps no
@@ -39,6 +39,22 @@ export function conflictQuestion(name: string, openable: boolean): ChooseOptions
       { value: 'reload', label: '버리고 현재 버전 열기', danger: true },
       { value: 'overwrite', label: '그래도 저장' },
     ],
+  }
+}
+
+/**
+ * What the person is asked before edits that were not saved are let go of,
+ * whichever way they are leaving them. `names` are the files, of which there is
+ * at least one.
+ */
+export function discardQuestion(names: string[]): ConfirmOptions {
+  const others = names.length - 1
+  return {
+    title: '저장하지 않은 변경이 있습니다',
+    message: `${names[0]}${others > 0 ? ` 외 ${others}개 파일` : ''}에서 고친 내용이 사라집니다.`,
+    cancelLabel: '계속 편집',
+    confirmLabel: '버리기',
+    danger: true,
   }
 }
 

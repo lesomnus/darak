@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { filesUrl } from '../api'
 import { useDialogs } from '../lib/dialogs'
-import { conflictQuestion } from '../lib/saving'
+import { conflictQuestion, discardQuestion } from '../lib/saving'
+import { useNotice } from '../lib/useNotice'
 import { fetchBytes, resolveTheme } from '../preview/bytes'
 import { renderersFor, toPreviewFile, type Cleanup } from '../preview/registry'
 import type { Entry } from '../types'
@@ -23,7 +24,7 @@ export function PreviewModal({
   path,
   entry,
   onClose,
-  onError,
+  onError: onPageError,
 }: {
   path: string
   entry: Entry
@@ -31,6 +32,7 @@ export function PreviewModal({
   onError: (message: string) => void
 }) {
   const dialogs = useDialogs()
+  const [notice, onError] = useNotice(onPageError)
   const ref = useRef<HTMLDialogElement>(null)
   const hostRef = useRef<HTMLDivElement>(null)
 
@@ -111,28 +113,32 @@ export function PreviewModal({
     }
   }
 
-  // A dirty editor should not vanish on a stray Escape/backdrop click.
+  // Another view takes the editor away as surely as closing does, so both ask.
+  async function mayLeave(): Promise<boolean> {
+    return !dirty || dialogs.confirm(discardQuestion([file.name]))
+  }
+
+  async function requestView(id: string) {
+    if (id !== activeId && (await mayLeave())) setActiveId(id)
+  }
+
   async function requestClose() {
-    if (
-      dirty &&
-      !(await dialogs.confirm({
-        title: '닫을까요?',
-        message: '저장하지 않은 변경이 사라집니다.',
-        danger: true,
-        confirmLabel: '닫기',
-      }))
-    )
-      return
-    onClose()
+    if (await mayLeave()) onClose()
   }
 
   return (
     <dialog
       ref={ref}
       className="preview-dialog"
-      onClose={onClose}
       onCancel={(e) => {
         e.preventDefault()
+        // A browser lets a page refuse Escape only so often: a second one with
+        // nothing done in between arrives as one that cannot be prevented, and
+        // the dialog is closed whatever is answered. That is onClose's.
+        if (e.nativeEvent.cancelable) void requestClose()
+      }}
+      onClose={() => {
+        if (dirty) ref.current?.showModal()
         void requestClose()
       }}
     >
@@ -149,7 +155,7 @@ export function PreviewModal({
                 type="button"
                 className={r.id === activeId ? '' : 'ghost'}
                 aria-selected={r.id === activeId}
-                onClick={() => setActiveId(r.id)}
+                onClick={() => void requestView(r.id)}
               >
                 {r.label}
               </button>
@@ -171,6 +177,12 @@ export function PreviewModal({
           </button>
         </span>
       </header>
+
+      {notice && (
+        <p className="error bar" role="alert">
+          {notice}
+        </p>
+      )}
 
       <div className="preview-body">
         {loading && <p className="muted preview-loading">불러오는 중…</p>}
