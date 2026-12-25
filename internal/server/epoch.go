@@ -131,6 +131,14 @@ func (e *epochStore) closed(c session) (bool, error) {
 	return ended || c.iat < e.m[c.user], nil
 }
 
+// readable is nil while the record can be read, which is while closed has an
+// answer.
+func (e *epochStore) readable() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.fresh()
+}
+
 // end closes the one session c. On an error it is still open.
 //
 // Where there is no room for another (endedMost), it closes all of the account's

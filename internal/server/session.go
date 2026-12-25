@@ -76,6 +76,12 @@ func (s *Sessions) sign(msg string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
+// Checkable reports whether a session issued now could be told open from closed.
+// It is asked before one is: while it is an error, every session is answered 503
+// (see Verify), and so would the new one be, on the first click after a page that
+// said the person was in.
+func (s *Sessions) Checkable() error { return s.epochs.readable() }
+
 // Create issues a signed token for user.
 //
 // The account name has no '|' (it matches firstname.lastname), so it is safe as a
@@ -218,7 +224,8 @@ func (s *Sessions) DeleteOthers(user, keep string) error {
 }
 
 // sessionUnknown answers a request whose session cannot be judged right now
-// (errCannotTell). It leaves the cookie alone: deleting it would sign out for
+// (errCannotTell), and a sign-in that would only lead to such requests. It leaves
+// the cookie alone: deleting it would sign out for
 // good everybody who asked for something while the record could not be read. No
 // code, because the page's own words for a 503 are about exactly this. Nothing
 // is logged either; the store has said it once, and this is every request.

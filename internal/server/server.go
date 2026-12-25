@@ -473,6 +473,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Before the password is asked about: that starts a process, for a sign-in
+	// that could not be honoured whatever it said.
+	if err := s.sessions.Checkable(); err != nil {
+		sessionUnknown(w)
+		return
+	}
+
 	ok, err := s.cfg.Auth.Authenticate(r.Context(), body.User, body.Password)
 	if err != nil {
 		// The credential store could not be asked. Answering "wrong password"

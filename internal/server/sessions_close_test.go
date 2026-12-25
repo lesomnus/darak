@@ -317,9 +317,6 @@ func TestAnUnreadableRecordKeepsTheCookiesItCannotJudge(t *testing.T) {
 			t.Errorf("%s, %s answered %s; want the visitor", when, visitor, rec.Body)
 		}
 	}
-	// A sign-in made meanwhile is one that has not been judged yet, either.
-	during := h.login("alice")
-	ask(signedIn, during, http.StatusServiceUnavailable, "signed in meanwhile")
 	if n := errs.count(); n != 1 {
 		t.Errorf("logged %d errors, want one for the file and none for a request", n)
 	}
@@ -327,6 +324,5 @@ func TestAnUnreadableRecordKeepsTheCookiesItCannotJudge(t *testing.T) {
 	epochWrite(t, epochs, `{}`)
 	for _, path := range []string{signedIn, visitor} {
 		ask(path, good, http.StatusOK, "the same cookie once it can be read")
-		ask(path, during, http.StatusOK, "the one from meanwhile")
 	}
 }
