@@ -222,6 +222,9 @@ func TestAPathEndingInASlashIs400(t *testing.T) {
 			t.Errorf("%s %s = %d %s, want 400", tt.method, tt.target, rec.Code, rec.Body)
 		}
 	}
+	if rec := h.do("DELETE", "/api/files/stray.txt", nil, c); rec.Code != http.StatusForbidden {
+		t.Errorf("DELETE outside a permission domain = %d %s, want 403", rec.Code, rec.Body)
+	}
 	if _, err := os.Stat(filepath.Join(h.root, "homes/alice/box")); err != nil {
 		t.Errorf("a refused request must leave the folder intact: %v", err)
 	}

@@ -48,6 +48,9 @@
 | `EXDEV` | 400 | `path is outside the served tree` |
 | `ENOSPC`, `EDQUOT` | 507 | `out of space` |
 | `ENAMETOOLONG` | 400 | `name too long` |
+| `EINVAL` | 400 | `that cannot be done with this path` — 끝이 `/` 라 이름이 없거나, 폴더를 자기 자신 안으로 옮길 때 |
+| `EOPNOTSUPP` | 400 | `not supported for this kind of file` — FIFO·장치·소켓 |
+| (`*http.MaxBytesError`) | 413 | `larger than the <한도> bytes an upload may be` — errno 가 아니라 `-max-upload` 한도다(§4.4) |
 | 그 외 / `*vfs.Errno` 가 아님 | 500 | `internal error` |
 
 **`EACCES` 는 403 이지 404 가 아니다.** 볼 수 없는 파일을 없는 척하는 것은 "누가 무엇을 알아도 되는가" 에 대한 **두 번째 규칙을 발명하는 것**이다. 커널의 판정을 숫자로 옮길 뿐 덮어쓰지 않는다. 존재를 숨기는 곳은 이 API 에 정확히 두 군데뿐이고(§5.1 의 revoke, §6 의 운영 표면), 둘 다 그렇게 하는 이유가 따로 있다.
@@ -453,14 +456,14 @@ mode 는 경로가 정한다 — 홈 0700, 팀 02770(setgid). 본문은 **읽지
 |---|---|---|
 | 피연산자가 빔 (`/api/files/`) | 400 `no path` | |
 | 권한 도메인 밖 (PUT, POST dirs) | 400 | Go 에러 원문이 새어나온다: `vfs: "stray.txt" is not inside a permission domain` |
-| 권한 도메인 밖 (**DELETE**) | **500** `internal error` | 같은 상황인데 답이 다르다. `handleDelete` 가 자체 도메인 검사를 안 한다 |
+| 권한 도메인 밖 (**DELETE**) | **403** `not inside somebody's folder or a team's` | 같은 상황인데 답이 다르다. `handleDelete` 는 자체 도메인 검사 없이 `vfs` 의 거부를 옮긴다 |
 | 끝에 `/` (PUT/DELETE/POST dirs/POST move) | 400 `that cannot be done with this path` | 마지막 이름이 비어 헬퍼가 `EINVAL` 로 답한다. 예전엔 500 이었다 |
 | 폴더를 자기 자신 안으로 이동 (POST move) | 400 | 경로를 어떻게 적었든(`a//b`, 끝의 `/`) 같다. WebDAV `MOVE` 는 403 |
 | 파일도 디렉터리도 아닌 것(FIFO·장치·소켓) 열기 | 400 `not supported for this kind of file` | 헬퍼의 `EOPNOTSUPP` |
 | 권한 도메인을 넘는 이동·이름 바꾸기 (공유 폴더 경계 포함) | 409 | 다른 접근 권한으로 파일을 옮기지 않는다. 예전엔 500 이었다 |
 | 공유 폴더(양쪽 끝)나 그것을 담은 폴더의 삭제·이동·이름 바꾸기 | 409 | 공유는 roster 에서 끝낸다 |
 
-마지막 두 줄은 **의도된 계약이 아니라 코드의 현재 동작**이다.
+권한 도메인 밖의 두 줄이 서로 다른 것은 **의도된 계약이 아니라 코드의 현재 동작**이다.
 
 ---
 
@@ -647,6 +650,5 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 
 1. **등록되지 않은 메서드가 200 + HTML 을 준다**(§2.3). `/api/` 에 catch-all 을 등록해 404 로 끊어야 한다. 지금은 클라이언트의 메서드 오타가 성공처럼 보인다.
 2. **`smb` 키의 부재가 두 가지를 뜻한다**(§6). `internal/admin/users.go:150` 이 "물어볼 수 없었음" 과 "계정이 없음" 을 같은 `nil` 로 만든다. 구조체 주석은 전자만 뜻한다고 적고 있어 코드와 어긋난다. 관리 페이지는 이 값을 "확인 불가" 로 렌더하므로, **Samba 계정이 없는 관리 대상 사용자가 "확인 불가" 로 보인다.**
-3. **같은 상황에 다른 코드**(§4.6). 권한 도메인 밖은 PUT 에서 400, DELETE 에서 500 이다. 끝의 `/` 도 500 이다.
-4. **업로드 초과가 500 이다**(§4.4). 413 이어야 한다.
+3. **같은 상황에 다른 코드**(§4.8). 권한 도메인 밖은 PUT 에서 400, DELETE 에서 403 이다.
 
