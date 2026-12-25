@@ -41,6 +41,22 @@ usersync는 아직 태그된 릴리즈가 없어서 **커밋 해시**로 고정�
 
 직접 확인하려면 컨테이너를 통째로 지우고 다시 올린 뒤 아무 파일이나 `stat` 해보세요. 소유자가 그대로입니다.
 
+## 프로세스 하나가 죽으면
+
+컨테이너 안에는 darak 말고도 둘이 더 돕니다. `winbindd`가 없으면 비밀번호 로그인이 전부 실패하고, `usersync watch`가 없으면 새 계정이 웹에 나타나지 않습니다. 셋 다 entrypoint의 자식이고, **하나라도 끝나면 컨테이너가 끝납니다.** 헬스체크는 darak에게만 묻기 때문에 나머지 둘이 죽은 것을 알지 못합니다.
+
+- 다시 띄우는 것은 **재시작 정책**입니다. 이 compose 파일의 `restart: unless-stopped`가 그것이고, `docker run`으로 직접 띄운다면 `--restart unless-stopped`를 주어야 합니다. 없으면 멈춘 채로 있습니다.
+- 무엇이 끝났는지는 로그에 한 줄로 남습니다. 이때 종료 코드는 1이고, darak이 스스로 끝났을 때는 darak의 것입니다.
+
+  ```
+  fatal: winbindd ended with status 137; stopping darak and ending the container, for its restart policy to start it again
+  ```
+
+- 그때도 darak은 받고 있던 업로드를 30초까지 마저 받고 끝납니다.
+- 재시작은 처음 기동과 같은 순서를 밟습니다. 그 사이 `roster.yaml`이 잘못 고쳐져 있었다면 기동이 거부됩니다. `usersync watch`는 잘못된 roster 때문에 끝나지는 않지만(마지막으로 읽힌 것을 유지합니다), `usersync.yaml`의 `mode`가 `manage`에서 바뀌면 끝나고, 컨테이너가 새 mode로 다시 뜹니다.
+
+`docker stop`은 darak에게 전달됩니다. 받고 있던 업로드를 30초까지 기다리고, 한 번 더 신호를 보내면(`docker kill -s TERM`) 바로 끝납니다.
+
 ## 이름과 로고
 
 상단 바 왼쪽과 로그인 화면, 그리고 브라우저 탭 제목에 들어갑니다. 둘 다 선택이고, 아무것도 주지 않으면 기본 글리프에 `파일 서버`입니다.
@@ -131,7 +147,7 @@ services:
       - ./secrets/roster-key:/run/secrets/roster-key:ro
 ```
 
-**명령줄 인자로는 절대 들어가지 않고, 환경변수로 남지도 않습니다.** argv는 `/proc`으로 누구나 읽고, 헬퍼 프로세스는 서버에서 exec되어 환경을 물려받으므로 — 환경에 남겨두면 이 서버가 권한으로 갈라놓으려는 바로 그 사용자들이 자기 헬퍼의 `/proc/self/environ`으로 읽을 수 있습니다.
+**명령줄 인자로는 절대 들어가지 않고, 환경변수로 남지도 않습니다.** argv는 `/proc`으로 누구나 읽고, 헬퍼 프로세스는 서버에서 exec되어 환경을 물려받으므로 — 환경에 남겨두면 이 서버가 권한으로 갈라놓으려는 바로 그 사용자들이 자기 헬퍼의 `/proc/self/environ`으로 읽을 수 있습니다. 값으로 준 비밀은 컨테이너의 1번 프로세스인 entrypoint의 `/proc/1/environ`에는 남고, 그것은 root만 읽습니다.
 
 ### 이전 버전에서 올릴 때
 

@@ -28,8 +28,9 @@ ADMIN_MEMBERS=${DARAK_ADMIN_MEMBERS:-}
 ACCOUNTS_DIR=${USERSYNC_ACCOUNTS_DIR:-}
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+fatal() { printf '\033[1;31mfatal:\033[0m %s\n' "$*" >&2; }
 die() {
-	printf '\033[1;31mfatal:\033[0m %s\n' "$*" >&2
+	fatal "$*"
 	exit 1
 }
 
@@ -377,16 +378,88 @@ if [[ -n $ADMIN_GROUP ]]; then
 fi
 save_accounts
 
+# --- supervision ------------------------------------------------------------
+#
+# From here on this script is the parent of everything it starts, and the
+# container lives exactly as long as all of it does. darak alone answers the
+# health check, so a winbindd that died used to leave a healthy container no
+# password could sign in to, and a watcher that died one that never heard of a
+# new account. Neither is repaired in place: the container ends, and the restart
+# policy brings the whole of it back in a state this script has been through.
+declare -A helpers=() # what runs beside darak: its name, by its pid
+darak_pid=
+darak_status= # set once darak has ended
+stopping=     # set once darak has been told to stop
+
+# A signal to the container is one to this script, and what it is about is darak:
+# the first has it finish the uploads it is in the middle of, and the second,
+# which darak no longer catches, ends it where it is. Before there is a darak,
+# and after, there is nothing to wait for.
+#
+# SIGTERM whichever it was. darak takes the two for the same, but bash starts
+# what it puts in the background with SIGINT ignored, and the second of two would
+# be ignored again.
+#
+# shellcheck disable=SC2317 # reached by the trap below, which shellcheck does not follow
+on_signal() {
+	[[ -z $darak_status ]] || exit "$darak_status"
+	[[ -n $darak_pid ]] || exit 143
+	stopping=1
+	kill -s TERM "$darak_pid" 2>/dev/null || true
+}
+trap on_signal TERM INT
+
+# Wait for any one of these pids to end: which it was in `ended`, and how in
+# `status`. `wait` is what this has to be blocked in, since bash runs a trap
+# between commands and `wait` is the one it cuts short for it -- which is why
+# this goes round again when nothing ended.
+#
+# Asked first of each, because `wait -n` does not answer for one that a signal
+# killed while this script was at something else: it says there is no such job,
+# or waits for the others. `wait` for that pid by itself still knows.
+next_ended() {
+	local pid
+	while :; do
+		for pid in "$@"; do
+			kill -0 "$pid" 2>/dev/null && continue
+			ended=$pid status=0
+			wait "$pid" || status=$?
+			return 0
+		done
+		ended='' status=0
+		wait -n -p ended "$@" || status=$?
+		[[ -z ${ended:-} ]] || return 0
+	done
+}
+
+# Asked to end and given a moment to: winbindd has databases open on the samba
+# volume. One that does not is ended with the container, by the kernel, and this
+# has to fit with darak's 30 s in what a stop is given.
+stop_helpers() {
+	kill -s TERM "${!helpers[@]}" 2>/dev/null || true
+	for _ in $(seq 50); do
+		# True while any of them is there.
+		kill -0 "${!helpers[@]}" 2>/dev/null || return 0
+		sleep 0.1
+	done
+}
+
 # --- winbind (for ntlm_auth) ------------------------------------------------
 #
 # ntlm_auth is a winbind client even on a standalone server, so a password login
 # fails as a helper error without winbindd. smbd is NOT started — the SMB pod
 # serves. Wait for winbindd here, where a not-ready is one clear line, instead of
 # at the first login.
+#
+# In the foreground (-F), so that it stays the child this script started. As a
+# daemon it forks itself away, and nobody would be told when it ends. Its log is
+# the same file either way.
 log "winbindd"
-winbindd -D
+winbindd -F &
+helpers[$!]=winbindd
 for _ in $(seq 100); do
 	wbinfo -p >/dev/null 2>&1 && break
+	kill -0 "${!helpers[@]}" 2>/dev/null || break
 	sleep 0.2
 done
 wbinfo -p >/dev/null 2>&1 || die "winbindd did not become ready; web logins would all fail"
@@ -400,14 +473,25 @@ wbinfo -p >/dev/null 2>&1 || die "winbindd did not become ready; web logins woul
 # re-applies the NSS accounts on every roster change (the SMB pod's own watch
 # reconciles tdbsam and the folders). In `audit` mode usersync must not apply and
 # watch refuses it, so the watcher is only started in manage mode.
+#
+# A roster that does not load does not end it: it says so and keeps the last good
+# one. What does is `mode:` changing under it, and then the restart that follows
+# is what it means to have.
+#
+# In a session of its own, like darak below: on a terminal (`docker run -it`) a
+# Ctrl-C goes to the whole process group as well as here, and only this script is
+# to decide who stops and in what order. winbindd leaves the group by itself.
 if [[ ${mode:-manage} != audit ]]; then
 	watch_args=(--nss-only)
 	# Report what this pod applied, so a live change can be shown as landed here.
 	if [[ -n ${DARAK_LIVE_STATUS:-} ]]; then
 		watch_args+=(--status-dir "$DARAK_LIVE_STATUS" --status-name "${DARAK_LIVE_STATUS_NAME:-darak}")
 	fi
-	usersync watch "${watch_args[@]}" &
+	setsid usersync watch "${watch_args[@]}" &
+	helpers[$!]="usersync watch"
 	log "nss hot-reload watcher (pid $!)"
+	# Its loop is not one of the helpers: without it the next start is slower, and
+	# that is all.
 	accounts_cache_follow
 else
 	log "nss hot-reload watcher off (mode=audit)"
@@ -416,4 +500,24 @@ fi
 # --- go ---------------------------------------------------------------------
 
 log "darak"
-exec /usr/local/bin/darak "${args[@]}" "$@"
+setsid /usr/local/bin/darak "${args[@]}" "$@" &
+darak_pid=$!
+
+failed=
+next_ended "$darak_pid" "${!helpers[@]}"
+if [[ $ended != "$darak_pid" ]]; then
+	# One that ends while darak is already stopping is no news.
+	if [[ -z $stopping ]]; then
+		failed=1
+		fatal "${helpers[$ended]} ended with status $status; stopping darak and ending the container, for its restart policy to start it again"
+		stopping=1
+		kill -s TERM "$darak_pid" 2>/dev/null || true
+	fi
+	next_ended "$darak_pid"
+fi
+# Failed whatever darak says of its own end: 0 is how a container says it was
+# meant to stop, and `restart: on-failure` believes it.
+darak_status=${failed:-$status}
+log "darak ended with status $status"
+stop_helpers
+exit "$darak_status"
