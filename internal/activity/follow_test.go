@@ -9,7 +9,7 @@ import (
 )
 
 // smbLog is smbd's log and a store following it, with the ticks the test's to
-// give. It has already been opened once, so what is written from here on is new.
+// give.
 type smbLog struct {
 	t    *testing.T
 	path string
@@ -17,7 +17,8 @@ type smbLog struct {
 	l    *follower
 }
 
-func newSMBLog(t *testing.T) *smbLog {
+// unopenedSMBLog is one nobody has looked at yet, and that is not there yet.
+func unopenedSMBLog(t *testing.T) *smbLog {
 	t.Helper()
 	g := &smbLog{t: t, path: filepath.Join(t.TempDir(), "log.smbd"), dir: t.TempDir()}
 	s, err := NewStore(g.dir, DefaultKeep)
@@ -26,6 +27,14 @@ func newSMBLog(t *testing.T) *smbLog {
 	}
 	g.l = s.follow(g.path, root, func(err error) { t.Error(err) })
 	t.Cleanup(func() { g.l.close(); s.Close() })
+	return g
+}
+
+// newSMBLog is one that has been opened once, so what is written from here on is
+// new.
+func newSMBLog(t *testing.T) *smbLog {
+	t.Helper()
+	g := unopenedSMBLog(t)
 	g.write(deletion("before", "history"))
 	g.l.poll()
 	g.want()
@@ -197,4 +206,43 @@ func TestALogTruncatedInPlaceIsFollowed(t *testing.T) {
 	g.write(deletion("bob", "two"))
 	g.l.poll()
 	g.want("alice teams/team-a/one", "bob teams/team-a/two")
+}
+
+// The end that is skipped to can be inside a line as well. The rest of that line
+// is of one that was there before us, and read for a whole one it is by somebody
+// who does not exist.
+func TestFollowingDoesNotStartInTheMiddleOfALine(t *testing.T) {
+	g := unopenedSMBLog(t)
+	g.write(deletion("before", "history") + "  al")
+	g.l.poll()
+	g.want()
+	// However many ticks the rest of it takes.
+	g.write("ice|127.0.0.1|team-a|unlinkat|ok|/srv/data/teams/te")
+	g.l.poll()
+	g.want()
+	g.write("am-a/a.txt\n" + deletion("bob", "b.txt"))
+	g.l.poll()
+	g.want("bob teams/team-a/b.txt")
+}
+
+// Nor is it taken for a line when the file it was in is replaced before it ends.
+func TestTheRestOfASkippedLineIsNotAnEventAtTheEndOfTheFile(t *testing.T) {
+	g := unopenedSMBLog(t)
+	g.write("  al")
+	g.l.poll()
+	g.write("ice|127.0.0.1|team-a|unlinkat|ok|/srv/data/teams/team-a/a.txt")
+	g.rotate()
+	g.write(deletion("bob", "b.txt"))
+	g.l.poll()
+	g.want("bob teams/team-a/b.txt")
+}
+
+// smbd makes its log when the first client connects, which can be long after
+// this began. All of it is then news, its first lines too.
+func TestALogThatAppearsLaterIsReadFromItsStart(t *testing.T) {
+	g := unopenedSMBLog(t)
+	g.l.poll()
+	g.write(deletion("alice", "first"))
+	g.l.poll()
+	g.want("alice teams/team-a/first")
 }

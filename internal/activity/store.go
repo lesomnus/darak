@@ -269,13 +269,15 @@ func readLine(r *bufio.Reader, buf []byte) ([]byte, error) {
 // the first client connects, which on a quiet server can be much later than
 // startup.
 //
-// Reading from the END on the first open, so a restart does not re-record
-// however many days of history the log happens to hold. The cost is that events
-// during a darak restart are missed, which is the right trade for a rolling
-// window whose purpose is "who touched my file recently".
+// Reading from the END of a log that is there when this begins, so a restart does
+// not re-record however many days of history it happens to hold. The cost is that
+// events during a darak restart are missed, which is the right trade for a
+// rolling window whose purpose is "who touched my file recently".
 func (s *Store) Tail(done <-chan struct{}, logPath, root string, onErr func(error)) {
 	l := s.follow(logPath, root, onErr)
 	defer l.close()
+	// Before the first tick, since what is in the log by then is taken for history.
+	l.poll()
 
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -312,7 +314,8 @@ type follower struct {
 	path   string
 	line   func(string)
 	f      *os.File
-	opened bool // whether there has been a file before
+	begun  bool // whether the log was looked for before, there or not
+	skip   bool // the line being read was begun before we were
 	reader *bufio.Reader
 	size   int64  // how much of f has been read
 	part   string // the beginning of a line whose end has not been written yet
@@ -325,23 +328,42 @@ func (l *follower) close() {
 	}
 }
 
-// open opens what is under the log's name now: at its end the first time, for
-// Tail's reason, and at its start every time after. By then it is a file that
-// took the place of one we were following, and everything in it is new.
+// open opens what is under the log's name now: at its end if it was there when
+// following began, for Tail's reason, and at its start every time after. By then
+// it is a file that was not there before, or took the place of one we were
+// following, and everything in it is new.
 func (l *follower) open() bool {
 	f, err := os.Open(l.path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			l.begun = true
+		}
 		return false
 	}
-	size := int64(0)
-	if !l.opened {
-		if size, err = f.Seek(0, io.SeekEnd); err != nil {
+	size, skip := int64(0), false
+	if !l.begun {
+		if size, skip, err = seekEnd(f); err != nil {
 			f.Close()
 			return false
 		}
 	}
-	l.f, l.size, l.reader, l.opened = f, size, bufio.NewReader(f), true
+	l.f, l.size, l.reader = f, size, bufio.NewReader(f)
+	l.begun, l.skip = true, skip
 	return true
+}
+
+// seekEnd goes to the end of f, and says whether that is inside a line: smbd may
+// be writing one, and what it has yet to write of it is not a line of its own.
+func seekEnd(f *os.File) (size int64, inside bool, err error) {
+	size, err = f.Seek(0, io.SeekEnd)
+	if err != nil || size == 0 {
+		return size, false, err
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return 0, false, err
+	}
+	return size, last[0] != '\n', nil
 }
 
 // poll is one tick: every line that is there now and was not at the last.
@@ -396,10 +418,10 @@ func (l *follower) replaced() bool {
 // newline there will not be completed, so it is taken as it is: an event if it
 // reads as one, and otherwise dropped where it is looked at.
 func (l *follower) finish() {
-	if l.part != "" {
+	if l.part != "" && !l.skip {
 		l.line(l.part)
 	}
-	l.part = ""
+	l.part, l.skip = "", false
 }
 
 // read hands on every whole line up to the end of the file.
@@ -419,6 +441,10 @@ func (l *follower) read() {
 		}
 		line := l.part
 		l.part = ""
+		if l.skip {
+			l.skip = false
+			continue
+		}
 		l.line(line)
 	}
 }
