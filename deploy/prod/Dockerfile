@@ -65,7 +65,11 @@
 # in deploy/prod/.env does, still means this pin and not "no version at all".
 ARG USERSYNC_PIN=35fa7185e4af28c39b1cf7c374a7c2bec3174177
 
-FROM golang:1.27-trixie AS build
+# The images below are pinned the same way, to what their tag was when somebody
+# last looked: a tag is moved by whoever publishes it. The digest is that of the
+# index, which has every platform's image under it, and not of any one of them.
+# Renovate moves both halves (renovate.json).
+FROM golang:1.27-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -85,7 +89,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 
 # usersync owns the accounts. It is a separate repository, pinned above so an
 # image is reproducible.
-FROM golang:1.27-trixie AS usersync
+FROM golang:1.27-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS usersync
 ARG USERSYNC_PIN
 ARG USERSYNC_VERSION
 RUN CGO_ENABLED=0 go install -trimpath \
@@ -114,14 +118,14 @@ RUN cp "$(go env GOMODCACHE)"/github.com/lesomnus/usersync@*/deploy/accounts-cac
 #
 # Debian rather than Alpine for the reason deploy/dev gives: esbuild and rollup
 # ship separate glibc and musl binaries, and the lockfile is resolved on glibc.
-FROM node:26-bookworm-slim AS web
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM debian:trixie-slim AS app
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS app
 
 # darak runs no smbd, only the samba CLIENTS it drives:
 # samba-common-bin — smbpasswd (password change) and smbcontrol
