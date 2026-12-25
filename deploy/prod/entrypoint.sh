@@ -57,6 +57,8 @@ args=(
 	-root "$DATA_ROOT"
 	-helper /usr/local/bin/darak-helper
 	-shares "$STATE_DIR/shares.json"
+	-session-epochs "$STATE_DIR/session-epochs.json"
+	-activity "$STATE_DIR/activity"
 	-admin-group "$ADMIN_GROUP"
 )
 
