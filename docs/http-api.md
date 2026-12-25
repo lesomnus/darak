@@ -143,7 +143,7 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 
 실패는 `{"error","code"}` 로 답한다. `code`: `unlinked` · `name` · `days` · `taken` · `waiting` · `unavailable` · `denied` · `lapsed` · `somebody-else` · `refused` · `none`.
 
-- **승인한 사람이 요청한 사람이 아니면 키를 주지 않고 끊는다**(`somebody-else`). 승인 주소는 링크라서 남에게 보낼 수 있고, 그대로 주면 남의 키를 받게 된다.
+- **승인한 사람이 요청한 사람이 아니면 키를 주지 않고 끊는다**(`somebody-else`). 답하기 전에 끊으며, 그때 끊지 못하면 답한 뒤 한 번 더 시도한다. 승인 주소는 링크라서 남에게 보낼 수 있고, 그대로 주면 남의 키를 받게 된다.
 - **만들어졌지만 아무도 받아 가지 않은 키도 끊는다.** 창을 닫은 뒤에 승인하면 그렇게 된다.
 - 이름은 그 사람의 모든 앱을 통틀어 하나다. 다른 앱의 키와 겹치면 승인한 뒤에야 `refused` 로 알 수 있다.
 

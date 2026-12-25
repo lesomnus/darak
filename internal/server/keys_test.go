@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -160,6 +161,94 @@ func TestAKeyApprovedBySomebodyElseIsEnded(t *testing.T) {
 		t.Errorf("= %d %s", rec.Code, rec.Body)
 	}
 	endsWith(t, r, "p-carol k-carol")
+}
+
+// keysFailing is a service that does not end a key the first time it is asked.
+type keysFailing struct {
+	*ring
+	left atomic.Int32
+}
+
+func (r *keysFailing) End(ctx context.Context, person, key string) error {
+	if r.left.Add(-1) >= 0 {
+		return token.ErrUnavailable
+	}
+	return r.ring.End(ctx, person, key)
+}
+
+// keysAnswered asks for a key that carol says yes to, and waits until there is
+// an answer for the page, which has not asked for it yet. Nothing but that
+// answer moves the ask on: the time it is kept for is made long.
+func keysAnswered(t *testing.T, h *harness, r *ring, s *Server) (at string, alice *http.Cookie) {
+	t.Helper()
+	s.asks.collect = time.Minute
+	alice = h.login("alice")
+	_, _, v := h.said("POST", "/api/keys", aKey, alice)
+	id := v["id"].(string)
+	a, ok := s.asks.get(id, "alice")
+	if !ok {
+		t.Fatal("there is no such ask")
+	}
+	r.yes <- answer{key: "rt_carol"}
+	select {
+	case <-a.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("there is no answer")
+	}
+	return "/api/keys/asked/" + id, alice
+}
+
+// keysSettled waits until nothing is waited for on alice's behalf any more.
+func keysSettled(t *testing.T, s *Server) {
+	t.Helper()
+	for range 500 {
+		s.asks.mu.Lock()
+		n := s.asks.waiting["alice"]
+		s.asks.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("an ask was never over")
+}
+
+// The page is told that such a key was ended, so by then it has been. It works
+// for whoever has it until it is, and the page may be a minute in asking.
+func TestAKeyOfSomebodyElsesIsEndedBeforeThePageIsTold(t *testing.T) {
+	h, r, _, s := ringHarness(t)
+	at, alice := keysAnswered(t, h, r, s)
+	want := []string{"p-carol k-carol"}
+	if got := r.endings(); !slices.Equal(got, want) {
+		t.Errorf("when there was an answer, ended = %v; want %v", got, want)
+	}
+	if status, code, _ := h.said("POST", at, "", alice); status != http.StatusForbidden || code != "somebody-else" {
+		t.Errorf("the page was told %d %s", status, code)
+	}
+	keysSettled(t, s)
+	if got := r.endings(); !slices.Equal(got, want) {
+		t.Errorf("when it was over, ended = %v; want it once", got)
+	}
+}
+
+// A service that could not be asked just then is asked once more, when the page
+// has its answer.
+func TestAKeyThatCouldNotBeEndedAtOnceIsEndedLater(t *testing.T) {
+	h, r, _, s := ringHarness(t)
+	failing := &keysFailing{ring: r}
+	failing.left.Store(1)
+	s.cfg.Keyring = failing
+	at, alice := keysAnswered(t, h, r, s)
+	if left := failing.left.Load(); left != 0 {
+		t.Errorf("nothing was tried before the page was answered")
+	}
+	if status, code, _ := h.said("POST", at, "", alice); status != http.StatusForbidden || code != "somebody-else" {
+		t.Errorf("the page was told %d %s", status, code)
+	}
+	keysSettled(t, s)
+	if got := r.endings(); !slices.Equal(got, []string{"p-carol k-carol"}) {
+		t.Errorf("ended = %v; want carol's", got)
+	}
 }
 
 // The service can be told yes after the page is gone, and then there is a key
