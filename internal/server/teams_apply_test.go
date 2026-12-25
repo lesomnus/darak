@@ -37,3 +37,42 @@ func TestAFailedAdminLookupIsUnavailableNotMissing(t *testing.T) {
 		}
 	}
 }
+
+// What the pods report names them, their errors and the accounts whose sessions
+// they closed. It is for whoever can make a change to follow, and to everybody
+// else the route is not there — whatever they put in the query.
+func TestTheStatusStreamIsForThoseWhoCanMakeAChange(t *testing.T) {
+	h, _ := adminHarness(t)
+	for user, want := range map[string]int{
+		"alice": http.StatusOK, // an administrator who owns no team
+		"bob":   http.StatusOK, // an owner who is no administrator
+		"carol": http.StatusNotFound,
+	} {
+		rec := h.do("GET", "/api/teams/status?generation=1", nil, h.login(user))
+		if rec.Code != want {
+			t.Errorf("status as %s = %d %s, want %d", user, rec.Code, rec.Body, want)
+		}
+		if got := strings.HasPrefix(rec.Body.String(), "data: {"); got != (want == http.StatusOK) {
+			t.Errorf("status as %s streamed an event = %v: %q", user, got, rec.Body)
+		}
+	}
+	if rec := h.do("GET", "/api/teams/status?generation=x", nil, h.login("carol")); rec.Code != http.StatusNotFound {
+		t.Errorf("a stranger's bad query = %d, want 404", rec.Code)
+	}
+}
+
+// Not being able to tell who owns what is not the same as owning nothing.
+func TestTheStatusStreamIsUnavailableWhenNobodyCanSayWhoMayReadIt(t *testing.T) {
+	for _, tc := range []struct{ what, user, fails string }{
+		{"the admin group cannot be looked up", "alice", "getent group admin"},
+		{"the roster cannot be read", "bob", "usersync roster"},
+	} {
+		h, run := adminHarness(t)
+		session := h.login(tc.user)
+		run.out[tc.fails] = ""
+		run.err[tc.fails] = errors.New("signal: killed")
+		if rec := h.do("GET", "/api/teams/status?generation=1", nil, session); rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s: %d %s, want 503", tc.what, rec.Code, rec.Body)
+		}
+	}
+}

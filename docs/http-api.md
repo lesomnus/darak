@@ -569,7 +569,7 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 | `POST /api/teams/<team>/members` | `{"user": string, "member": bool}` → 200 `{"generation"}` |
 | `POST /api/teams/apply` | `{"changes": [{"team","user","member"}]}` → 200 `{"generation"}` — 한 번에, 최대 256 |
 | `POST /api/teams/grants` | `{"grants": [{"team","field","name","on"}], "reason"?}` → 200 `{"generation"}` — 관리자만 |
-| `GET /api/teams/status?generation=N` | SSE — 파드마다 N 을 적용했는지 |
+| `GET /api/teams/status?generation=N` | SSE — 파드마다 N 을 적용했는지. 관리자 또는 팀 소유자만 |
 
 앞의 둘은 **모든 로그인 사용자**가 쓸 수 있다. 대부분에게 `whoami` 의 답은 빈 배열이다.
 
@@ -600,6 +600,8 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 `grants` 의 `field` 는 `members`·`owners`·`readers`. 소유자는 **자기 팀의 `members`** 만, 나머지는 관리자만 — 아니면 404. `all` 그룹의 구성원, 자기 자신을 읽는 그룹, 없는 그룹은 **400**. 한 건이라도 거부되면 전체가 거부된다.
 
 무엇을 기록할지는 방금 읽은 roster 를 보고 정한다. 그 사이 다른 변경이 끼어들면 다시 읽어 최대 3 번까지 시도하고, 그래도 어긋나면 아무것도 쓰지 않고 **409** 다 — 다시 요청하면 된다.
+
+`GET /api/teams/status` 는 **관리자이거나 팀을 하나 이상 소유한 사용자**만 읽는다. 파드 이름과 오류, 세션이 닫힌 계정의 이름이 그대로 실리기 때문이다. 그 밖의 사용자에게는 **평문 404**, 권한을 확인할 수 없으면 **503** 이다. 확인은 스트림을 열 때 한 번 한다.
 
 응답의 `generation` 을 `GET /api/teams/status?generation=N` 으로 따라간다. 이벤트마다 `{"stage", "generation", "pods": [{"name","generation","ok","error"?,"closed_sessions"?}]}` 가 오고, `stage` 가 `pending` 이 아니게 되면 스트림이 끝난다:
 

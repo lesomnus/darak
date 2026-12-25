@@ -190,6 +190,17 @@ func (s *Server) evictMembersOf(ctx context.Context, group string) {
 	}
 }
 
+// mayFollowLive reports whether user is an administrator or owns a team — the
+// same two answers the whoami routes give, asked once as the stream opens.
+func (s *Server) mayFollowLive(ctx context.Context, user string) (bool, error) {
+	ok, err := s.cfg.Admin.IsAdmin(ctx, user)
+	if err != nil || ok {
+		return ok, err
+	}
+	teams, err := s.cfg.Admin.OwnedTeams(ctx, user)
+	return len(teams) > 0, err
+}
+
 // handleLiveStatus streams each pod applying a generation, as Server-Sent
 // Events.
 //
@@ -200,8 +211,21 @@ func (s *Server) evictMembersOf(ctx context.Context, group string) {
 // "failed" (a pod at or past N reports an error), "unknown" (no pod reports at
 // all — the deployment has no -live-status, or usersync predates it) or after
 // two minutes with the last "pending". The change is written either way.
+//
+// It is for those who can make a change to follow: an administrator, or the
+// owner of at least one team. The reports name the pods, their errors and the
+// accounts whose sessions were closed, so to anybody else this is a 404.
 func (s *Server) handleLiveStatus(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Admin == nil {
+		http.NotFound(w, r)
+		return
+	}
+	may, err := s.mayFollowLive(r.Context(), userOf(r))
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "cannot check who may read this right now")
+		return
+	}
+	if !may {
 		http.NotFound(w, r)
 		return
 	}
