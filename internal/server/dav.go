@@ -178,14 +178,19 @@ func (s *Server) davPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	there := err == nil
+	if !s.mayReplace(w, r, user, p) {
+		return
+	}
 
 	mode = s.inheritOtherBits(r.Context(), user, p, mode, false)
 	body := http.MaxBytesReader(w, r.Body, s.cfg.MaxUpload)
 	defer body.Close()
-	if err := s.cfg.FS.Write(r.Context(), user, p, body, mode); err != nil {
+	st, err = s.cfg.FS.Write(r.Context(), user, p, body, mode)
+	if err != nil {
 		davFail(w, err, map[unix.Errno]int{unix.ENOENT: http.StatusConflict, unix.ENOTDIR: http.StatusConflict})
 		return
 	}
+	w.Header().Set("ETag", etagOf(st))
 	if there {
 		w.WriteHeader(http.StatusNoContent)
 		return

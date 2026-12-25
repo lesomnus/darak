@@ -97,7 +97,7 @@ func TestWriteCreatesWithExactMode(t *testing.T) {
 	fs, root := newFS(t)
 	ctx := context.Background()
 
-	if err := fs.Write(ctx, "alice", "homes/alice/notes.txt", strings.NewReader("v1"), 0o600); err != nil {
+	if _, err := fs.Write(ctx, "alice", "homes/alice/notes.txt", strings.NewReader("v1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got := read(t, root, "homes/alice/notes.txt"); got != "v1" {
@@ -125,10 +125,10 @@ func TestOverwriteKeepsTheOldVersion(t *testing.T) {
 	fs, root := newFS(t)
 	ctx := context.Background()
 
-	if err := fs.Write(ctx, "alice", "teams/design/report.txt", strings.NewReader("draft"), 0o660); err != nil {
+	if _, err := fs.Write(ctx, "alice", "teams/design/report.txt", strings.NewReader("draft"), 0o660); err != nil {
 		t.Fatal(err)
 	}
-	if err := fs.Write(ctx, "alice", "teams/design/report.txt", strings.NewReader("final"), 0o660); err != nil {
+	if _, err := fs.Write(ctx, "alice", "teams/design/report.txt", strings.NewReader("final"), 0o660); err != nil {
 		t.Fatal(err)
 	}
 
@@ -152,16 +152,16 @@ func TestTrashGoesToThePermissionDomain(t *testing.T) {
 	fs, root := newFS(t)
 	ctx := context.Background()
 
-	if err := fs.Write(ctx, "alice", "teams/design/a.txt", strings.NewReader("1"), 0o660); err != nil {
+	if _, err := fs.Write(ctx, "alice", "teams/design/a.txt", strings.NewReader("1"), 0o660); err != nil {
 		t.Fatal(err)
 	}
-	if err := fs.Write(ctx, "alice", "teams/design/a.txt", strings.NewReader("2"), 0o660); err != nil {
+	if _, err := fs.Write(ctx, "alice", "teams/design/a.txt", strings.NewReader("2"), 0o660); err != nil {
 		t.Fatal(err)
 	}
-	if err := fs.Write(ctx, "alice", "homes/alice/b.txt", strings.NewReader("1"), 0o600); err != nil {
+	if _, err := fs.Write(ctx, "alice", "homes/alice/b.txt", strings.NewReader("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := fs.Write(ctx, "alice", "homes/alice/b.txt", strings.NewReader("2"), 0o600); err != nil {
+	if _, err := fs.Write(ctx, "alice", "homes/alice/b.txt", strings.NewReader("2"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -180,7 +180,7 @@ func TestTrashNamesAreUsableFromWindows(t *testing.T) {
 	fs, root := newFS(t)
 	ctx := context.Background()
 	for i := 0; i < 2; i++ {
-		if err := fs.Write(ctx, "alice", "homes/alice/x.txt", strings.NewReader("v"), 0o600); err != nil {
+		if _, err := fs.Write(ctx, "alice", "homes/alice/x.txt", strings.NewReader("v"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -205,7 +205,7 @@ func TestTwoOverwritesInOneSecondBothSurvive(t *testing.T) {
 	ctx := context.Background()
 
 	for _, v := range []string{"v1", "v2", "v3"} {
-		if err := fs.Write(ctx, "alice", "homes/alice/x.txt", strings.NewReader(v), 0o600); err != nil {
+		if _, err := fs.Write(ctx, "alice", "homes/alice/x.txt", strings.NewReader(v), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -229,12 +229,12 @@ func TestFailedWriteLeavesTheTargetAlone(t *testing.T) {
 	fs, root := newFS(t)
 	ctx := context.Background()
 
-	if err := fs.Write(ctx, "alice", "homes/alice/x.txt", strings.NewReader("original"), 0o600); err != nil {
+	if _, err := fs.Write(ctx, "alice", "homes/alice/x.txt", strings.NewReader("original"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	boom := errors.New("upload aborted")
-	err := fs.Write(ctx, "alice", "homes/alice/x.txt", io.MultiReader(
+	_, err := fs.Write(ctx, "alice", "homes/alice/x.txt", io.MultiReader(
 		strings.NewReader("partial"), errReader{boom},
 	), 0o600)
 	if !errors.Is(err, boom) {
@@ -284,7 +284,7 @@ func TestDiskFullDuringTheCopyIsAnErrno(t *testing.T) {
 	})
 
 	const p = "homes/alice/x.txt"
-	err := fs.Write(context.Background(), "alice", p, strings.NewReader("content"), 0o600)
+	_, err := fs.Write(context.Background(), "alice", p, strings.NewReader("content"), 0o600)
 	var e *Errno
 	if !errors.As(err, &e) {
 		t.Fatalf("err = %#v, want an *Errno", err)
@@ -341,7 +341,7 @@ func TestAnInterruptedUploadRemovesItsTempFile(t *testing.T) {
 				return resp, file, err
 			})
 
-			err := fs.Write(ctx, "alice", p, io.MultiReader(
+			_, err := fs.Write(ctx, "alice", p, io.MultiReader(
 				strings.NewReader("partial"), cancelReader{ctx, cancel},
 			), 0o600)
 			if !errors.Is(err, context.Canceled) {
@@ -370,7 +370,7 @@ func TestRemoveMovesToTrashAndEmptyingActuallyDeletes(t *testing.T) {
 	fs, root := newFS(t)
 	ctx := context.Background()
 
-	if err := fs.Write(ctx, "alice", "homes/alice/x.txt", strings.NewReader("bye"), 0o600); err != nil {
+	if _, err := fs.Write(ctx, "alice", "homes/alice/x.txt", strings.NewReader("bye"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := fs.Remove(ctx, "alice", "homes/alice/x.txt"); err != nil {
@@ -484,7 +484,7 @@ func TestDomainRoot(t *testing.T) {
 
 func TestWriteOutsideADomainIsRefused(t *testing.T) {
 	fs, root := newFS(t)
-	if err := fs.Write(context.Background(), "alice", "stray.txt", strings.NewReader("x"), 0o600); err == nil {
+	if _, err := fs.Write(context.Background(), "alice", "stray.txt", strings.NewReader("x"), 0o600); err == nil {
 		t.Fatal("a path with no permission domain must be refused")
 	}
 	if _, err := os.Stat(filepath.Join(root, "stray.txt")); !errors.Is(err, os.ErrNotExist) {
@@ -626,7 +626,7 @@ func TestTrashDirectoryModeFollowsTheDomain(t *testing.T) {
 	} {
 		// Two writes: the second is what creates the trash.
 		for i := 0; i < 2; i++ {
-			if err := fs.Write(ctx, "alice", tt.path, strings.NewReader("v"), 0o660); err != nil {
+			if _, err := fs.Write(ctx, "alice", tt.path, strings.NewReader("v"), 0o660); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -656,7 +656,7 @@ func TestTrashCreationIsNotRecorded(t *testing.T) {
 		recorded = append(recorded, action+" "+p)
 	}
 
-	if err := fs.Write(ctx, "alice", "homes/alice/doc.txt", strings.NewReader("v1"), 0o600); err != nil {
+	if _, err := fs.Write(ctx, "alice", "homes/alice/doc.txt", strings.NewReader("v1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := fs.Remove(ctx, "alice", "homes/alice/doc.txt"); err != nil {
@@ -693,7 +693,7 @@ func TestTrashDoesNotOverwriteAnEarlierDeletion(t *testing.T) {
 	const dir = "homes/alice"
 
 	for _, content := range []string{"first", "second"} {
-		if err := fs.Write(ctx, "alice", dir+"/collide.txt", strings.NewReader(content), 0o600); err != nil {
+		if _, err := fs.Write(ctx, "alice", dir+"/collide.txt", strings.NewReader(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := fs.Remove(ctx, "alice", dir+"/collide.txt"); err != nil {
@@ -760,10 +760,10 @@ func TestShareKeepsItsTrashInsideItself(t *testing.T) {
 	ctx := context.Background()
 
 	for _, p := range []string{"teams/design/proj/a.txt", "teams/ops/collab/proj/b.txt"} {
-		if err := fs.Write(ctx, "alice", p, strings.NewReader("1"), 0o660); err != nil {
+		if _, err := fs.Write(ctx, "alice", p, strings.NewReader("1"), 0o660); err != nil {
 			t.Fatal(err)
 		}
-		if err := fs.Write(ctx, "alice", p, strings.NewReader("2"), 0o660); err != nil {
+		if _, err := fs.Write(ctx, "alice", p, strings.NewReader("2"), 0o660); err != nil {
 			t.Fatal(err)
 		}
 		if err := fs.Remove(ctx, "alice", p); err != nil {

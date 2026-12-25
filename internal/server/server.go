@@ -17,7 +17,6 @@ import (
 	"path"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/lesomnus/darak/internal/activity"
@@ -766,34 +765,9 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, user, p strin
 	http.ServeContent(w, r, path.Base(p), modTime, f)
 }
 
-// statOpened is the state of the file that was opened, which is what the headers
-// about its content are made from.
-//
-// Not the state of the path, asked for beforehand: a write replaces the file by
-// a rename, and one that lands between the two requests leaves the old version's
-// ETag on the new version's bytes. A client resuming with If-Range would then
-// join pieces of both. A descriptor stays with the version it was opened on,
-// whatever becomes of the name.
-func statOpened(f *os.File) (*wire.Stat, error) {
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return nil, fmt.Errorf("server: no stat for %q", f.Name())
-	}
-	return &wire.Stat{
-		Mode:      st.Mode,
-		UID:       st.Uid,
-		GID:       st.Gid,
-		Size:      st.Size,
-		MtimeSec:  st.Mtim.Sec,
-		MtimeNsec: uint32(st.Mtim.Nsec),
-		Ino:       st.Ino,
-		Nlink:     uint64(st.Nlink),
-	}, nil
-}
+// statOpened is vfs.StatOpened: what a download says of itself and what a write
+// says it stored have to be read the same way, or the two tags would differ.
+func statOpened(f *os.File) (*wire.Stat, error) { return vfs.StatOpened(f) }
 
 // etagOf identifies a specific version of a file.
 //
@@ -866,18 +840,81 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if s.tooLong(w, r) {
+	if s.tooLong(w, r) || !s.mayReplace(w, r, user, p) {
 		return
 	}
 	mode = s.inheritOtherBits(r.Context(), user, p, mode, false)
 
 	body := http.MaxBytesReader(w, r.Body, s.cfg.MaxUpload)
 	defer body.Close()
-	if err := s.cfg.FS.Write(r.Context(), user, p, body, mode); err != nil {
+	st, err := s.cfg.FS.Write(r.Context(), user, p, body, mode)
+	if err != nil {
 		writeFSError(w, err)
 		return
 	}
+	// The next save can say what it replaces without asking for it first.
+	w.Header().Set("ETag", etagOf(st))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// mayReplace answers a write whose If-Match does not name what is at p now, and
+// reports whether the caller should carry on. A write without the header always
+// may: the last one wins (nas-design.md ADR-6), and one that would rather not
+// overwrite what it has not seen has to ask.
+//
+// The question and the write are two steps, with the whole of the body arriving
+// between them. A change that lands there is still overwritten, and is in the
+// trash like any other. Closing that would take the helper comparing as it
+// renames.
+func (s *Server) mayReplace(w http.ResponseWriter, r *http.Request, user, p string) bool {
+	match := r.Header.Values("If-Match")
+	if len(match) == 0 {
+		return true
+	}
+	st, err := s.cfg.FS.Stat(r.Context(), user, p)
+	var gone *vfs.Errno
+	switch {
+	case errors.As(err, &gone) && (gone.Err == unix.ENOENT || gone.Err == unix.ENOTDIR):
+		// Not a version of anything, so "*" does not match it either.
+	case err != nil:
+		writeFSError(w, err)
+		return false
+	case st.Mode&unix.S_IFMT == unix.S_IFDIR:
+		// GET gives a folder no tag, so there is none that could be its.
+	case matchesETag(strings.Join(match, ","), etagOf(st)):
+		return true
+	}
+	writeError(w, http.StatusPreconditionFailed, "the file is not the version this was to replace")
+	return false
+}
+
+// matchesETag reports whether an If-Match value is "*" or lists tag, as RFC 9110
+// §13.1.1 has it: compared strongly, so a weak tag matches nothing, not even
+// itself. Our own are strong, and one that comes back weak was made so by a proxy
+// on the way.
+//
+// It reads up to the first thing that is not a tag and no further. What cannot be
+// read does not match, which is the answer that overwrites nothing.
+func matchesETag(list, tag string) bool {
+	if strings.TrimSpace(list) == "*" {
+		return true
+	}
+	for {
+		list = strings.TrimLeft(list, " \t,")
+		opaque, weak := strings.CutPrefix(list, "W/")
+		if !strings.HasPrefix(opaque, `"`) {
+			return false
+		}
+		// Up to the closing quote rather than the next comma, which a tag may hold.
+		end := strings.IndexByte(opaque[1:], '"')
+		if end < 0 {
+			return false
+		}
+		if !weak && opaque[:end+2] == tag {
+			return true
+		}
+		list = opaque[end+2:]
+	}
 }
 
 // tooLong refuses an upload that says up front it is over the limit, and reports

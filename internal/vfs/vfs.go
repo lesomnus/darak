@@ -222,6 +222,35 @@ func (f *FS) do(ctx context.Context, user string, req *wire.Request) (*wire.Resp
 	return f.Pool.Do(ctx, user, req)
 }
 
+// StatOpened is the state of a file that has been opened, which is what anything
+// said about its content is made from.
+//
+// Not the state of the path, asked for separately: a write replaces the file by
+// a rename, and one that lands between the two requests leaves the old version's
+// ETag on the new version's bytes. A client resuming with If-Range would then
+// join pieces of both. A descriptor stays with the version it was opened on,
+// whatever becomes of the name.
+func StatOpened(f *os.File) (*wire.Stat, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, fmt.Errorf("vfs: no stat for %q", f.Name())
+	}
+	return &wire.Stat{
+		Mode:      st.Mode,
+		UID:       st.Uid,
+		GID:       st.Gid,
+		Size:      st.Size,
+		MtimeSec:  st.Mtim.Sec,
+		MtimeNsec: uint32(st.Mtim.Nsec),
+		Ino:       st.Ino,
+		Nlink:     uint64(st.Nlink),
+	}, nil
+}
+
 // Open opens a path for reading.
 func (f *FS) Open(ctx context.Context, user, p string) (*os.File, error) {
 	resp, file, err := f.do(ctx, user, &wire.Request{Op: wire.OpOpen, Path: p, Flags: unix.O_RDONLY})
@@ -471,19 +500,24 @@ func (f *FS) trashName(p string) string {
 // the way first would leave a window where the name does not exist at all, and a
 // reader in that window gets ENOENT rather than either version — so "readers see
 // the old file or the new one, never an in-between" would simply not be true.
-func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint32) (err error) {
+//
+// It returns the state of what it stored, taken from the descriptor it was
+// written through: by the time the rename is done the name may already be
+// somebody else's version, and to report that one as this write's would have its
+// author replace it unseen.
+func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint32) (st *wire.Stat, err error) {
 	dir := path.Dir(p)
 	if dir == "." || dir == "/" {
-		return fmt.Errorf("vfs: %q has no parent directory", p)
+		return nil, fmt.Errorf("vfs: %q has no parent directory", p)
 	}
 	domain, err := f.domainRoot(ctx, p)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	suffix, err := randomSuffix()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tmp := path.Join(dir, tmpPrefix+suffix)
 
@@ -497,10 +531,10 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 		// No reply is not a refusal: the request may have been sent, and the file
 		// made, before the wait for it was given up.
 		f.discard(ctx, user, tmp)
-		return err
+		return nil, err
 	}
 	if !resp.OK() {
-		return errnoOf("create", tmp, resp.Errno)
+		return nil, errnoOf("create", tmp, resp.Errno)
 	}
 	defer func() {
 		// Any failure from here on leaves the target untouched; the temp file is
@@ -514,36 +548,39 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 	// 2. Content, then fsync: a rename that publishes a name whose data is not on
 	// disk turns a crash into a zero-length file where the old one used to be.
 	if _, err = io.Copy(file, src); err != nil {
-		return contentError(p, err)
+		return nil, contentError(p, err)
 	}
 	if err = file.Sync(); err != nil {
-		return contentError(p, err)
+		return nil, contentError(p, err)
+	}
+	if st, err = StatOpened(file); err != nil {
+		return nil, contentError(p, err)
 	}
 	if err = file.Close(); err != nil {
-		return contentError(p, err)
+		return nil, contentError(p, err)
 	}
 
 	// 3. Pin the current version in the trash. The target keeps existing.
 	if err = f.linkToTrash(ctx, user, p, domain); err != nil {
-		return err
+		return nil, err
 	}
 
 	// 4. One atomic rename.
 	resp, _, err = f.do(ctx, user, &wire.Request{Op: wire.OpRename, Path: tmp, Path2: p})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err = errnoOf("rename", p, resp.Errno); err != nil {
-		return err
+		return nil, err
 	}
 
 	// 5. Durability of the name itself. Without this a crash can lose the
 	// directory entry even though the data was synced.
 	if err := f.syncDir(ctx, user, dir); err != nil {
-		return err
+		return nil, err
 	}
 	f.note(ctx, user, "write", p, "")
-	return nil
+	return st, nil
 }
 
 // discard removes the temp file of an upload that failed.
