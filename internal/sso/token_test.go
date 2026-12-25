@@ -25,6 +25,7 @@ type issuer struct {
 	asked  url.Values // the last authorization request
 	sign   func(t *testing.T, claims map[string]any) string
 	keys   http.HandlerFunc // answers for the keys, where a test says
+	token  http.HandlerFunc // answers a code, where a test says
 }
 
 func newIssuer(t *testing.T) *issuer {
@@ -65,6 +66,10 @@ func newIssuer(t *testing.T) *issuer {
 		answer(w, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: key.Public(), KeyID: "k", Algorithm: "RS256", Use: "sig"}}})
 	})
 	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		if i.token != nil {
+			i.token(w, r)
+			return
+		}
 		claims := map[string]any{
 			"iss": i.URL, "aud": "client", "sub": "new-alice", "nonce": i.asked.Get("nonce"),
 			"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
