@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,6 +57,12 @@ func (e *env) remember(v kept) error {
 	}
 	defer os.Remove(f.Name())
 	if _, err := f.Write(append(b, '\n')); err != nil {
+		f.Close()
+		return err
+	}
+	// On the disk before it has the name: the key it replaces is ended next, and a
+	// machine that lost its power then would come back with neither.
+	if err := f.Sync(); err != nil {
 		f.Close()
 		return err
 	}
@@ -121,6 +128,27 @@ func nameOf(v string) string {
 	return v
 }
 
+// freshName is what a sign-in calls its key: the machine's name, or the one that
+// was asked for, and a few letters that are this sign-in's alone. laptop-k3f7q is
+// still the laptop to somebody reading their list.
+//
+// The letters are there because the key before this one is good until this one is
+// kept, and no two of a person's keys have one name. The service says a name is
+// taken only once the person has approved it, so a taken one cannot be found out
+// and gone around: that would be asking them twice. `not` is the name of the key
+// before it, which is the one it must not be; against any other it is one in
+// thirty million.
+//
+// The service takes 63 letters and the web page 48; this is 46 at the most.
+func freshName(v, not string) string {
+	for {
+		name := nameOf(v) + "-" + strings.ToLower(rand.Text()[:5])
+		if name != not {
+			return name
+		}
+	}
+}
+
 func login(ctx context.Context, e *env, args []string) error {
 	var readOnly bool
 	name, days := "", "90"
@@ -157,7 +185,7 @@ func login(ctx context.Context, e *env, args []string) error {
 		host, _ := e.host()
 		name = host
 	}
-	name = nameOf(name)
+	name = freshName(name, was.Name)
 
 	// Where its people say yes is the server's to say, and the only thing asked of
 	// it before there is a key.
@@ -170,13 +198,6 @@ func login(ctx context.Context, e *env, args []string) error {
 	}
 	if says.Terminal.Account == "" {
 		return fmt.Errorf("%s 은 터미널 로그인을 지원하지 않습니다", at)
-	}
-
-	// A sign-in from here before this one is ended by it, and not left to be found
-	// in a list by somebody wondering what it is. First, because the new key may
-	// want its name.
-	if was.Token != "" && was.Server == at {
-		_ = newClient(at, was.Token).tell(ctx, http.MethodDelete, "/api/keys/this", nil, nil)
 	}
 
 	allow := []string{mayRead, mayWrite}
@@ -204,6 +225,22 @@ func login(ctx context.Context, e *env, args []string) error {
 		_ = newClient(at, key).tell(context.WithoutCancel(ctx), http.MethodDelete, "/api/keys/this", nil, nil)
 		return err
 	}
+
+	// A sign-in from here before this one is ended by it, and not left to be found
+	// in a list by somebody wondering what it is. Only now: until the new key was
+	// kept, saying no in the browser, or Ctrl-C here, left this machine signed in as
+	// it was. One that cannot be ended is a leftover and not a sign-in that failed:
+	// its name is said, for its person to end it on the web.
+	if was.Token != "" && was.Server == at {
+		err := newClient(at, was.Token).tell(ctx, http.MethodDelete, "/api/keys/this", nil, nil)
+		if no, ok := errors.AsType[*refused](err); ok && no.status == http.StatusUnauthorized {
+			err = nil // it had ended already
+		}
+		if err != nil {
+			fmt.Fprintf(e.err, "\n이전 토큰 %s 을(를) 폐기하지 못했습니다. 웹의 '내 토큰' 에서 폐기하세요: %v\n", was.Name, err)
+		}
+	}
+
 	who, err := newClient(at, key).whoami(ctx)
 	if err != nil {
 		return err
@@ -225,7 +262,7 @@ func notApproved(err error, at, name string) error {
 			// The server is what lets somebody hold it, when they sign in there.
 			return fmt.Errorf("먼저 웹에 회사 계정으로 한 번 로그인해야 합니다: %s\n로그인한 뒤 다시 하세요", at)
 		case strings.Contains(no.Words, "already have a key"):
-			return fmt.Errorf("%s 라는 이름의 토큰이 이미 있습니다. 다른 이름으로 하거나(-name), 웹의 '내 토큰' 에서 폐기한 뒤 다시 하세요", name)
+			return fmt.Errorf("%s 라는 이름의 토큰이 이미 있습니다. 다시 하면 다른 이름으로 합니다", name)
 		}
 	}
 	return err
