@@ -41,6 +41,10 @@ const (
 	// the machine that serves the files. A check is short and people sign in twice
 	// a day, so eight is more than they need and few enough not to be felt.
 	checksMost = 8
+	// guessesMost is how many passwords tried on share links may be looked at at
+	// once, which is how many guesses can be made at the moment a wait runs out
+	// (Server.guessShare).
+	guessesMost = checksMost
 )
 
 // attempts counts failures in a row, by key, and says how long the next attempt

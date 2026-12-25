@@ -186,6 +186,9 @@ type Server struct {
 	unlockKey []byte
 	// checks holds one entry for each sign-in whose password is being checked.
 	checks chan struct{}
+	// guesses is the same for the passwords tried on share links. Apart, so that
+	// a flood of those, which only takes a link, holds up nobody's sign-in.
+	guesses chan struct{}
 }
 
 func New(cfg Config) (*Server, error) {
@@ -232,6 +235,7 @@ func New(cfg Config) (*Server, error) {
 		signins:  newAttempts(cfg.FreeFailures, cfg.MaxWait),
 		unlocks:  newAttempts(cfg.FreeFailures, cfg.MaxWait),
 		checks:   make(chan struct{}, checksMost),
+		guesses:  make(chan struct{}, guessesMost),
 
 		unlockKey: unlockKey(cfg.CookieKey),
 	}, nil

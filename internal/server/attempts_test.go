@@ -451,3 +451,82 @@ func TestTooManyWrongSharePasswordsHaveToWait(t *testing.T) {
 	}
 	attemptsWants(t, try(link.Token, "right", attemptsHere), http.StatusNotFound, "a revoked link")
 }
+
+// attemptsBurst sends n wrong passwords for a link at once, and returns how many
+// were looked at. The turns are all taken until the whole burst has arrived, so
+// that every one of them is past the first look at the wait.
+func attemptsBurst(h *harness, guesses chan struct{}, token string, n int) int {
+	for range cap(guesses) {
+		guesses <- struct{}{}
+	}
+	var looked atomic.Int32
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() {
+			rec := attemptsFrom(h, "/s/"+token, "application/x-www-form-urlencoded", "password=wrong", attemptsHere)
+			if rec.Code == http.StatusUnauthorized {
+				looked.Add(1)
+			}
+		})
+	}
+	time.Sleep(50 * time.Millisecond) // for the rest to be waiting; late ones are refused sooner
+	for range cap(guesses) {
+		<-guesses
+	}
+	wg.Wait()
+	return int(looked.Load())
+}
+
+// Checking a link's password takes no time at all, so guesses sent at once would
+// be looked at in their thousands before the first is known to be wrong. They
+// take turns too, and are looked at again when theirs comes: at the start, and
+// each time a wait has run out.
+func TestSharePasswordsSentAtOnceAreNotAllLookedAt(t *testing.T) {
+	links := share.NewStore()
+	h := newHarness(t, fakeAuth{ok: true})
+	s, err := New(Config{
+		FS: &vfs.FS{Pool: h.doer}, Auth: fakeAuth{ok: true}, Shares: links,
+		FreeFailures: DefaultFreeFailures, MaxWait: DefaultMaxWait,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newAttemptsClock()
+	s.unlocks.now = c.now
+	h.srv = s.Handler()
+	link, err := links.Create("alice", "homes/alice/f.txt", "right", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n, most := attemptsBurst(h, s.guesses, link.Token, 60), DefaultFreeFailures+guessesMost; n > most {
+		t.Errorf("%d of 60 guesses were looked at, want at most %d", n, most)
+	}
+	c.pass(DefaultMaxWait)
+	n := attemptsBurst(h, s.guesses, link.Token, 60)
+	if n < 1 || n > guessesMost {
+		t.Errorf("after the wait %d of 60 guesses were looked at, want at least one and at most %d", n, guessesMost)
+	}
+
+	// A flood of these holds up no sign-in: the turns are not the same ones.
+	for range guessesMost {
+		s.guesses <- struct{}{}
+	}
+	h.login("alice")
+	// And one that gives up waiting has got nothing wrong.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	other, err := links.Create("alice", "homes/alice/f.txt", "right", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range DefaultFreeFailures + 1 {
+		req := httptest.NewRequest("POST", "/s/"+other.Token, strings.NewReader("password=wrong")).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		h.srv.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	for range guessesMost {
+		<-s.guesses
+	}
+	attemptsWants(t, attemptsFrom(h, "/s/"+other.Token, "application/x-www-form-urlencoded", "password=right", "192.0.2.1:1"), http.StatusSeeOther, "after giving up")
+}

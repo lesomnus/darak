@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -238,24 +239,23 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 
 	// A browser that has given the password already is not guessing at it, and
 	// learns nothing from another: any answer here is the same to it.
-	key := attemptKey(token, s.clientAddr(r))
-	guess := r.Method == http.MethodPost && !s.hasUnlock(r, token)
-	if guess {
-		if _, err := s.cfg.Shares.Get(token); err != nil {
-			// Before the wait, so that a link that is gone looks the same to
-			// somebody who was waiting for it as to everybody else.
-			http.NotFound(w, r)
-			return
-		}
-		if wait := s.unlocks.wait(key); wait > 0 {
+	var l *share.Link
+	var err error
+	if r.Method == http.MethodPost && !s.hasUnlock(r, token) {
+		var wait time.Duration
+		l, wait, err = s.guessShare(r, token, password)
+		if wait > 0 {
 			n := retryAfter(w, wait)
 			http.Error(w, fmt.Sprintf("too many wrong passwords; try again in %d s", n), http.StatusTooManyRequests)
 			return
 		}
+	} else {
+		l, err = s.cfg.Shares.Resolve(token, password)
 	}
-
-	l, err := s.cfg.Shares.Resolve(token, password)
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// Whoever it was has gone.
+		return
 	case errors.Is(err, share.ErrNotFound):
 		// Expired, revoked and never-existed all look the same from here.
 		http.NotFound(w, r)
@@ -270,9 +270,6 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		if guess {
-			s.unlocks.failed(key)
-		}
 		s.renderUnlock(w, r, token, r.Method == http.MethodPost)
 		return
 	case err != nil:
@@ -281,9 +278,6 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if l.Protected() && r.Method == http.MethodPost {
-		if guess {
-			s.unlocks.passed(key)
-		}
 		// The password was right: remember it for this browser so a download
 		// manager or a Range request does not have to re-post the form.
 		http.SetCookie(w, &http.Cookie{
@@ -300,6 +294,42 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.serveShared(w, r, l)
+}
+
+// guessShare is Resolve for somebody who has not given the link's password yet,
+// or how long they have to wait before it is looked at.
+//
+// Only a few are looked at at a time, though looking costs next to nothing: it is
+// what makes the count hold. The first look at the wait lets through everything
+// sent at once, before any of it has failed, so each is looked at again when its
+// turn comes, and what its turn finds is counted before the turn is given up.
+func (s *Server) guessShare(r *http.Request, token, password string) (*share.Link, time.Duration, error) {
+	if _, err := s.cfg.Shares.Get(token); err != nil {
+		// Before the wait, so that a link that is gone looks the same to somebody
+		// who was waiting for it as to everybody else.
+		return nil, 0, err
+	}
+	key := attemptKey(token, s.clientAddr(r))
+	if wait := s.unlocks.wait(key); wait > 0 {
+		return nil, wait, nil
+	}
+	select {
+	case s.guesses <- struct{}{}:
+		defer func() { <-s.guesses }()
+	case <-r.Context().Done():
+		return nil, 0, r.Context().Err() // and not a wrong password
+	}
+	if wait := s.unlocks.wait(key); wait > 0 {
+		return nil, wait, nil
+	}
+	l, err := s.cfg.Shares.Resolve(token, password)
+	switch {
+	case err == nil:
+		s.unlocks.passed(key)
+	case errors.Is(err, share.ErrPassword):
+		s.unlocks.failed(key)
+	}
+	return l, 0, err
 }
 
 // renderUnlock asks for the link's password.
