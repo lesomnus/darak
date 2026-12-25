@@ -28,6 +28,10 @@ const (
 	ledgerTTL = 5 * time.Second
 	// ledgerStale is how long the last good read stands in for one that failed.
 	ledgerStale = time.Minute
+	// ledgerTimeout is how long one read may take: far longer than printing the
+	// roster should, and no longer because everybody who asks waits behind the one
+	// read. A command that hangs has to be given up on rather than waited for.
+	ledgerTimeout = 10 * time.Second
 )
 
 // Ledger answers whose an account is, as the roster declares it.
@@ -65,6 +69,12 @@ func (l *Ledger) Subjects(ctx context.Context) (map[string]string, error) {
 		return l.subjects, nil
 	}
 	if l.err == nil || now.Sub(l.failed) >= ledgerTTL {
+		// The answer is for everybody, so the read does not end with the request
+		// that happened to ask: a client that disconnected would kill the command,
+		// and its failure would be kept as if the roster itself could not be read.
+		// Without the request's end it needs one of its own.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledgerTimeout)
+		defer cancel()
 		d, err := ReadDeclaration(ctx, l.runner, l.bin)
 		if err == nil {
 			subjects := map[string]string{}
