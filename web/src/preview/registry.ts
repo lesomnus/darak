@@ -1,5 +1,6 @@
 import type { Bytes } from './bytes'
 import type { Entry } from '../types'
+import type { ConflictAnswer } from '../lib/saving'
 
 /** The file a preview is asked to render. */
 export interface PreviewFile {
@@ -28,6 +29,9 @@ export interface RenderCtx {
    */
   setSaver?: (save: (() => Promise<void>) | null) => void
   setDirty?: (dirty: boolean) => void
+  /** Asks what to do about a save over a version the editor has not seen, which
+   *  `openable` says may still be opened instead. */
+  askConflict: (openable: boolean) => Promise<ConflictAnswer>
 }
 
 export type Cleanup = () => void

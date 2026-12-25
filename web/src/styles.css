@@ -2247,6 +2247,7 @@ dialog menu {
 }
 .app-dialog .dialog-message {
   margin: 0 0 0.4rem;
+  white-space: pre-line;
 }
 .app-dialog input[type='text'] {
   width: 100%;

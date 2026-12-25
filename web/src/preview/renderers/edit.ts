@@ -20,6 +20,7 @@ import htmlWorker from 'monaco-editor/language/html/html.worker.js?worker'
 import tsWorker from 'monaco-editor/language/typescript/ts.worker.js?worker'
 
 import { api } from '../../api'
+import { createSaver } from '../../lib/saving'
 import { binaryNotice, notUtf8Notice } from '../binary'
 import { looksBinary } from '../bytes'
 import { decodeForEdit, encodeForSave } from '../encoding'
@@ -27,7 +28,8 @@ import { language, type RenderCtx, type RendererModule } from '../registry'
 
 // Save reuses PUT /api/files, the write protocol: temp file, fsync, the old
 // inode linked into the trash, one rename. So a save is atomic and the previous
-// version is recoverable. No locking (ADR-6, last-write-wins).
+// version is recoverable. No locking (ADR-6, last-write-wins), but a save says
+// which version it was made from, and asks before it replaces another.
 ;(self as unknown as { MonacoEnvironment: unknown }).MonacoEnvironment = {
   getWorker(_workerId: string, label: string) {
     switch (label) {
@@ -87,7 +89,8 @@ const mod: RendererModule = {
       notUtf8Notice(ctx.el)
       return () => ctx.el.replaceChildren()
     }
-    const { text: original, bom } = decoded
+    const { text: original } = decoded
+    let { bom } = decoded
 
     const host = document.createElement('div')
     host.className = 'preview-editor'
@@ -104,13 +107,40 @@ const mod: RendererModule = {
     })
 
     let saved = original
-    const doSave = async () => {
-      const text = editor.getValue()
-      const body = encodeForSave(text, bom)
-      await api.upload(ctx.file.path, new File([body], ctx.file.name, { type: 'text/plain' }))
-      saved = text
-      ctx.setDirty?.(false)
-    }
+    // A disposed editor reads as empty. A save can outlast its editor, waiting
+    // for the server or for an answer, and must not then store that.
+    let last: string | null = null
+    const read = () => last ?? editor.getValue()
+
+    const doSave = createSaver(bytes.etag, {
+      read,
+      put: (text, ifMatch) =>
+        api.upload(
+          ctx.file.path,
+          new File([encodeForSave(text, bom)], ctx.file.name, { type: 'text/plain' }),
+          ifMatch,
+        ),
+      ask: ctx.askConflict,
+      // Fetched and decoded before anything is let go of: a version that cannot
+      // be opened leaves the edit where it was.
+      reload: async () => {
+        const now = await ctx.fetchBytes()
+        const buf = new Uint8Array(await now.arrayBuffer())
+        const decoded = looksBinary(buf) ? null : decodeForEdit(buf)
+        if (decoded === null) throw new Error('not text the editor can hold')
+        if (last === null) {
+          bom = decoded.bom
+          editor.setValue(decoded.text)
+          saved = editor.getValue()
+          ctx.setDirty?.(false)
+        }
+        return now.etag
+      },
+      stored: (text) => {
+        saved = text
+        ctx.setDirty?.(read() !== text)
+      },
+    })
     // Ctrl/Cmd-S saves without leaving the keyboard.
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
       void doSave().catch((e: unknown) =>
@@ -126,6 +156,7 @@ const mod: RendererModule = {
     return () => {
       ctx.setSaver?.(null)
       sub.dispose()
+      last = editor.getValue()
       editor.dispose()
       host.remove()
     }

@@ -72,6 +72,8 @@ function explain(status: number, fallback: string): string {
       return '찾을 수 없습니다. 이미 지워졌거나 이름이 바뀌었을 수 있습니다.'
     case 409:
       return '같은 이름이 이미 있습니다.'
+    case 412:
+      return '다른 곳에서 바뀐 파일입니다.'
     case 413:
       return '파일이 너무 큽니다.'
     case 507:
@@ -148,20 +150,29 @@ export function uploadFile(
 interface RequestOptions {
   method?: string
   body?: unknown
+  ifMatch?: string
   signal?: AbortSignal
 }
 
-async function request<T>(url: string, opts: RequestOptions = {}): Promise<T> {
-  const init: RequestInit = { method: opts.method ?? 'GET', signal: opts.signal }
+/** Sends a request and answers its response, or throws what a refusal says. */
+async function send(url: string, opts: RequestOptions): Promise<Response> {
+  const headers: Record<string, string> = {}
+  const init: RequestInit = { method: opts.method ?? 'GET', headers, signal: opts.signal }
+  if (opts.ifMatch !== undefined) headers['If-Match'] = opts.ifMatch
   if (opts.body instanceof Blob) {
     init.body = opts.body
   } else if (opts.body !== undefined) {
-    init.headers = { 'Content-Type': 'application/json' }
+    headers['Content-Type'] = 'application/json'
     init.body = JSON.stringify(opts.body)
   }
 
   const res = await fetch(url, init)
   if (!res.ok) throw errorOf(res.status, await res.text().catch(() => ''))
+  return res
+}
+
+async function request<T>(url: string, opts: RequestOptions = {}): Promise<T> {
+  const res = await send(url, opts)
   if (res.status === 204) return undefined as T
   const type = res.headers.get('Content-Type') ?? ''
   return (type.includes('json') ? await res.json() : await res.text()) as T
@@ -204,8 +215,14 @@ export const api = {
   list: (path: string, signal?: AbortSignal) =>
     request<Listing>(filesUrl(path), { signal }),
 
-  upload: (path: string, file: File, signal?: AbortSignal) =>
-    request<void>(filesUrl(path), { method: 'PUT', body: file, signal }),
+  /**
+   * Stores a file and answers the tag of what was stored. With `ifMatch`, only
+   * over the version that names; anything else there is a 412.
+   */
+  upload: async (path: string, file: File, ifMatch?: string): Promise<string | null> => {
+    const res = await send(filesUrl(path), { method: 'PUT', body: file, ifMatch })
+    return res.headers.get('ETag')
+  },
 
   remove: (path: string) => request<void>(filesUrl(path), { method: 'DELETE' }),
 

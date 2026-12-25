@@ -44,9 +44,20 @@ export interface PromptOptions {
   confirmLabel?: string
 }
 
+/** A question with more than one way on, besides leaving things as they are. */
+export interface ChooseOptions<T extends string = string> {
+  title: string
+  /** A line break in it is kept. */
+  message?: string
+  cancelLabel?: string
+  choices: { value: T; label: string; danger?: boolean }[]
+}
+
 interface Dialogs {
   confirm(opts: ConfirmOptions): Promise<boolean>
   prompt(opts: PromptOptions): Promise<string | null>
+  /** Resolves to the value picked, or null when it is cancelled. */
+  choose<T extends string>(opts: ChooseOptions<T>): Promise<T | null>
 }
 
 const DialogsContext = createContext<Dialogs | null>(null)
@@ -61,6 +72,7 @@ export function useDialogs(): Dialogs {
 type Request =
   | { kind: 'confirm'; opts: ConfirmOptions; resolve: (v: boolean) => void }
   | { kind: 'prompt'; opts: PromptOptions; resolve: (v: string | null) => void }
+  | { kind: 'choose'; opts: ChooseOptions; resolve: (v: string | null) => void }
 
 export function DialogsProvider({ children }: { children: ReactNode }) {
   const [request, setRequest] = useState<Request | null>(null)
@@ -78,7 +90,7 @@ export function DialogsProvider({ children }: { children: ReactNode }) {
     setRequest(null)
   }, [])
 
-  const cancelValue = useCallback((req: Request | null) => (req?.kind === 'prompt' ? null : false), [])
+  const cancelValue = useCallback((req: Request | null) => (req?.kind === 'confirm' ? false : null), [])
 
   const confirm = useCallback(
     (opts: ConfirmOptions) =>
@@ -102,8 +114,20 @@ export function DialogsProvider({ children }: { children: ReactNode }) {
     [cancelValue],
   )
 
+  const choose = useCallback(
+    <T extends string>(opts: ChooseOptions<T>) =>
+      new Promise<T | null>((resolve) => {
+        if (pending.current) pending.current.resolve(cancelValue(pending.current) as never)
+        // What is picked is one of opts.choices, so it is a T.
+        const req: Request = { kind: 'choose', opts, resolve: resolve as (v: string | null) => void }
+        pending.current = req
+        setRequest(req)
+      }),
+    [cancelValue],
+  )
+
   return (
-    <DialogsContext.Provider value={{ confirm, prompt }}>
+    <DialogsContext.Provider value={{ confirm, prompt, choose }}>
       {children}
       {request && (
         <DialogView
@@ -132,20 +156,23 @@ function DialogView({
   useEffect(() => {
     ref.current?.showModal()
     // A prompt selects its pre-filled text so a full replacement is one gesture
-    // and a small edit is still easy; a confirm focuses its default button.
+    // and a small edit is still easy; a confirm focuses its default button. A
+    // choice has no default, and showModal focuses the first button there is,
+    // which is the one that changes nothing.
     if (request.kind === 'prompt') inputRef.current?.select()
   }, [request])
 
   function submit(e: FormEvent) {
     e.preventDefault()
+    if (request.kind === 'choose') return
     if (request.kind === 'prompt') onConfirm(value)
     else onConfirm(true)
   }
 
   const danger = request.kind === 'confirm' && request.opts.danger
   const confirmLabel =
-    request.opts.confirmLabel ?? (request.kind === 'prompt' ? '확인' : danger ? '지우기' : '확인')
-  const cancelLabel = (request.kind === 'confirm' && request.opts.cancelLabel) || '취소'
+    (request.kind !== 'choose' && request.opts.confirmLabel) || (danger ? '지우기' : '확인')
+  const cancelLabel = (request.kind !== 'prompt' && request.opts.cancelLabel) || '취소'
 
   return (
     <dialog
@@ -174,15 +201,28 @@ function DialogView({
           <button type="button" className="ghost" onClick={onCancel}>
             {cancelLabel}
           </button>
-          <button
-            type="submit"
-            className={danger ? 'danger' : ''}
-            // A prompt with nothing typed has nothing to confirm.
-            disabled={request.kind === 'prompt' && value.trim() === ''}
-            autoFocus={request.kind === 'confirm'}
-          >
-            {confirmLabel}
-          </button>
+          {request.kind === 'choose' ? (
+            request.opts.choices.map((c) => (
+              <button
+                key={c.value}
+                type="button"
+                className={c.danger ? 'danger' : ''}
+                onClick={() => onConfirm(c.value)}
+              >
+                {c.label}
+              </button>
+            ))
+          ) : (
+            <button
+              type="submit"
+              className={danger ? 'danger' : ''}
+              // A prompt with nothing typed has nothing to confirm.
+              disabled={request.kind === 'prompt' && value.trim() === ''}
+              autoFocus={request.kind === 'confirm'}
+            >
+              {confirmLabel}
+            </button>
+          )}
         </div>
       </form>
     </dialog>

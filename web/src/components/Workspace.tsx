@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, filesUrl } from '../api'
 import { useDialogs } from '../lib/dialogs'
+import { conflictQuestion } from '../lib/saving'
 import { fetchBytes, resolveTheme } from '../preview/bytes'
 import { renderersFor, toPreviewFile, type Cleanup, type Renderer } from '../preview/registry'
 import type { Entry } from '../types'
@@ -92,7 +93,8 @@ export function Workspace({
   // Escape closes the workspace (with the dirty guard), matching the modal.
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
+      // With a dialog open Escape is an answer to it, and only that.
+      if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
         e.preventDefault()
         void requestClose()
       }
@@ -309,6 +311,7 @@ function FilePane({
   onError: (message: string) => void
   onDirty: (dirty: boolean) => void
 }) {
+  const dialogs = useDialogs()
   const hostRef = useRef<HTMLDivElement>(null)
   const [loading, setLoading] = useState(true)
   const [saver, setSaver] = useState<(() => Promise<void>) | null>(null)
@@ -351,6 +354,8 @@ function FilePane({
           onError,
           setSaver: (fn) => !cancelled && setSaver(() => fn),
           setDirty: (d) => !cancelled && setDirty(d),
+          askConflict: async (openable) =>
+            (await dialogs.choose(conflictQuestion(entry.name, openable))) ?? 'cancel',
         }),
       )
       .then((c) => {

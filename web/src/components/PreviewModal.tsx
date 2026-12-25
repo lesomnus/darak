@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { filesUrl } from '../api'
 import { useDialogs } from '../lib/dialogs'
+import { conflictQuestion } from '../lib/saving'
 import { fetchBytes, resolveTheme } from '../preview/bytes'
 import { renderersFor, toPreviewFile, type Cleanup } from '../preview/registry'
 import type { Entry } from '../types'
@@ -72,6 +73,8 @@ export function PreviewModal({
           onError,
           setSaver: (fn) => !cancelled && setSaver(() => fn),
           setDirty: (d) => !cancelled && setDirty(d),
+          askConflict: async (openable) =>
+            (await dialogs.choose(conflictQuestion(entry.name, openable))) ?? 'cancel',
         }),
       )
       .then((c) => {

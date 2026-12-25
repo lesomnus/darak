@@ -7,6 +7,8 @@ export interface Bytes {
   /** True when only a prefix was fetched and the file is larger. */
   truncated: boolean
   size: number
+  /** Which version of the file this is, or null when the server did not say. */
+  etag: string | null
   text: () => Promise<string>
   arrayBuffer: () => Promise<ArrayBuffer>
 }
@@ -19,6 +21,13 @@ export interface Bytes {
  * whole just to show the top of it. Same-origin, so the session cookie rides
  * along automatically.
  *
+ * The browser's cache is kept out of it. Chromium, holding what a view asked for
+ * as a range, answers a request for the WHOLE file by asking for that same range
+ * again: if the file has grown since, what comes back is its first part, under
+ * the new version's ETag. An editor would save that over the file, and the tag
+ * would match. Asking it to revalidate ('no-cache') does not help; it is the
+ * revalidation that does it.
+ *
  * The bytes are never handed to an <iframe src=file> or innerHTML; a renderer
  * only ever draws them into a safe sink (an <img>/<video> from a blob URL, a
  * <canvas>, escaped text, or a fully sandboxed iframe). That is what keeps a
@@ -29,7 +38,7 @@ export async function fetchBytes(path: string, maxBytes?: number): Promise<Bytes
   const headers: Record<string, string> = {}
   if (maxBytes && maxBytes > 0) headers.Range = `bytes=0-${maxBytes - 1}`
 
-  const res = await fetch(filesUrl(path), { headers })
+  const res = await fetch(filesUrl(path), { headers, cache: 'no-store' })
   if (!res.ok && res.status !== 206) {
     let msg = `열 수 없습니다 (${res.status})`
     try {
@@ -58,6 +67,7 @@ export async function fetchBytes(path: string, maxBytes?: number): Promise<Bytes
     contentType,
     truncated: total > blob.size,
     size: total,
+    etag: res.headers.get('ETag'),
     text: () => blob.text(),
     arrayBuffer: () => blob.arrayBuffer(),
   }
