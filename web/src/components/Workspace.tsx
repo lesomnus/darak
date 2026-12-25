@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, filesUrl } from '../api'
 import { useDialogs } from '../lib/dialogs'
-import { conflictQuestion, discardQuestion } from '../lib/saving'
+import { conflictQuestion } from '../lib/saving'
 import { useNotice } from '../lib/useNotice'
+import { useUnsaved } from '../lib/useUnsaved'
 import { fetchBytes, resolveTheme } from '../preview/bytes'
 import { renderersFor, toPreviewFile, type Cleanup, type Renderer } from '../preview/registry'
 import type { Entry } from '../types'
-import { iconFor } from '../lib/format'
+import { baseName, iconFor } from '../lib/format'
 import { Icon } from './Icon'
 
 /**
@@ -33,7 +34,6 @@ export function Workspace({
   onError: (message: string) => void
   onClose: () => void
 }) {
-  const dialogs = useDialogs()
   const [notice, onError] = useNotice(onPageError)
   const [tabs, setTabs] = useState<Tab[]>([])
   const [active, setActive] = useState<string | null>(null)
@@ -41,6 +41,7 @@ export function Workspace({
   // list, so a FilePane can report its own dirtiness up without the parent
   // re-mounting it.
   const [dirty, setDirty] = useState<Record<string, boolean>>({})
+  const mayLeave = useUnsaved(Object.keys(dirty).filter((path) => dirty[path]))
 
   const open = useCallback((path: string, entry: Entry) => {
     setTabs((cur) => (cur.some((t) => t.path === path) ? cur : [...cur, { path, entry }]))
@@ -53,7 +54,7 @@ export function Workspace({
 
   const close = useCallback(
     async (path: string) => {
-      if (dirty[path] && !(await dialogs.confirm(discardQuestion([baseName(path)])))) return
+      if (!(await mayLeave(path))) return
       setTabs((cur) => {
         const next = cur.filter((t) => t.path !== path)
         // Closing the active tab moves focus to its neighbour, not to nothing.
@@ -65,14 +66,12 @@ export function Workspace({
         return rest
       })
     },
-    [dirty, dialogs],
+    [mayLeave],
   )
 
   const requestClose = useCallback(async () => {
-    const unsaved = Object.keys(dirty).filter((path) => dirty[path])
-    if (unsaved.length > 0 && !(await dialogs.confirm(discardQuestion(unsaved.map(baseName))))) return
-    onClose()
-  }, [dirty, dialogs, onClose])
+    if (await mayLeave()) onClose()
+  }, [mayLeave, onClose])
 
   // Escape closes the workspace (with the dirty guard), matching the modal.
   useEffect(() => {
@@ -168,11 +167,6 @@ export function Workspace({
 interface Tab {
   path: string
   entry: Entry
-}
-
-function baseName(path: string): string {
-  const i = path.lastIndexOf('/')
-  return i < 0 ? path : path.slice(i + 1)
 }
 
 /**
@@ -399,7 +393,9 @@ function FilePane({
             {saving ? '저장 중…' : '저장'}
           </button>
         )}
-        <a className="button ghost" href={filesUrl(path)}>
+        {/* A plain link is a way off the page until the answer turns out to be a
+            file, and would be asked about as one. */}
+        <a className="button ghost" href={filesUrl(path)} download={entry.name}>
           다운로드
         </a>
       </div>

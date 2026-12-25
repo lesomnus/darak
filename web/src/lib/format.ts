@@ -238,3 +238,9 @@ export function hasRowMenu(
 ): boolean {
   return !(entry.dir && isTrash(path, domain))
 }
+
+/** The last name in a path. */
+export function baseName(path: string): string {
+  const i = path.lastIndexOf('/')
+  return i < 0 ? path : path.slice(i + 1)
+}

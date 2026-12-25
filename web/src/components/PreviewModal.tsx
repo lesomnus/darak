@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { filesUrl } from '../api'
 import { useDialogs } from '../lib/dialogs'
-import { conflictQuestion, discardQuestion } from '../lib/saving'
+import { conflictQuestion } from '../lib/saving'
 import { useNotice } from '../lib/useNotice'
+import { useUnsaved } from '../lib/useUnsaved'
 import { fetchBytes, resolveTheme } from '../preview/bytes'
 import { renderersFor, toPreviewFile, type Cleanup } from '../preview/registry'
 import type { Entry } from '../types'
@@ -45,6 +46,9 @@ export function PreviewModal({
   const [saver, setSaver] = useState<(() => Promise<void>) | null>(null)
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
+  // Asked by another view as well: it takes the editor away as surely as closing
+  // does.
+  const mayLeave = useUnsaved(dirty ? [path] : [])
 
   useEffect(() => {
     ref.current?.showModal()
@@ -113,11 +117,6 @@ export function PreviewModal({
     }
   }
 
-  // Another view takes the editor away as surely as closing does, so both ask.
-  async function mayLeave(): Promise<boolean> {
-    return !dirty || dialogs.confirm(discardQuestion([file.name]))
-  }
-
   async function requestView(id: string) {
     if (id !== activeId && (await mayLeave())) setActiveId(id)
   }
@@ -169,7 +168,9 @@ export function PreviewModal({
               {saving ? '저장 중…' : '저장'}
             </button>
           )}
-          <a className="button ghost" href={filesUrl(path)}>
+          {/* A plain link is a way off the page until the answer turns out to be a
+              file, and would be asked about as one. */}
+          <a className="button ghost" href={filesUrl(path)} download={file.name}>
             다운로드
           </a>
           <button type="button" className="icon" aria-label="닫기" onClick={() => void requestClose()}>
