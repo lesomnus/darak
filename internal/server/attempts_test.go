@@ -1,9 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lesomnus/darak/internal/auth"
 	"github.com/lesomnus/darak/internal/share"
 	"github.com/lesomnus/darak/internal/vfs"
 )
@@ -583,4 +587,172 @@ func TestSharePasswordsSentAtOnceAreNotAllLookedAt(t *testing.T) {
 		<-s.guesses
 	}
 	attemptsWants(t, attemptsFrom(h, "/s/"+other.Token, "application/x-www-form-urlencoded", "password=right", "192.0.2.1:1"), http.StatusSeeOther, "after giving up")
+}
+
+// attemptsPasswords lets the server change passwords, by a command that does
+// nothing.
+func attemptsPasswords(c *Config) {
+	c.Passwords = &auth.PasswordStore{Runner: &recordingRunner{}, Path: "smbpasswd"}
+}
+
+// attemptsChange changes the password of whoever the cookie is, from an address.
+func attemptsChange(ctx context.Context, h *harness, c *http.Cookie, current, next, remote string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("POST", "/api/password", strings.NewReader(fmt.Sprintf(`{"current":%q,"new":%q}`, current, next))).WithContext(ctx)
+	req.RemoteAddr = remote
+	req.AddCookie(c)
+	rec := httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, req)
+	return rec
+}
+
+// Whoever has somebody's cookie can guess at the password that would let them
+// keep the account. They are held to what a sign-in is.
+func TestAPasswordChangeAfterTooManyWrongOnesHasToWait(t *testing.T) {
+	h, c, store := attemptsServer(t, attemptsPasswords)
+	alice := signinSession(attemptsSignIn(h, "alice", "right", attemptsHere))
+	try := func(current, remote string) *httptest.ResponseRecorder {
+		return attemptsChange(t.Context(), h, alice, current, "a-new-password", remote)
+	}
+	for i := range DefaultFreeFailures + 1 {
+		attemptsWants(t, try("wrong", attemptsHere), http.StatusUnauthorized, fmt.Sprintf("failure %d", i+1))
+	}
+
+	asked := store.asked.Load()
+	for _, current := range []string{"wrong", "right"} {
+		rec := try(current, attemptsHere)
+		attemptsWants(t, rec, http.StatusTooManyRequests, current+", during the wait")
+		if got := rec.Header().Get("Retry-After"); got != "1" {
+			t.Errorf("Retry-After = %q, want 1", got)
+		}
+		var v struct{ Error, Code string }
+		if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil || v.Code != "wait" || !strings.Contains(v.Error, "1초") {
+			t.Errorf("answer = %s, %v", rec.Body, err)
+		}
+	}
+	if n := store.asked.Load(); n != asked {
+		t.Errorf("the password was checked %d times during the wait", n-asked)
+	}
+	// The rules for the new one are answered as ever: nobody has to be asked.
+	attemptsWants(t, attemptsChange(t.Context(), h, alice, "wrong", "short", attemptsHere), http.StatusBadRequest, "one that is too short, during the wait")
+	// The person whose account it is, at their own desk, waits for nobody.
+	attemptsWants(t, try("right", "192.0.2.2:1000"), http.StatusOK, "from another address")
+
+	c.pass(time.Second)
+	alice = signinSession(attemptsSignIn(h, "alice", "right", attemptsHere))
+	attemptsWants(t, try("right", attemptsHere), http.StatusOK, "after the wait")
+}
+
+// A new password that is refused for what it is was no guess at the old one.
+func TestANewPasswordThatIsRefusedIsNoGuess(t *testing.T) {
+	h, _, store := attemptsServer(t, attemptsPasswords)
+	alice := signinSession(attemptsSignIn(h, "alice", "right", attemptsHere))
+	asked := store.asked.Load()
+	for range 2 * DefaultFreeFailures {
+		attemptsWants(t, attemptsChange(t.Context(), h, alice, "wrong", "short", attemptsHere), http.StatusBadRequest, "one that is too short")
+	}
+	if n := store.asked.Load(); n != asked {
+		t.Errorf("the password was checked %d times", n-asked)
+	}
+	attemptsWants(t, attemptsChange(t.Context(), h, alice, "wrong", "a-new-password", attemptsHere), http.StatusUnauthorized, "the first guess")
+}
+
+// It is one password, so it is one count: five here and five there would be ten.
+func TestWrongPasswordsCountTogetherWhereverTheyAreTyped(t *testing.T) {
+	h, _, _ := attemptsServer(t, attemptsPasswords)
+	alice := signinSession(attemptsSignIn(h, "alice", "right", attemptsHere))
+	for i := range DefaultFreeFailures + 1 {
+		if i%2 == 0 {
+			attemptsWants(t, attemptsChange(t.Context(), h, alice, "wrong", "a-new-password", attemptsHere), http.StatusUnauthorized, fmt.Sprintf("failure %d, a change", i+1))
+		} else {
+			attemptsWants(t, attemptsSignIn(h, "alice", "wrong", attemptsHere), http.StatusUnauthorized, fmt.Sprintf("failure %d, a sign-in", i+1))
+		}
+	}
+	attemptsWants(t, attemptsChange(t.Context(), h, alice, "right", "a-new-password", attemptsHere), http.StatusTooManyRequests, "a change")
+	attemptsWants(t, attemptsSignIn(h, "alice", "right", attemptsHere), http.StatusTooManyRequests, "a sign-in")
+	attemptsWants(t, attemptsSignIn(h, "bob", "right", attemptsHere), http.StatusOK, "somebody else from there")
+}
+
+func TestARightPasswordChangeClearsTheCount(t *testing.T) {
+	h, _, _ := attemptsServer(t, attemptsPasswords)
+	for range DefaultFreeFailures {
+		attemptsWants(t, attemptsSignIn(h, "alice", "wrong", attemptsHere), http.StatusUnauthorized, "a failure to sign in")
+	}
+	// From elsewhere, or signing in would have cleared it.
+	alice := signinSession(attemptsSignIn(h, "alice", "right", "192.0.2.2:1000"))
+	attemptsWants(t, attemptsChange(t.Context(), h, alice, "right", "a-new-password", attemptsHere), http.StatusOK, "the change")
+	attemptsShut(t, h, "alice", attemptsHere)
+}
+
+// A store that cannot be asked has not said no, and a server that is broken for a
+// minute must not leave everybody waiting. It is in the log, for whoever can do
+// something about it, and a client that left is not.
+func TestAPasswordChangeThatCouldNotBeCheckedIsNotCounted(t *testing.T) {
+	var down, gone error = auth.ErrUnavailable, fmt.Errorf("%w: %w", auth.ErrUnavailable, context.Canceled)
+	var says error
+	h, _, _ := attemptsServer(t, attemptsPasswords, func(c *Config) {
+		c.Auth = authFunc(func(_, password string) (bool, error) { return password == "right", says })
+	})
+	alice := signinSession(attemptsSignIn(h, "alice", "right", attemptsHere))
+
+	var log bytes.Buffer
+	was := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(was) })
+
+	for _, says = range []error{down, gone} {
+		log.Reset()
+		for range 2 * DefaultFreeFailures {
+			attemptsWants(t, attemptsChange(t.Context(), h, alice, "typed-this", "a-new-password", attemptsHere), http.StatusServiceUnavailable, "while it is down")
+		}
+		if got, want := strings.Contains(log.String(), "a password could not be checked"), !errors.Is(says, context.Canceled); got != want {
+			t.Errorf("%v: said in the log = %v, want %v: %s", says, got, want, log.String())
+		}
+		if strings.Contains(log.String(), "typed-this") {
+			t.Errorf("what was typed is in the log: %s", log.String())
+		}
+	}
+	says = nil
+	attemptsWants(t, attemptsChange(t.Context(), h, alice, "wrong", "a-new-password", attemptsHere), http.StatusUnauthorized, "the first guess")
+}
+
+// Sent all at once, guesses here are looked at a few at a time and again when
+// their turn comes, and it is sign-in's turns they take: there are not eight more
+// processes for whoever has a cookie.
+func TestPasswordChangesSentAtOnceAreNotAllLookedAt(t *testing.T) {
+	held := &attemptsHeld{started: make(chan struct{}, 100), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(held.release) })
+	defer release()
+	h, _, _ := attemptsServer(t, attemptsPasswords, func(c *Config) {
+		c.Auth = held
+		c.CookieKey = []byte("test-key-test-key-test-key-test!")
+	})
+	token, err := NewSessions(time.Hour, []byte("test-key-test-key-test-key-test!"), nil).Create("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := &http.Cookie{Name: CookieName, Value: token}
+
+	var wg sync.WaitGroup
+	for range 60 {
+		wg.Go(func() { attemptsChange(t.Context(), h, alice, "x", "a-new-password", attemptsHere) })
+	}
+	for range checksMost {
+		<-held.started
+	}
+	time.Sleep(50 * time.Millisecond) // for the rest to be waiting; late ones are refused sooner
+	if n := held.asked.Load(); n != checksMost {
+		t.Fatalf("%d passwords are being checked at once, want the %d there is room for", n, checksMost)
+	}
+	// One that stops waiting has got nothing wrong.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 2 * DefaultFreeFailures {
+		attemptsChange(ctx, h, alice, "x", "a-new-password", "192.0.2.2:1000")
+	}
+	release()
+	wg.Wait()
+	if n, most := int(held.asked.Load()), DefaultFreeFailures+checksMost; n > most {
+		t.Errorf("%d of 60 guesses were checked, want at most %d", n, most)
+	}
+	attemptsWants(t, attemptsChange(t.Context(), h, alice, "x", "a-new-password", "192.0.2.2:1000"), http.StatusUnauthorized, "after giving up")
 }

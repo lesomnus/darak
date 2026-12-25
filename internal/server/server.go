@@ -141,9 +141,10 @@ type Config struct {
 	SessionEpochPath string
 
 	// FreeFailures is how many times in a row a password may be wrong, on signing
-	// in and on a share link's form, before the next attempt has to wait, and
-	// MaxWait is as long as the wait gets (attempts). Either at zero is no limit;
-	// the command's defaults are DefaultFreeFailures and DefaultMaxWait.
+	// in, on changing it and on a share link's form, before the next attempt has
+	// to wait, and MaxWait is as long as the wait gets (attempts). Either at zero
+	// is no limit; the command's defaults are DefaultFreeFailures and
+	// DefaultMaxWait.
 	FreeFailures int
 	MaxWait      time.Duration
 	// ForwardedFor takes a client's address from the last entry of
@@ -181,13 +182,14 @@ type Server struct {
 	asks     *asks
 	origins  *http.CrossOriginProtection
 
-	// Failures in a row: of an account's password on signing in, and of a share
-	// link's on its form.
+	// Failures in a row: of an account's password on signing in or changing it,
+	// and of a share link's on its form.
 	signins *attempts
 	unlocks *attempts
 	// unlockKey signs the cookie a share link's password is exchanged for.
 	unlockKey []byte
-	// checks holds one entry for each sign-in whose password is being checked.
+	// checks holds one entry for each password somebody typed that is being
+	// checked.
 	checks chan struct{}
 	// guesses is the same for the passwords tried on share links. Apart, so that
 	// a flood of those, which only takes a link, holds up nobody's sign-in.
@@ -539,42 +541,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	select {
-	case s.checks <- struct{}{}:
-		defer func() { <-s.checks }()
-	case <-r.Context().Done():
-		// Whoever it was has gone, and their password was not found wrong.
-		return
-	}
-	// Again, now that it is this one's turn. Guesses sent all at once were all let
-	// past the first look, before any of them had failed.
-	if wait := s.signins.wait(key); wait > 0 {
-		signInMustWait(w, wait)
-		return
-	}
-
-	ok, err := s.cfg.Auth.Authenticate(r.Context(), body.User, body.Password)
-	if err != nil {
+	ok, wait, err := s.guessPassword(r.Context(), key, body.User, body.Password)
+	switch {
+	case err != nil:
 		// The credential store could not be asked. Answering "wrong password"
 		// would make every user look like they had forgotten theirs at once and
 		// send whoever is on call to the wrong system.
-		//
-		// Said in the log as well, or the right system is never found: the answer
-		// goes to somebody who cannot do anything about it. Not for a request whose
-		// client left, which is no news about the store. The error names what
-		// could not be asked and never what was typed (see auth.Authenticate).
-		if !errors.Is(err, context.Canceled) {
-			slog.Error("a password could not be checked", "user", body.User, "err", err)
-		}
 		writeError(w, http.StatusServiceUnavailable, "cannot verify credentials right now")
 		return
-	}
-	if !ok {
-		s.signins.failed(key)
+	case wait > 0:
+		signInMustWait(w, wait)
+		return
+	case !ok:
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
-	s.signins.passed(key)
 
 	token, err := s.sessions.Create(body.User)
 	if err != nil {

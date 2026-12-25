@@ -48,6 +48,7 @@ func passwordServer(t *testing.T, a auth.Authenticator, runner *recordingRunner)
 			Auth:      a,
 			Passwords: &auth.PasswordStore{Runner: runner, Path: "smbpasswd"},
 		},
+		checks:   make(chan struct{}, checksMost),
 		sessions: NewSessions(time.Hour, []byte("test-key-test-key-test-key-test!"), ep),
 	}
 }

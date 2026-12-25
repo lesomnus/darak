@@ -2,7 +2,10 @@ package server
 
 import (
 	"container/list"
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -12,8 +15,8 @@ import (
 	"time"
 )
 
-// Limiting how fast passwords can be tried: an account's on signing in, and a
-// share link's on its form.
+// Limiting how fast passwords can be tried: an account's on signing in and on
+// changing it, and a share link's on its form.
 //
 // No account is ever locked. A lock would let anybody who knows a colleague's
 // name keep them out, and here names are first.last. What there is instead is a
@@ -21,6 +24,12 @@ import (
 // a wrong password holds up is whoever is sending from where it came from. It
 // leaves an attacker one guess a minute from each address they have, which is
 // what makes guessing a password hopeless rather than merely slow.
+//
+// Account and address are counted together and neither alone, on purpose. By
+// address alone, an office behind one NAT is one client, and so is everybody
+// where a proxy stands in front and ForwardedFor is not set: a few people's
+// typos would stop all of them. By account alone, anybody could keep somebody
+// else out by guessing at their name, which is the lock again.
 
 const (
 	// DefaultFreeFailures is how many times in a row a password may be wrong at
@@ -35,11 +44,12 @@ const (
 	// says it is, so without a bound anybody could make this grow.
 	attemptsMost = 8192
 
-	// checksMost is how many sign-ins may be having their password checked at
-	// once. Each is an ntlm_auth process, and anybody can ask for one without
-	// signing in, so without a ceiling a flood of them is a flood of processes on
-	// the machine that serves the files. A check is short and people sign in twice
-	// a day, so eight is more than they need and few enough not to be felt.
+	// checksMost is how many passwords somebody typed may be being checked at
+	// once, on signing in and on changing one. Each is an ntlm_auth process, and
+	// anybody can ask for one without signing in, so without a ceiling a flood of
+	// them is a flood of processes on the machine that serves the files. A check is
+	// short and people sign in twice a day, so eight is more than they need and few
+	// enough not to be felt.
 	checksMost = 8
 	// guessesMost is how many passwords tried on share links may be looked at at
 	// once, which is how many guesses can be made at the moment a wait runs out
@@ -194,6 +204,62 @@ func attemptKey(what, addr string) string {
 	return what + "\x00" + addr
 }
 
+// turn takes one of the places there are, waiting for one as long as the request
+// it is for lasts. False is a request that ended first, and then there is nobody
+// to answer. Whoever gets a place gives it back with done.
+func turn(ctx context.Context, places chan struct{}) (done func(), ok bool) {
+	select {
+	case places <- struct{}{}:
+		return func() { <-places }, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
+// guessPassword checks a password somebody typed for an account, and counts it.
+// key is what it is counted for, and the caller has looked at its wait already. A
+// wait that is not 0 means it has to wait after all, and nobody has looked at the
+// password.
+//
+// Every route where somebody types their account's password goes through here, so
+// that what is wrong on one counts on the others: whoever is guessing takes the
+// one that is left open.
+//
+// An error is a password that could not be checked. That is not a wrong one, and
+// neither is one whose request ended while it waited for its turn; neither is
+// counted.
+func (s *Server) guessPassword(ctx context.Context, key, user, password string) (ok bool, wait time.Duration, err error) {
+	done, ok := turn(ctx, s.checks)
+	if !ok {
+		return false, 0, context.Cause(ctx)
+	}
+	defer done()
+	// Again, now that it is this one's turn. Guesses sent all at once were all let
+	// past the first look, before any of them had failed.
+	if wait := s.signins.wait(key); wait > 0 {
+		return false, wait, nil
+	}
+
+	ok, err = s.cfg.Auth.Authenticate(ctx, user, password)
+	if err != nil {
+		// Said in the log as well as in the answer, or the right system is never
+		// found: the answer goes to somebody who cannot do anything about it. Not
+		// for a request whose client left, which is no news about the store. The
+		// error names what could not be asked and never what was typed (see
+		// auth.Authenticate).
+		if !errors.Is(err, context.Canceled) {
+			slog.Error("a password could not be checked", "user", user, "err", err)
+		}
+		return false, 0, err
+	}
+	if !ok {
+		s.signins.failed(key)
+		return false, 0, nil
+	}
+	s.signins.passed(key)
+	return true, 0, nil
+}
+
 // retryAfter puts a wait on an answer, and returns it in whole seconds. Rounded
 // up, or whoever does as it says comes back a moment too early.
 func retryAfter(w http.ResponseWriter, wait time.Duration) int {
@@ -203,12 +269,18 @@ func retryAfter(w http.ResponseWriter, wait time.Duration) int {
 }
 
 // signInMustWait answers a sign-in that came too early. It does not say whether
-// the password was right, because nobody has looked. The code makes the page show
-// this sentence, which has the number in it.
+// the password was right, because nobody has looked.
 func signInMustWait(w http.ResponseWriter, wait time.Duration) {
+	mustWait(w, wait, "로그인에 여러 번 실패했습니다.")
+}
+
+// mustWait answers a password that came too early, with what happened and how
+// long is left. The code makes the page show this sentence, which has the number
+// in it.
+func mustWait(w http.ResponseWriter, wait time.Duration, what string) {
 	n := retryAfter(w, wait)
 	writeJSON(w, http.StatusTooManyRequests, map[string]string{
-		"error": fmt.Sprintf("로그인에 여러 번 실패했습니다. %d초 뒤에 다시 시도해 주세요.", n),
+		"error": fmt.Sprintf("%s %d초 뒤에 다시 시도해 주세요.", what, n),
 		"code":  "wait",
 	})
 }

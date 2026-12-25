@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/lesomnus/darak/internal/auth"
 )
@@ -22,6 +23,10 @@ import (
 // leaks would otherwise be enough to take the account away from the person who
 // owns it. Proving knowledge of the current password is what makes the change
 // an act of the account holder rather than of whoever has the cookie.
+//
+// Which makes this a second place to guess at it, for exactly that somebody. So a
+// guess here is a guess on signing in: the same count, for the account and the
+// address it comes from, and the same few looked at at once (guessPassword).
 func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Passwords == nil {
 		http.NotFound(w, r)
@@ -48,14 +53,22 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ok, err := s.cfg.Auth.Authenticate(r.Context(), user, body.Current)
-	if err != nil {
+	key := attemptKey(user, s.clientAddr(r))
+	if wait := s.signins.wait(key); wait > 0 {
+		passwordMustWait(w, wait)
+		return
+	}
+	ok, wait, err := s.guessPassword(r.Context(), key, user, body.Current)
+	switch {
+	case err != nil:
 		// The store could not be asked. Reporting that as a wrong password would
 		// send somebody hunting for a password they have not forgotten.
 		writeError(w, http.StatusServiceUnavailable, "지금 비밀번호를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
 		return
-	}
-	if !ok {
+	case wait > 0:
+		passwordMustWait(w, wait)
+		return
+	case !ok:
 		// Deliberately the same shape as a failed login. A disabled account also
 		// lands here, because ntlm_auth refuses it — which is correct: somebody
 		// who may not sign in may not set a new password either.
@@ -97,6 +110,13 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("password changed", "user", user)
 	writeJSON(w, http.StatusOK, map[string]any{"sessions_closed": closeErr == nil})
+}
+
+// passwordMustWait answers a change that came too early. Not in the words of a
+// sign-in, which is not what somebody at this form was doing, and they may have
+// got none wrong here: a failure to sign in counts too.
+func passwordMustWait(w http.ResponseWriter, wait time.Duration) {
+	mustWait(w, wait, "비밀번호를 여러 번 틀렸습니다.")
 }
 
 // handleMyInitialPassword shows the CALLER their own seed-derived initial

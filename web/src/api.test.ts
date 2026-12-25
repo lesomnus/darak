@@ -9,12 +9,13 @@ registerHooks({
 })
 const { api } = await import('./api.ts')
 
-/** What the sign-in form shows, which is the error's message, for an answer. */
-async function told(status: number, body: object): Promise<string> {
+/** What a form shows, which is the error's message, for an answer. The sign-in's,
+ *  where nothing else is said. */
+async function told(status: number, body: object, ask = () => api.login('alice', 'pw') as Promise<unknown>): Promise<string> {
   const real = globalThis.fetch
   globalThis.fetch = async () => new Response(JSON.stringify(body), { status })
   try {
-    await api.login('alice', 'pw')
+    await ask()
   } catch (e) {
     return (e as Error).message
   } finally {
@@ -32,4 +33,11 @@ test('a request refused for where it came from says so, and not that a folder is
   )
   assert.match(await told(403, { error: 'not permitted' }), /^권한이 없습니다/)
   assert.equal(await told(503, { error: '서버의 말', code: 'sessions-open' }), '서버의 말')
+})
+
+// The password dialog shows the message as it is. The wait is the whole of what
+// somebody there can act on, and the number is only in the server's sentence.
+test('a password change that has to wait says how long', async () => {
+  const wait = '비밀번호를 여러 번 틀렸습니다. 12초 뒤에 다시 시도해 주세요.'
+  assert.equal(await told(429, { error: wait, code: 'wait' }, () => api.changePassword('old', 'a-new-password')), wait)
 })
