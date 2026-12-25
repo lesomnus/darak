@@ -245,6 +245,9 @@ func (h *Helper) dispatch(req *wire.Request) (*wire.Response, int) {
 		}
 		return ok(req.ID)
 
+	case wire.OpRemoveTree:
+		return h.removeTree(req)
+
 	case wire.OpRename, wire.OpLink:
 		oldfd, oldbase, err := h.resolveParent(req.Path)
 		if err != nil {
