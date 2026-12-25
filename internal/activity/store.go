@@ -169,7 +169,7 @@ func (s *Store) Query(q Query) ([]Event, error) {
 				break
 			}
 		}
-		es, err := readDay(filepath.Join(s.dir, name), q)
+		es, err := readDay(filepath.Join(s.dir, name), q, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -185,7 +185,19 @@ func (s *Store) Query(q Query) ([]Event, error) {
 	return out, nil
 }
 
-func readDay(path string, q Query) ([]Event, error) {
+// maxLine is the longest line read as an event. One is a couple of paths and
+// some names, so nothing that is one comes near it.
+const maxLine = 1 << 20
+
+// readDay is the day's newest matching events, no more than limit of them.
+//
+// A day of copying is hundreds of thousands of lines, and what is held of it is
+// bounded by the limit: the newest so far are kept, and cut back to the limit
+// whenever there are twice as many. The last lines of the file would not do. It
+// is only nearly in order, since an event's time is taken before its turn to be
+// written and two replicas write one file; and of events in the same moment the
+// ones recorded first are kept, as sorting the whole day would.
+func readDay(path string, q Query, limit int) ([]Event, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -196,24 +208,57 @@ func readDay(path string, q Query) ([]Event, error) {
 	defer f.Close()
 
 	out := []Event{}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		e, err := ParseLine(line)
-		if err != nil {
-			// A torn last line after a crash is not a reason to refuse the
-			// whole day. Everything before it is still true.
-			continue
-		}
-		if q.matches(e) {
-			out = append(out, e)
+	newest := func() {
+		sortNewestFirst(out)
+		if len(out) > limit {
+			clear(out[limit:]) // or their strings stay for as long as out does
+			out = out[:limit]
 		}
 	}
-	return out, sc.Err()
+	r := bufio.NewReaderSize(f, 64<<10)
+	var buf []byte
+	for {
+		line, err := readLine(r, buf[:0])
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		if len(line) > 0 {
+			buf = line
+			// A torn last line after a crash is not a reason to refuse the
+			// whole day. Everything before it is still true.
+			if e, bad := ParseLine(line); bad == nil && q.matches(e) {
+				out = append(out, e)
+				if len(out)-limit >= limit {
+					newest()
+				}
+			}
+		}
+		if err == io.EOF {
+			newest()
+			return out, nil
+		}
+	}
+}
+
+// readLine reads the next line into buf, and io.EOF with the last. One longer
+// than maxLine is read past and answered as an empty one: something that is not
+// ours is in the file, and the lines after it still are. A bufio.Scanner ends
+// for good at such a line, which was the whole query failing.
+func readLine(r *bufio.Reader, buf []byte) ([]byte, error) {
+	long := false
+	for {
+		part, err := r.ReadSlice('\n')
+		if long = long || len(buf)+len(part) > maxLine; !long {
+			buf = append(buf, part...)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if long {
+			buf = buf[:0]
+		}
+		return buf, err
+	}
 }
 
 // --- smbd log tailer ---
