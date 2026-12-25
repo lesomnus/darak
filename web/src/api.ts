@@ -52,6 +52,9 @@ function moveUrl(path: string): string {
   return '/api/move/' + path.split('/').map(encodeURIComponent).join('/')
 }
 
+/** What a 503 means, also said on the page that stands in for the sign-in. */
+export const SESSION_UNCHECKED = '지금 로그인을 확인할 수 없습니다. 관리자에게 알려주세요.'
+
 /**
  * Turns the server's answer into something a person can act on.
  *
@@ -74,7 +77,7 @@ function explain(status: number, fallback: string): string {
     case 507:
       return '저장 공간이 부족합니다.'
     case 503:
-      return '지금 로그인을 확인할 수 없습니다. 관리자에게 알려주세요.'
+      return SESSION_UNCHECKED
     default:
       return fallback
   }

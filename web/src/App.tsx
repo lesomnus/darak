@@ -6,8 +6,10 @@ import { useTheme } from './lib/useTheme'
 import { useBranding } from './lib/useBranding'
 import { usePlaces, type Places } from './lib/usePlaces'
 import { describePath } from './lib/format'
+import { whoamiFailure } from './lib/session'
 import { Icon, type IconName } from './components/Icon'
 import { Login } from './components/Login'
+import { Unchecked } from './components/Unchecked'
 import { TopBar } from './components/TopBar'
 import { Browser } from './components/Browser'
 import { Workspace } from './components/Workspace'
@@ -17,7 +19,16 @@ import { KeysDialog } from './components/KeysDialog'
 import { SharesDialog } from './components/SharesDialog'
 import { Admin } from './components/Admin'
 
-type Session = { state: 'unknown' } | { state: 'out' } | { state: 'in'; me: Me }
+type Session =
+  | { state: 'unknown' }
+  | { state: 'out' }
+  // Asked, and not answered: see whoamiFailure. `asking` while it is asked again.
+  | { state: 'unchecked'; asking: boolean }
+  | { state: 'in'; me: Me }
+
+// How long to wait before asking again. Whatever is wrong is put right by a
+// person, so sooner would only be more requests to a server in trouble.
+const ASK_AGAIN_MS = 15_000
 
 export function App() {
   const [session, setSession] = useState<Session>({ state: 'unknown' })
@@ -55,17 +66,31 @@ export function App() {
   // server decides what works.
   const [myTeams, setMyTeams] = useState<string[]>([])
 
-  // A live session goes straight in, so a reload does not ask again.
+  // A live session goes straight in, so a reload does not ask again. While
+  // nobody can say whether there is one, this keeps asking, so that a tab left
+  // open recovers by itself.
   useEffect(() => {
+    if (session.state === 'in' || session.state === 'out') return
+    if (session.state === 'unchecked' && !session.asking) {
+      const timer = window.setTimeout(
+        () => setSession({ state: 'unchecked', asking: true }),
+        ASK_AGAIN_MS,
+      )
+      return () => window.clearTimeout(timer)
+    }
     let cancelled = false
     api
       .whoami()
       .then((me) => !cancelled && setSession({ state: 'in', me }))
-      .catch(() => !cancelled && setSession({ state: 'out' }))
+      .catch((e: unknown) => {
+        if (cancelled) return
+        const state = whoamiFailure(e)
+        setSession(state === 'out' ? { state } : { state, asking: false })
+      })
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [session])
 
   useEffect(() => {
     // The anonymous visitor owns nothing and administers nothing; asking would
@@ -133,6 +158,15 @@ export function App() {
   }
 
   if (session.state === 'unknown') return null
+  if (session.state === 'unchecked') {
+    return (
+      <Unchecked
+        brand={brand}
+        asking={session.asking}
+        onRetry={() => setSession({ state: 'unchecked', asking: true })}
+      />
+    )
+  }
   const anonymous = session.state === 'in' && session.me.anonymous === true
 
   // A deep link an unauthenticated visitor cannot open anonymously should take
