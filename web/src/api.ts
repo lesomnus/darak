@@ -83,6 +83,13 @@ function explain(status: number, fallback: string): string {
   }
 }
 
+/** Codes that mean the same whatever was asked, so that no caller has to know
+ *  them. */
+const SAID: Record<string, string | undefined> = {
+  'cross-origin':
+    '다른 사이트에서 보낸 요청이라 처리하지 않았습니다. 이 주소를 직접 연 화면에서 다시 시도하세요.',
+}
+
 /** The message a failed response carries, or the status explained. */
 function errorOf(status: number, body: string): ApiError {
   let detail = `요청이 실패했습니다 (${status})`
@@ -96,7 +103,7 @@ function errorOf(status: number, body: string): ApiError {
   }
   // With a code, the caller has words for it and the server's sentence is the
   // fallback: what a status means for a file is not what it means here.
-  return new ApiError(status, code ? detail : explain(status, detail), code)
+  return new ApiError(status, SAID[code] ?? (code ? detail : explain(status, detail)), code)
 }
 
 /**

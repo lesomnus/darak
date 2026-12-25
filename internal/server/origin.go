@@ -82,5 +82,6 @@ func refuseOrigin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, msg, http.StatusForbidden)
 		return
 	}
-	writeError(w, http.StatusForbidden, msg)
+	// With a code, because what the page says of a 403 is about somebody's folder.
+	keyError(w, http.StatusForbidden, "cross-origin", msg)
 }

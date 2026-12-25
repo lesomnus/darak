@@ -110,6 +110,10 @@ func TestAChangeAnotherOriginAskedForIsNotMade(t *testing.T) {
 				if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
 					t.Errorf("refused as %q", got)
 				}
+				// The page has words of its own for a 403, about folders.
+				if !strings.Contains(rec.Body.String(), `"code":"cross-origin"`) {
+					t.Errorf("refused with %s, want its code", rec.Body)
+				}
 			} else if rec.Code != http.StatusOK {
 				t.Errorf("a share = %d %s", rec.Code, rec.Body)
 			}
