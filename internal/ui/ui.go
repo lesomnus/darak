@@ -68,6 +68,7 @@ func Handler(fsys fs.FS) http.Handler {
 	files := http.FileServerFS(fsys)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w.Header())
 		name := trimLeadingSlash(r.URL.Path)
 		if _, err := fs.Stat(fsys, name); err == nil {
 			if strings.HasPrefix(name, "assets/") {
@@ -90,6 +91,22 @@ func Handler(fsys fs.FS) http.Handler {
 		}
 		_, _ = w.Write(index)
 	})
+}
+
+// setSecurityHeaders says what a browser may do with the interface's own
+// responses: take each for the type it is given as, tell no other site which
+// folder a link was followed from, and never show one in a frame.
+//
+// The policy has no script-src or default-src on purpose. Monaco's workers,
+// Shiki's WebAssembly and the preview's srcdoc and blob: frames all depend on
+// what one would restrict, and a srcdoc or blob: document inherits it. Fitting a
+// policy to those is work of its own.
+func setSecurityHeaders(h http.Header) {
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "same-origin")
+	h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+	// The same, for a browser that does not read frame-ancestors.
+	h.Set("X-Frame-Options", "DENY")
 }
 
 func trimLeadingSlash(p string) string {

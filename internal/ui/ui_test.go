@@ -92,3 +92,24 @@ func TestCachingRules(t *testing.T) {
 		}
 	}
 }
+
+// Every way out of the handler carries them: the document, a built asset, a deep
+// link that falls back to the document, and the file server's own redirect.
+func TestSecurityHeaders(t *testing.T) {
+	h := Handler(build)
+
+	for _, path := range []string{"/", "/assets/index-abc123.js", "/favicon.svg", "/teams/design", "/index.html"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		for name, want := range map[string]string{
+			"X-Content-Type-Options":  "nosniff",
+			"Referrer-Policy":         "same-origin",
+			"Content-Security-Policy": "frame-ancestors 'none'",
+			"X-Frame-Options":         "DENY",
+		} {
+			if got := rec.Header().Get(name); got != want {
+				t.Errorf("GET %s: %s = %q, want %q", path, name, got, want)
+			}
+		}
+	}
+}
