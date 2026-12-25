@@ -1,0 +1,208 @@
+package server
+
+import (
+	"container/list"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Limiting how fast passwords can be tried: an account's on signing in, and a
+// share link's on its form.
+//
+// No account is ever locked. A lock would let anybody who knows a colleague's
+// name keep them out, and here names are first.last. What there is instead is a
+// wait, of a minute at most, for one account from one address, so the only person
+// a wrong password holds up is whoever is sending from where it came from. It
+// leaves an attacker one guess a minute from each address they have, which is
+// what makes guessing a password hopeless rather than merely slow.
+
+const (
+	// DefaultFreeFailures is how many times in a row a password may be wrong at
+	// no cost. Somebody trying the few passwords they use gets through them all.
+	DefaultFreeFailures = 5
+	// DefaultMaxWait is as long as the wait gets.
+	DefaultMaxWait = time.Minute
+
+	// attemptsIdle is how long a key is remembered after its last failure.
+	attemptsIdle = 15 * time.Minute
+	// attemptsMost is how many keys are remembered. A name is whatever the caller
+	// says it is, so without a bound anybody could make this grow.
+	attemptsMost = 8192
+
+	// checksMost is how many sign-ins may be having their password checked at
+	// once. Each is an ntlm_auth process, and anybody can ask for one without
+	// signing in, so without a ceiling a flood of them is a flood of processes on
+	// the machine that serves the files. A check is short and people sign in twice
+	// a day, so eight is more than they need and few enough not to be felt.
+	checksMost = 8
+)
+
+// attempts counts failures in a row, by key, and says how long the next attempt
+// has to wait. It is in memory: each replica counts for itself, and a restart
+// forgets. A nil one never makes anybody wait.
+type attempts struct {
+	free int           // failures that cost nothing
+	most time.Duration // the longest wait
+	now  func() time.Time
+
+	mu sync.Mutex
+	m  map[string]*list.Element
+	// order is the same keys, longest since a failure first, which is the order
+	// they are forgotten in.
+	order *list.List
+}
+
+type attempt struct {
+	key    string
+	failed int
+	last   time.Time // the last failure
+	until  time.Time // when the next attempt is looked at
+}
+
+// newAttempts is nil, which is no limit, where either number is not positive.
+func newAttempts(free int, most time.Duration) *attempts {
+	if free <= 0 || most <= 0 {
+		return nil
+	}
+	return &attempts{free: free, most: most, now: time.Now, m: map[string]*list.Element{}, order: list.New()}
+}
+
+// wait is how long until an attempt for key is looked at, or 0 for one that may
+// be now. Asking changes nothing: an attempt made too early does not make the
+// wait longer, or somebody's phone retrying an old password would never let them
+// in.
+func (a *attempts) wait(key string) time.Duration {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e, ok := a.m[key]
+	if !ok {
+		return 0
+	}
+	return max(0, e.Value.(*attempt).until.Sub(a.now()))
+}
+
+// failed counts one failure of key.
+func (a *attempts) failed(key string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	for e := a.order.Front(); e != nil && e.Value.(*attempt).idle(now); e = a.order.Front() {
+		a.remove(e)
+	}
+	e, ok := a.m[key]
+	if ok && e.Value.(*attempt).idle(now) {
+		// Not reached above for one before it that is still waiting.
+		a.remove(e)
+		ok = false
+	}
+	if ok {
+		a.order.MoveToBack(e)
+	} else {
+		for a.order.Len() >= attemptsMost {
+			a.remove(a.order.Front())
+		}
+		e = a.order.PushBack(&attempt{key: key})
+		a.m[key] = e
+	}
+	v := e.Value.(*attempt)
+	v.failed++
+	v.last = now
+	v.until = now.Add(a.after(v.failed))
+}
+
+// passed forgets key: whoever it is knows the password.
+func (a *attempts) passed(key string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if e, ok := a.m[key]; ok {
+		a.remove(e)
+	}
+}
+
+// after is the wait that follows so many failures in a row.
+func (a *attempts) after(failed int) time.Duration {
+	if failed <= a.free {
+		return 0
+	}
+	d := time.Second
+	for n := a.free + 1; n < failed && d < a.most; n++ {
+		d *= 2
+	}
+	return min(d, a.most)
+}
+
+func (a *attempts) remove(e *list.Element) {
+	a.order.Remove(e)
+	delete(a.m, e.Value.(*attempt).key)
+}
+
+// idle reports whether the attempt can be forgotten. One that is still waiting
+// cannot, which matters where the longest wait is set to more than attemptsIdle.
+func (v *attempt) idle(now time.Time) bool {
+	return now.Sub(v.last) >= attemptsIdle && !now.Before(v.until)
+}
+
+// attemptKey is what one count is kept for: a thing with a password, from one
+// address. The thing is an account name or a link's token, and neither has a NUL
+// in it.
+func attemptKey(what, addr string) string { return what + "\x00" + addr }
+
+// retryAfter puts a wait on an answer, and returns it in whole seconds. Rounded
+// up, or whoever does as it says comes back a moment too early.
+func retryAfter(w http.ResponseWriter, wait time.Duration) int {
+	n := int((wait + time.Second - 1) / time.Second)
+	w.Header().Set("Retry-After", strconv.Itoa(n))
+	return n
+}
+
+// signInMustWait answers a sign-in that came too early. It does not say whether
+// the password was right, because nobody has looked. The code makes the page show
+// this sentence, which has the number in it.
+func signInMustWait(w http.ResponseWriter, wait time.Duration) {
+	n := retryAfter(w, wait)
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{
+		"error": fmt.Sprintf("로그인에 여러 번 실패했습니다. %d초 뒤에 다시 시도해 주세요.", n),
+		"code":  "wait",
+	})
+}
+
+// clientAddr is the address a request came from, as far as this server can know.
+//
+// That is the other end of the connection, unless ForwardedFor says the other end
+// is always the proxy. Then it is the last entry of X-Forwarded-For, the one the
+// proxy appended. The ones before it came with the request, and going by them
+// would let anybody be a new address with every guess.
+func (s *Server) clientAddr(r *http.Request) string {
+	if s.cfg.ForwardedFor {
+		// Lines of one header are one list, in order.
+		all := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
+		last := strings.TrimSpace(all[strings.LastIndexByte(all, ',')+1:])
+		if a, err := netip.ParseAddr(last); err == nil {
+			return a.Unmap().String()
+		}
+		// Some proxies put the port there too.
+		if a, err := netip.ParseAddrPort(last); err == nil {
+			return a.Addr().Unmap().String()
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}

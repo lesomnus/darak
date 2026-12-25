@@ -140,6 +140,18 @@ type Config struct {
 	// the file is there and cannot be read, no session is accepted.
 	SessionEpochPath string
 
+	// FreeFailures is how many times in a row a password may be wrong, on signing
+	// in and on a share link's form, before the next attempt has to wait, and
+	// MaxWait is as long as the wait gets (attempts). Either at zero is no limit;
+	// the command's defaults are DefaultFreeFailures and DefaultMaxWait.
+	FreeFailures int
+	MaxWait      time.Duration
+	// ForwardedFor takes a client's address from the last entry of
+	// X-Forwarded-For rather than from the connection. Only for a server that
+	// nothing but its reverse proxy can reach: anybody else could write there
+	// whatever address they like, and never have to wait.
+	ForwardedFor bool
+
 	// AnonymousUser is the OS account file requests without a session are served
 	// as. Empty (the default) disables anonymous access entirely: no session,
 	// no answer, exactly as before. When set, an unauthenticated file request is
@@ -164,6 +176,13 @@ type Server struct {
 	gates    *gates
 	asks     *asks
 	origins  *http.CrossOriginProtection
+
+	// Failures in a row: of an account's password on signing in, and of a share
+	// link's on its form.
+	signins *attempts
+	unlocks *attempts
+	// checks holds one entry for each sign-in whose password is being checked.
+	checks chan struct{}
 }
 
 func New(cfg Config) (*Server, error) {
@@ -207,6 +226,9 @@ func New(cfg Config) (*Server, error) {
 		gates:    newGates(cfg.Gate),
 		asks:     newAsks(),
 		origins:  origins,
+		signins:  newAttempts(cfg.FreeFailures, cfg.MaxWait),
+		unlocks:  newAttempts(cfg.FreeFailures, cfg.MaxWait),
+		checks:   make(chan struct{}, checksMost),
 	}, nil
 }
 
@@ -463,6 +485,11 @@ func (s *Server) isAnon(r *http.Request) bool {
 	return s.cfg.AnonymousUser != "" && userOf(r) == s.cfg.AnonymousUser
 }
 
+// handleLogin starts a session for an account and its password.
+//
+// The order matters. What costs nothing to refuse is refused first, and a process
+// is started for a password only when nothing else stands in the way of the
+// answer.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		User     string `json:"user"`
@@ -473,10 +500,44 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	addr := s.clientAddr(r)
+	if !auth.ValidName(body.User) {
+		// No account can have this name, so there is nobody to ask. Counted for
+		// the address alone, since names made up to be impossible have no end, and
+		// apart from the real names tried from there.
+		key := attemptKey("", addr)
+		if wait := s.signins.wait(key); wait > 0 {
+			signInMustWait(w, wait)
+			return
+		}
+		s.signins.failed(key)
+		writeError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+	key := attemptKey(body.User, addr)
+	if wait := s.signins.wait(key); wait > 0 {
+		signInMustWait(w, wait)
+		return
+	}
+
 	// Before the password is asked about: that starts a process, for a sign-in
 	// that could not be honoured whatever it said.
 	if err := s.sessions.Checkable(); err != nil {
 		sessionUnknown(w)
+		return
+	}
+
+	select {
+	case s.checks <- struct{}{}:
+		defer func() { <-s.checks }()
+	case <-r.Context().Done():
+		// Whoever it was has gone, and their password was not found wrong.
+		return
+	}
+	// Again, now that it is this one's turn. Guesses sent all at once were all let
+	// past the first look, before any of them had failed.
+	if wait := s.signins.wait(key); wait > 0 {
+		signInMustWait(w, wait)
 		return
 	}
 
@@ -489,9 +550,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
+		s.signins.failed(key)
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
+	s.signins.passed(key)
 
 	token, err := s.sessions.Create(body.User)
 	if err != nil {

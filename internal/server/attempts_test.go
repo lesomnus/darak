@@ -1,0 +1,453 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lesomnus/darak/internal/share"
+	"github.com/lesomnus/darak/internal/vfs"
+)
+
+// attemptsClock is a clock a test turns by hand.
+type attemptsClock struct {
+	mu sync.Mutex
+	at time.Time
+}
+
+func newAttemptsClock() *attemptsClock { return &attemptsClock{at: time.Unix(1_800_000_000, 0)} }
+
+func (c *attemptsClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.at
+}
+
+func (c *attemptsClock) pass(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.at = c.at.Add(d)
+}
+
+func attemptsLimiter() (*attempts, *attemptsClock) {
+	c := newAttemptsClock()
+	a := newAttempts(DefaultFreeFailures, DefaultMaxWait)
+	a.now = c.now
+	return a, c
+}
+
+// attemptsPassword is a credential store with one password for everybody, which
+// counts how often it is asked.
+type attemptsPassword struct{ asked atomic.Int32 }
+
+func (a *attemptsPassword) Authenticate(_ context.Context, _, password string) (bool, error) {
+	a.asked.Add(1)
+	return password == "right", nil
+}
+
+// attemptsServer limits as the command does by default, on a clock of the test's.
+func attemptsServer(t *testing.T, opts ...func(*Config)) (*harness, *attemptsClock, *attemptsPassword) {
+	t.Helper()
+	store := &attemptsPassword{}
+	h := newHarness(t, fakeAuth{ok: true})
+	cfg := Config{
+		FS: &vfs.FS{Pool: h.doer}, Auth: store, Shares: share.NewStore(),
+		FreeFailures: DefaultFreeFailures, MaxWait: DefaultMaxWait,
+	}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newAttemptsClock()
+	for _, a := range []*attempts{s.signins, s.unlocks} {
+		if a != nil {
+			a.now = c.now
+		}
+	}
+	h.srv = s.Handler()
+	return h, c, store
+}
+
+// attemptsFrom is a request from an address, with X-Forwarded-For lines on it.
+func attemptsFrom(h *harness, target, kind, body, remote string, forwarded ...string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("POST", target, strings.NewReader(body))
+	req.Header.Set("Content-Type", kind)
+	req.RemoteAddr = remote
+	for _, f := range forwarded {
+		req.Header.Add("X-Forwarded-For", f)
+	}
+	rec := httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, req)
+	return rec
+}
+
+const attemptsHere = "192.0.2.1:1000"
+
+func attemptsSignIn(h *harness, user, password, remote string, forwarded ...string) *httptest.ResponseRecorder {
+	return attemptsFrom(h, "/api/login", "application/json",
+		fmt.Sprintf(`{"user":%q,"password":%q}`, user, password), remote, forwarded...)
+}
+
+func attemptsWants(t *testing.T, rec *httptest.ResponseRecorder, want int, when string) {
+	t.Helper()
+	if rec.Code != want {
+		t.Errorf("%s = %d %s, want %d", when, rec.Code, rec.Body, want)
+	}
+}
+
+// attemptsShut fails to sign user in until that has to wait.
+func attemptsShut(t *testing.T, h *harness, user, remote string, forwarded ...string) {
+	t.Helper()
+	for i := range DefaultFreeFailures + 1 {
+		attemptsWants(t, attemptsSignIn(h, user, "wrong", remote, forwarded...), http.StatusUnauthorized, fmt.Sprintf("failure %d", i+1))
+	}
+}
+
+// Five failures cost nothing: that is somebody trying the passwords they have.
+// From the sixth on each doubles the wait before the next, up to a minute.
+func TestTheWaitAfterFailuresDoublesUpToAMinute(t *testing.T) {
+	a, c := attemptsLimiter()
+	for i := range 5 {
+		a.failed("k")
+		if d := a.wait("k"); d != 0 {
+			t.Fatalf("after %d failures the wait is %v, want none", i+1, d)
+		}
+	}
+	for i, want := range []time.Duration{1, 2, 4, 8, 16, 32, 60, 60, 60} {
+		want *= time.Second
+		a.failed("k")
+		if d := a.wait("k"); d != want {
+			t.Fatalf("after %d failures the wait is %v, want %v", i+6, d, want)
+		}
+		c.pass(want - time.Nanosecond)
+		if d := a.wait("k"); d != time.Nanosecond {
+			t.Fatalf("just before the end the wait is %v", d)
+		}
+		c.pass(time.Nanosecond)
+		if d := a.wait("k"); d != 0 {
+			t.Fatalf("at the end the wait is %v", d)
+		}
+	}
+}
+
+// A key left alone for a quarter of an hour starts over, and until then it does
+// not: waiting out the last wait is not being forgiven.
+func TestAKeyLeftAloneIsForgotten(t *testing.T) {
+	a, c := attemptsLimiter()
+	for range 6 {
+		a.failed("k")
+	}
+	c.pass(attemptsIdle - time.Nanosecond)
+	a.failed("k")
+	if d := a.wait("k"); d != 2*time.Second {
+		t.Errorf("just inside the time, the wait is %v, want 2s", d)
+	}
+	c.pass(attemptsIdle)
+	if d := a.wait("k"); d != 0 {
+		t.Errorf("the wait is %v, want none", d)
+	}
+	a.failed("k")
+	if d := a.wait("k"); d != 0 {
+		t.Errorf("after one failure since, the wait is %v, want none", d)
+	}
+	// And it is not held on to for somebody to ask about.
+	c.pass(attemptsIdle)
+	a.failed("another")
+	if n := len(a.m); n != 1 {
+		t.Errorf("%d keys are kept, want the one", n)
+	}
+}
+
+// A wait longer than the time a key is kept for is still waited out.
+func TestAKeyIsNotForgottenWhileItWaits(t *testing.T) {
+	c := newAttemptsClock()
+	a := newAttempts(1, 24*time.Hour)
+	a.now = c.now
+	for range 13 {
+		a.failed("k") // 1 s, doubled eleven times
+	}
+	c.pass(attemptsIdle)
+	a.failed("another")
+	if d, want := a.wait("k"), 2048*time.Second-attemptsIdle; d != want {
+		t.Errorf("the wait is %v, want %v", d, want)
+	}
+}
+
+// Making up names does not make the server remember without end. What goes is
+// what has been idle longest.
+func TestOnlySoManyKeysAreKept(t *testing.T) {
+	a, _ := attemptsLimiter()
+	for range 6 {
+		a.failed("first")
+		a.failed("second")
+	}
+	for i := range attemptsMost - 2 {
+		a.failed(strconv.Itoa(i))
+	}
+	a.failed("first") // no longer the longest idle
+	a.failed("one more")
+	if n := len(a.m); n != attemptsMost {
+		t.Errorf("%d keys are kept, want %d", n, attemptsMost)
+	}
+	if a.wait("second") != 0 || a.wait("first") == 0 {
+		t.Error("the one let go of is not the one idle longest")
+	}
+}
+
+// The sixth failure is answered as the ones before it. The attempt after it is
+// not looked at, right password or not, and saying so is all that tells it from
+// a server that is down.
+func TestTooManyFailedSignInsHaveToWait(t *testing.T) {
+	h, c, store := attemptsServer(t)
+	attemptsShut(t, h, "alice", attemptsHere)
+	attemptsWants(t, attemptsSignIn(h, "alice", "wrong", attemptsHere), http.StatusTooManyRequests, "the seventh")
+	c.pass(time.Second)
+	attemptsWants(t, attemptsSignIn(h, "alice", "wrong", attemptsHere), http.StatusUnauthorized, "after a second")
+
+	asked := store.asked.Load()
+	c.pass(200 * time.Millisecond)
+	for _, password := range []string{"wrong", "right"} {
+		rec := attemptsSignIn(h, "alice", password, attemptsHere)
+		attemptsWants(t, rec, http.StatusTooManyRequests, password+", during the wait")
+		// 1.8 seconds are left. Rounded down, the next attempt would be early.
+		if got := rec.Header().Get("Retry-After"); got != "2" {
+			t.Errorf("Retry-After = %q, want 2", got)
+		}
+		if signinSession(rec) != nil {
+			t.Error("a session was issued")
+		}
+		// The page shows the sentence because there is a code.
+		var v struct{ Error, Code string }
+		if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil || v.Code != "wait" || !strings.Contains(v.Error, "2초") {
+			t.Errorf("answer = %s, %v", rec.Body, err)
+		}
+	}
+	if n := store.asked.Load(); n != asked {
+		t.Errorf("the password was checked %d times during the wait", n-asked)
+	}
+
+	// Two seconds from the failure, however often it was tried meanwhile.
+	c.pass(1800 * time.Millisecond)
+	attemptsWants(t, attemptsSignIn(h, "alice", "right", attemptsHere), http.StatusOK, "after the wait")
+	// And from there it is as if nothing had failed.
+	attemptsShut(t, h, "alice", attemptsHere)
+}
+
+// A wait is one account's from one address. Nobody can make it anybody else's,
+// which is why no account is ever locked.
+func TestAWaitIsForOneAccountFromOneAddress(t *testing.T) {
+	h, _, _ := attemptsServer(t)
+	attemptsShut(t, h, "alice", attemptsHere)
+	attemptsWants(t, attemptsSignIn(h, "alice", "right", "192.0.2.1:2000"), http.StatusTooManyRequests, "the same address, another connection")
+	attemptsWants(t, attemptsSignIn(h, "bob", "right", attemptsHere), http.StatusOK, "another account")
+	attemptsWants(t, attemptsSignIn(h, "alice", "right", "192.0.2.2:1000"), http.StatusOK, "another address")
+}
+
+// A name no account could have is refused without asking anybody, and made-up
+// names share one count, so making up another is no way around it. It is not the
+// count of the people who sign in from there.
+func TestImpossibleNamesAreCountedTogether(t *testing.T) {
+	h, _, store := attemptsServer(t)
+	for i := range DefaultFreeFailures + 1 {
+		attemptsWants(t, attemptsSignIn(h, fmt.Sprintf("Not A Name %d", i), "right", attemptsHere), http.StatusUnauthorized, "an impossible name")
+	}
+	attemptsWants(t, attemptsSignIn(h, "Nor This", "right", attemptsHere), http.StatusTooManyRequests, "one more")
+	attemptsWants(t, attemptsSignIn(h, "Nor This", "right", "192.0.2.2:1000"), http.StatusUnauthorized, "from another address")
+	if n := store.asked.Load(); n != 0 {
+		t.Errorf("the credential store was asked %d times", n)
+	}
+	attemptsWants(t, attemptsSignIn(h, "alice", "right", attemptsHere), http.StatusOK, "somebody from the same address")
+}
+
+// Behind a proxy every connection is the proxy's. What it was told of the client
+// is the last entry of the header; the rest is what the client sent.
+func TestBehindAProxyTheAddressIsTheOneItAppended(t *testing.T) {
+	const proxy = "10.0.0.1:1000"
+	h, _, _ := attemptsServer(t, func(c *Config) { c.ForwardedFor = true })
+	attemptsShut(t, h, "alice", proxy, "198.51.100.7, 203.0.113.5")
+	for name, tc := range map[string]struct {
+		forwarded []string
+		want      int
+	}{
+		"the same client":                      {[]string{"203.0.113.5"}, 429},
+		"the same, claiming to be another":     {[]string{"198.51.100.8, 203.0.113.5"}, 429},
+		"the same, on a line of the proxy's":   {[]string{"198.51.100.8", "203.0.113.5"}, 429},
+		"the same, with a port":                {[]string{"203.0.113.5:4711"}, 429},
+		"the same, written as IPv6":            {[]string{"::ffff:203.0.113.5"}, 429},
+		"another client":                       {[]string{"203.0.113.6"}, 200},
+		"another, claiming to be the first":    {[]string{"203.0.113.5, 203.0.113.6"}, 200},
+		"no header, so the proxy's own":        {nil, 200},
+		"nothing readable, so the proxy's own": {[]string{"203.0.113.5, unknown"}, 200},
+	} {
+		attemptsWants(t, attemptsSignIn(h, "alice", "right", proxy, tc.forwarded...), tc.want, name)
+	}
+	// The two that fall back are counted together, under the connection.
+	attemptsShut(t, h, "bob", proxy, "unknown")
+	attemptsWants(t, attemptsSignIn(h, "bob", "right", proxy), http.StatusTooManyRequests, "the proxy's own address")
+}
+
+// With no proxy to append to it, the header is only what somebody typed.
+func TestAForgedAddressIsNotBelieved(t *testing.T) {
+	h, _, _ := attemptsServer(t)
+	for i := range DefaultFreeFailures + 1 {
+		attemptsWants(t, attemptsSignIn(h, "alice", "wrong", attemptsHere, fmt.Sprintf("203.0.113.%d", i)), http.StatusUnauthorized, "a failure")
+	}
+	attemptsWants(t, attemptsSignIn(h, "alice", "right", attemptsHere, "203.0.113.99"), http.StatusTooManyRequests, "from yet another claimed address")
+	attemptsWants(t, attemptsSignIn(h, "alice", "right", "192.0.2.2:1000", "192.0.2.1"), http.StatusOK, "somebody else claiming to be there")
+}
+
+// Either flag at zero is the limiter off.
+func TestTheLimitCanBeTurnedOff(t *testing.T) {
+	for name, off := range map[string]func(*Config){
+		"no count": func(c *Config) { c.FreeFailures = 0 },
+		"no wait":  func(c *Config) { c.MaxWait = 0 },
+	} {
+		h, _, _ := attemptsServer(t, off)
+		for range 20 {
+			attemptsWants(t, attemptsSignIn(h, "alice", "wrong", attemptsHere), http.StatusUnauthorized, name)
+		}
+	}
+}
+
+// attemptsHeld is a credential store whose every answer waits to be let go.
+type attemptsHeld struct {
+	started chan struct{}
+	release chan struct{}
+	asked   atomic.Int32
+}
+
+func (a *attemptsHeld) Authenticate(context.Context, string, string) (bool, error) {
+	a.asked.Add(1)
+	a.started <- struct{}{}
+	<-a.release
+	return false, nil
+}
+
+// Each check of a password is a process, and anybody can ask for one. Beyond a
+// few at once they wait their turn, and one that stops waiting has not got a
+// password wrong.
+func TestOnlySoManyPasswordsAreCheckedAtOnce(t *testing.T) {
+	held := &attemptsHeld{started: make(chan struct{}, 100), release: make(chan struct{})}
+	h, _, _ := attemptsServer(t, func(c *Config) { c.Auth = held })
+	var wg sync.WaitGroup
+	for i := range checksMost {
+		wg.Go(func() { attemptsSignIn(h, fmt.Sprintf("user%d", i), "x", attemptsHere) })
+	}
+	for range checksMost {
+		<-held.started
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 2 * DefaultFreeFailures {
+		req := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"user":"alice","password":"x"}`)).WithContext(ctx)
+		h.srv.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	if n := held.asked.Load(); n != checksMost {
+		t.Errorf("%d passwords were checked, want the %d there is room for", n, checksMost)
+	}
+
+	ninth := make(chan int, 1)
+	go func() { ninth <- attemptsSignIn(h, "alice", "x", attemptsHere).Code }()
+	select {
+	case <-held.started:
+		t.Error("the ninth did not wait")
+	case <-time.After(50 * time.Millisecond):
+	}
+	held.release <- struct{}{}
+	select {
+	case <-held.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the ninth was not let through when one finished")
+	}
+	close(held.release)
+	// Not 429: the ones that gave up were not failures.
+	if code := <-ninth; code != http.StatusUnauthorized {
+		t.Errorf("the ninth = %d, want 401", code)
+	}
+	wg.Wait()
+}
+
+// Sent all at once, guesses reach the limiter before any of them has failed. The
+// ones still waiting for their turn are looked at again when it comes, or a
+// thousand connections would be a thousand guesses.
+func TestGuessesSentAtOnceDoNotAllCount(t *testing.T) {
+	held := &attemptsHeld{started: make(chan struct{}, 100), release: make(chan struct{})}
+	h, _, _ := attemptsServer(t, func(c *Config) { c.Auth = held })
+	var wg sync.WaitGroup
+	for range 60 {
+		wg.Go(func() { attemptsSignIn(h, "alice", "x", attemptsHere) })
+	}
+	for range checksMost {
+		<-held.started
+	}
+	time.Sleep(50 * time.Millisecond) // for the rest to be waiting; late ones are refused sooner
+	close(held.release)
+	wg.Wait()
+	if n, most := int(held.asked.Load()), DefaultFreeFailures+checksMost; n > most {
+		t.Errorf("%d of 60 guesses were checked, want at most %d", n, most)
+	}
+}
+
+// Whoever has a link can try passwords on it, and is held to the same. It is
+// counted for the link and the address, and only for those who do not have the
+// password already.
+func TestTooManyWrongSharePasswordsHaveToWait(t *testing.T) {
+	h, c, _ := attemptsServer(t)
+	alice := func() *http.Cookie {
+		return signinSession(attemptsSignIn(h, "alice", "right", attemptsHere))
+	}()
+	hardenUpload(t, h, alice, "x")
+	link := createShare(t, h, alice, "homes/alice/f.txt", "right")
+	other := createShare(t, h, alice, "homes/alice/f.txt", "right")
+	try := func(token, password, remote string) *httptest.ResponseRecorder {
+		return attemptsFrom(h, "/s/"+token, "application/x-www-form-urlencoded", "password="+password, remote)
+	}
+	opened := try(link.Token, "right", attemptsHere)
+	attemptsWants(t, opened, http.StatusSeeOther, "the right one")
+
+	for i := range 6 {
+		// Drawing the form is not an attempt.
+		attemptsWants(t, h.do("GET", "/s/"+link.Token, nil, nil), http.StatusOK, "the form")
+		attemptsWants(t, try(link.Token, "wrong", attemptsHere), http.StatusUnauthorized, fmt.Sprintf("failure %d", i+1))
+	}
+	for _, password := range []string{"wrong", "right"} {
+		rec := try(link.Token, password, attemptsHere)
+		attemptsWants(t, rec, http.StatusTooManyRequests, password+", during the wait")
+		if got := rec.Header().Get("Retry-After"); got != "1" {
+			t.Errorf("Retry-After = %q, want 1", got)
+		}
+		// Plain, as its other errors are.
+		if kind := rec.Header().Get("Content-Type"); !strings.HasPrefix(kind, "text/plain") {
+			t.Errorf("Content-Type = %q", kind)
+		}
+	}
+	attemptsWants(t, try(other.Token, "right", attemptsHere), http.StatusSeeOther, "another link")
+	attemptsWants(t, try(link.Token, "right", "192.0.2.2:1000"), http.StatusSeeOther, "another address")
+	// A browser that has given the password goes on as before.
+	attemptsWants(t, h.do("GET", "/s/"+link.Token, nil, opened.Result().Cookies()[0]), http.StatusOK, "one let in earlier")
+
+	c.pass(time.Second)
+	attemptsWants(t, try(link.Token, "right", attemptsHere), http.StatusSeeOther, "the right one after the wait")
+	attemptsWants(t, try(link.Token, "wrong", attemptsHere), http.StatusUnauthorized, "and a wrong one after that")
+
+	// A link that is gone is gone, whoever was waiting for it.
+	for range 6 {
+		try(link.Token, "wrong", attemptsHere)
+	}
+	if rec := h.do("DELETE", "/api/shares/"+link.Token, nil, alice); rec.Code != http.StatusNoContent {
+		t.Fatalf("revoke = %d %s", rec.Code, rec.Body)
+	}
+	attemptsWants(t, try(link.Token, "right", attemptsHere), http.StatusNotFound, "a revoked link")
+}

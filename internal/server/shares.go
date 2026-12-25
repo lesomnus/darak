@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"html/template"
 	"io"
 	"net/http"
@@ -220,6 +221,24 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 		password = r.PostFormValue("password")
 	}
 
+	// A browser that has given the password already is not guessing at it, and
+	// learns nothing from another: any answer here is the same to it.
+	key := attemptKey(token, s.clientAddr(r))
+	guess := r.Method == http.MethodPost && !hasUnlock(r, token)
+	if guess {
+		if _, err := s.cfg.Shares.Get(token); err != nil {
+			// Before the wait, so that a link that is gone looks the same to
+			// somebody who was waiting for it as to everybody else.
+			http.NotFound(w, r)
+			return
+		}
+		if wait := s.unlocks.wait(key); wait > 0 {
+			n := retryAfter(w, wait)
+			http.Error(w, fmt.Sprintf("too many wrong passwords; try again in %d s", n), http.StatusTooManyRequests)
+			return
+		}
+	}
+
 	l, err := s.cfg.Shares.Resolve(token, password)
 	switch {
 	case errors.Is(err, share.ErrNotFound):
@@ -236,6 +255,9 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		if guess {
+			s.unlocks.failed(key)
+		}
 		s.renderUnlock(w, r, token, r.Method == http.MethodPost)
 		return
 	case err != nil:
@@ -244,6 +266,9 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if l.Protected() && r.Method == http.MethodPost {
+		if guess {
+			s.unlocks.passed(key)
+		}
 		// The password was right: remember it for this browser so a download
 		// manager or a Range request does not have to re-post the form.
 		http.SetCookie(w, &http.Cookie{

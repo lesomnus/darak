@@ -70,6 +70,9 @@ func realMain() error {
 		credsTTL      = flag.Duration("creds-ttl", helperpool.DefaultCredsTTL, "how long a credential lookup is reused; also the delay before a group change takes effect")
 		maxUpload     = flag.Int64("max-upload", 64<<30, "largest accepted request body in bytes")
 		sharesFile    = flag.String("shares", "/var/lib/darak/shares.json", "where share links are kept; must NOT be on the data volume")
+		freeFailures  = flag.Int("password-free-failures", server.DefaultFreeFailures, "how many times in a row a password may be wrong, on signing in and on a share link's form, before the next attempt has to wait: 1s, doubling with each further failure up to -password-max-wait. Counted per account (or link) and client address, in memory, by each replica for itself. 0 turns the limit off")
+		maxWait       = flag.Duration("password-max-wait", server.DefaultMaxWait, "the longest an attempt at a password has to wait after failures; 0 turns the limit off")
+		forwardedFor  = flag.Bool("forwarded-for", false, "take a client's address from the last entry of X-Forwarded-For, the one the reverse proxy appends, instead of from the connection. Only for a server that nothing but its reverse proxy can reach: anybody else could put any address there and never have to wait")
 		cookieKeyFile = flag.String("cookie-key-file", "", "file holding the session-cookie signing key (HMAC); empty uses a random per-process key — single replica only")
 		epochsFile    = flag.String("session-epochs", "/var/lib/darak/session-epochs.json", "shared file of which sessions were closed: per-user not-before times, and the sessions that were signed out of; must NOT be on the data volume. Empty keeps them in memory: for a single replica only, and forgotten on restart. While the file cannot be read every session is refused; repair it or delete it (deleting forgets which sessions were closed; they still end at their own expiry)")
 		uiDir         = flag.String("ui-dir", "", "the built interface, served by `darak ui` started as -ui-user; empty serves none unless -ui-upstream")
@@ -429,6 +432,9 @@ func realMain() error {
 		CookieKey:        cookieKey,
 		SessionEpochPath: *epochsFile,
 		MaxUpload:        *maxUpload,
+		FreeFailures:     *freeFailures,
+		MaxWait:          *maxWait,
+		ForwardedFor:     *forwardedFor,
 		AnonymousUser:    *anonymousUser,
 		Evict:            pool.Evict,
 	})

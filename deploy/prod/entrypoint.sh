@@ -115,6 +115,7 @@ fi
 # their being set says nothing about what was meant. Saying 1 here does.
 if [[ ${DARAK_BEHIND_PROXY:-} == "1" ]]; then
 	log "DARAK_BEHIND_PROXY=1: serving plain HTTP; DARAK_TLS_CERT and DARAK_TLS_KEY are not looked at"
+	args+=(-forwarded-for) # the client's address is what that proxy says it is
 	scheme=http
 elif [[ -n ${DARAK_TLS_CERT:-} ]]; then
 	[[ -n ${DARAK_TLS_KEY:-} ]] || die "DARAK_TLS_CERT is set but DARAK_TLS_KEY is not"
