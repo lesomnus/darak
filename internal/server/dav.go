@@ -169,6 +169,9 @@ func (s *Server) davPut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
+	if s.tooLong(w, r) {
+		return
+	}
 	st, err := s.cfg.FS.Stat(r.Context(), user, p)
 	if err == nil && isDir(st) {
 		writeError(w, http.StatusMethodNotAllowed, "that is a folder")

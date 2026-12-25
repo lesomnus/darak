@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -246,6 +247,53 @@ func TestFailedWriteLeavesTheTargetAlone(t *testing.T) {
 	// The old version was never linked away, so nothing should be in the trash.
 	if names := trashOf(t, root, "homes/alice"); len(names) != 0 {
 		t.Errorf("trash = %v, want empty: nothing was replaced", names)
+	}
+	assertNoTempFiles(t, root, "homes/alice")
+}
+
+// doerFunc is a Doer that steps in front of another: a disk that is full, or a
+// reply that never comes, is not something a real helper can be asked for.
+type doerFunc func(ctx context.Context, user string, req *wire.Request) (*wire.Response, *os.File, error)
+
+func (f doerFunc) Do(ctx context.Context, user string, req *wire.Request) (*wire.Response, *os.File, error) {
+	return f(ctx, user, req)
+}
+
+// A disk that fills up while the content is being copied is the kernel's verdict
+// as much as one that refuses the create, and has to reach the caller as one.
+// It comes from the descriptor and not from the helper, so nothing had put it in
+// the form the rest of them have.
+func TestDiskFullDuringTheCopyIsAnErrno(t *testing.T) {
+	fs, root := newFS(t)
+	under := fs.Pool
+	var created, unlinked []string
+	fs.Pool = doerFunc(func(ctx context.Context, user string, req *wire.Request) (*wire.Response, *os.File, error) {
+		resp, file, err := under.Do(ctx, user, req)
+		switch {
+		case req.Op == wire.OpOpen && req.Flags&unix.O_CREAT != 0 && file != nil:
+			created = append(created, req.Path)
+			file.Close()
+			// Opens like any file, and every write to it is ENOSPC.
+			if file, err = os.OpenFile("/dev/full", os.O_WRONLY, 0); err != nil {
+				t.Fatal(err)
+			}
+		case req.Op == wire.OpUnlink:
+			unlinked = append(unlinked, req.Path)
+		}
+		return resp, file, err
+	})
+
+	const p = "homes/alice/x.txt"
+	err := fs.Write(context.Background(), "alice", p, strings.NewReader("content"), 0o600)
+	var e *Errno
+	if !errors.As(err, &e) {
+		t.Fatalf("err = %#v, want an *Errno", err)
+	}
+	if e.Err != unix.ENOSPC || e.Op != "write" || e.Path != p {
+		t.Errorf("err = %+v, want ENOSPC from writing %s", e, p)
+	}
+	if len(created) != 1 || !slices.Equal(created, unlinked) {
+		t.Errorf("created %v and removed %v; want the one temp file, removed", created, unlinked)
 	}
 	assertNoTempFiles(t, root, "homes/alice")
 }

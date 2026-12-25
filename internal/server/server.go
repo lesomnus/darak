@@ -650,6 +650,9 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if s.tooLong(w, r) {
+		return
+	}
 	mode = s.inheritOtherBits(r.Context(), user, p, mode, false)
 
 	body := http.MaxBytesReader(w, r.Body, s.cfg.MaxUpload)
@@ -659,6 +662,18 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// tooLong refuses an upload that says up front it is over the limit, and reports
+// whether it did. The limit holds without this, but only once that much of the
+// body has been taken in and written to disk, to be thrown away. A chunked
+// upload says nothing of its length and still finds out that way.
+func (s *Server) tooLong(w http.ResponseWriter, r *http.Request) bool {
+	if r.ContentLength <= s.cfg.MaxUpload {
+		return false
+	}
+	writeFSError(w, &http.MaxBytesError{Limit: s.cfg.MaxUpload})
+	return true
 }
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
@@ -958,6 +973,14 @@ func writeFSError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict,
 			"접근 권한이 다른 곳으로는 옮길 수 없습니다 — 다른 팀·개인 폴더나 공유 폴더 경계를 넘는 이동입니다. "+
 				"복사한 뒤 원본을 지워 주세요.")
+		return
+	}
+	// Nor is this one: it is the limit on a request's body, met while the body was
+	// being stored. A 500 would have the client send all of it again.
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		writeError(w, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("larger than the %d bytes an upload may be", tooBig.Limit))
 		return
 	}
 	var e *vfs.Errno

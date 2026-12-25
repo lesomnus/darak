@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lesomnus/darak/internal/wire"
@@ -57,6 +58,22 @@ var ErrNoDomain = errors.New("vfs: not inside a permission domain")
 // the mount into the trash with it, where the receiving team keeps writing into
 // a folder nobody can find. Ending a share is done in the roster.
 var ErrShareRoot = errors.New("vfs: a shared folder, or a folder holding one, cannot be moved or deleted")
+
+// contentError puts a failure to store a file's content in the form every other
+// kernel verdict has.
+//
+// Content is written through the descriptor, in this process, so what the kernel
+// says about it comes back inside an *os.PathError and not in a reply from the
+// helper. A full disk is met here far more often than at the create. Anything
+// that carries no errno is the source's own — an upload cut short, one over its
+// limit — and is passed on for the caller to recognise.
+func contentError(p string, err error) error {
+	var code syscall.Errno
+	if errors.As(err, &code) {
+		return &Errno{Op: "write", Path: p, Err: code}
+	}
+	return err
+}
 
 func errnoOf(op, p string, code uint32) error {
 	if code == 0 {
@@ -487,13 +504,13 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 	// 2. Content, then fsync: a rename that publishes a name whose data is not on
 	// disk turns a crash into a zero-length file where the old one used to be.
 	if _, err = io.Copy(file, src); err != nil {
-		return err
+		return contentError(p, err)
 	}
 	if err = file.Sync(); err != nil {
-		return err
+		return contentError(p, err)
 	}
 	if err = file.Close(); err != nil {
-		return err
+		return contentError(p, err)
 	}
 
 	// 3. Pin the current version in the trash. The target keeps existing.

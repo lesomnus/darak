@@ -371,7 +371,7 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 
 성공은 **204, 본문 없음.** 크기도 ETag 도 돌려주지 않는다.
 
-> **본문이 `-max-upload`(기본 64 GiB)를 넘으면 500 `internal error`** 다. 413 이 아니다. `http.MaxBytesError` 가 `*vfs.Errno` 가 아니라 §2.2 표의 default 로 떨어지기 때문이다. 의도된 계약이 아니라 코드의 현재 동작이다.
+**본문이 `-max-upload`(기본 64 GiB)를 넘으면 413** 이다. `Content-Length` 가 이미 넘으면 아무것도 만들기 전에 거절하고, chunked 처럼 길이를 말하지 않는 본문은 한도에 닿은 순간 끊는다. **받는 도중에 디스크나 쿼터가 차면 507** `out of space` 다. 어느 쪽이든 원래 파일은 그대로이고 임시 파일은 지운다.
 
 ### 4.5 GET /api/search/&lt;path&gt; — 스트리밍 검색
 
