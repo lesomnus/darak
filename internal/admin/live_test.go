@@ -3,6 +3,8 @@ package admin
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/lesomnus/darak/internal/helperpool"
@@ -32,19 +34,59 @@ const liveDecl = `{
     {"name":"dave","uid":3004,"status":"disabled","status_origin":"live"},
     {"name":"erin","uid":3005,"status":"disabled"}
   ],
-  "source": {"roster_sha256":"abc","overlay_generation":0,
+  "source": {"roster_sha256":"abc","overlay_generation":%d,
              "issues":[{"kind":"redundant","group":"team-b","field":"members","name":"carol"},
                        {"kind":"redundant","group":"team-b","field":"members","name":"bob"}]}
 }`
 
+// liveRunner answers `usersync roster` as usersync does, with the generation of
+// the overlay it merged: the store's own when it is asked, less however far
+// behind the test says that read is.
+type liveRunner struct {
+	*fakeRunner
+	store *live.Store
+	// behind is how many generations each successive read of the roster lags;
+	// reads past the end are current.
+	behind []uint64
+	reads  int
+}
+
+func (r *liveRunner) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	out, err := r.fakeRunner.Run(ctx, stdin, name, args...)
+	if err != nil || name != "usersync" || !slices.Equal(args, []string{"roster"}) {
+		return out, err
+	}
+	o, err := r.store.Read()
+	if err != nil {
+		return "", err
+	}
+	gen := o.Generation
+	if r.reads < len(r.behind) {
+		gen -= r.behind[r.reads]
+	}
+	r.reads++
+	return fmt.Sprintf(out, gen), nil
+}
+
 // liveAdmin is an admin (gid 2000) "root" and an owner of team-a "alice".
 func liveAdmin(t *testing.T) *Admin {
+	t.Helper()
+	a, _ := liveAdminBehind(t)
+	return a
+}
+
+// liveAdminBehind is liveAdmin whose first reads of the roster lag the overlay
+// by the given numbers of generations.
+func liveAdminBehind(t *testing.T, behind ...uint64) (*Admin, *liveRunner) {
 	t.Helper()
 	r, res := inventoryFixture()
 	r.out["usersync roster"] = liveDecl
 	res["root"] = helperpool.Creds{UID: 0, GID: 0, Groups: []uint32{0, 2000}}
 	res["alice"] = helperpool.Creds{UID: 3001, GID: 3001, Groups: []uint32{3001, 10001}}
-	return newTestAdmin(t, r, res)
+	a := newTestAdmin(t, r, res)
+	lr := &liveRunner{fakeRunner: r, store: a.cfg.Live, behind: behind}
+	a.cfg.Runner = lr
+	return a, lr
 }
 
 func entriesOf(o live.Overlay, team string, f live.Field) map[string]live.Op {
@@ -238,6 +280,59 @@ func TestAWriteToARedundantNameSurvivesThePrune(t *testing.T) {
 		if want := map[string]live.Op{tc.name: tc.want}; !equalOps(got, want) {
 			t.Errorf("%s: %v, want %v", tc.what, got, want)
 		}
+	}
+}
+
+// seedBob puts the live add of bob the declaration describes in the overlay.
+func seedBob(t *testing.T, a *Admin) {
+	t.Helper()
+	if _, err := a.cfg.Live.Update(func(o *live.Overlay) (bool, error) {
+		o.Set("team-a", live.Members, live.Entry{Name: "bob", Op: live.Add})
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// What to write is only ever decided from a roster that merged the overlay
+// being written. One that never catches up ends in an error that says so, and
+// in nothing written.
+func TestARosterThatNeverCatchesUpWritesNothing(t *testing.T) {
+	a, r := liveAdminBehind(t, 1, 1, 1, 1, 1, 1)
+	seedBob(t, a)
+	_, err := a.SetGrants(context.Background(), "root",
+		[]Grant{{Team: "team-a", Field: live.Members, Name: "alice", On: false}}, "")
+	if !errors.Is(err, ErrRosterMoved) {
+		t.Errorf("= %v, want ErrRosterMoved", err)
+	}
+	if r.reads != 3 {
+		t.Errorf("the roster was read %d times, want 3", r.reads)
+	}
+	o := overlayOf(t, a)
+	if o.Generation != 1 {
+		t.Errorf("a stale roster wrote generation %d", o.Generation)
+	}
+	if got := entriesOf(o, "team-a", live.Members); !equalOps(got, map[string]live.Op{"bob": live.Add}) {
+		t.Errorf("the overlay changed: %v", got)
+	}
+}
+
+// Losing the race once is not the operator's problem: the roster is read again
+// and the change is made against that.
+func TestAStaleRosterIsReadAgain(t *testing.T) {
+	a, r := liveAdminBehind(t, 1)
+	seedBob(t, a)
+	gen, err := a.SetGrants(context.Background(), "root",
+		[]Grant{{Team: "team-a", Field: live.Members, Name: "alice", On: false}}, "")
+	if err != nil || gen != 2 {
+		t.Fatalf("SetGrants = %d, %v, want generation 2", gen, err)
+	}
+	if r.reads != 2 {
+		t.Errorf("the roster was read %d times, want 2", r.reads)
+	}
+	want := map[string]live.Op{"bob": live.Add, "alice": live.Remove}
+	if got := entriesOf(overlayOf(t, a), "team-a", live.Members); !equalOps(got, want) {
+		t.Errorf("members = %v, want %v", got, want)
 	}
 }
 

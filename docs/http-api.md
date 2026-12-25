@@ -599,6 +599,8 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 
 `grants` 의 `field` 는 `members`·`owners`·`readers`. 소유자는 **자기 팀의 `members`** 만, 나머지는 관리자만 — 아니면 404. `all` 그룹의 구성원, 자기 자신을 읽는 그룹, 없는 그룹은 **400**. 한 건이라도 거부되면 전체가 거부된다.
 
+무엇을 기록할지는 방금 읽은 roster 를 보고 정한다. 그 사이 다른 변경이 끼어들면 다시 읽어 최대 3 번까지 시도하고, 그래도 어긋나면 아무것도 쓰지 않고 **409** 다 — 다시 요청하면 된다.
+
 응답의 `generation` 을 `GET /api/teams/status?generation=N` 으로 따라간다. 이벤트마다 `{"stage", "generation", "pods": [{"name","generation","ok","error"?,"closed_sessions"?}]}` 가 오고, `stage` 가 `pending` 이 아니게 되면 스트림이 끝난다:
 
 | `stage` | 뜻 |

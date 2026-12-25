@@ -160,6 +160,8 @@ func writeLiveError(w http.ResponseWriter, r *http.Request, err error) bool {
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, admin.ErrGitSuspended):
 		writeError(w, http.StatusConflict, "roster(git)에서 정지된 계정입니다. 해제는 roster 변경으로만 할 수 있습니다.")
+	case errors.Is(err, admin.ErrRosterMoved):
+		writeError(w, http.StatusConflict, "변경하는 동안 roster가 바뀌어 아무것도 기록하지 않았습니다. 다시 시도해 주세요.")
 	case errors.Is(err, admin.ErrNoLive):
 		writeError(w, http.StatusConflict, "이 서버에는 live 레이어가 설정되어 있지 않습니다. 권한은 roster에서만 바꿀 수 있습니다.")
 	default:
