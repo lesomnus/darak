@@ -83,13 +83,20 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	// re-issue it here to keep them signed in on the page they changed it from.
 	// A signed cookie holds no server-side count, so the answer is whether other
 	// sessions were closed, not how many.
-	s.sessions.DeleteOthers(user, "")
+	//
+	// Not closing them does not undo the change, so it is not a failure of this
+	// request — but it is said, because the sessions somebody changed their
+	// password to be rid of are still there.
+	closeErr := s.sessions.DeleteOthers(user, "")
+	if closeErr != nil {
+		slog.Error("a password was changed but the account's other sessions could not be closed", "user", user, "err", closeErr)
+	}
 	if tok, err := s.sessions.Create(user); err == nil {
 		setCookie(w, tok, s.cfg.SessionTTL, s.cfg.SecureCookies)
 	}
 
 	slog.Info("password changed", "user", user)
-	writeJSON(w, http.StatusOK, map[string]any{"sessions_closed": true})
+	writeJSON(w, http.StatusOK, map[string]any{"sessions_closed": closeErr == nil})
 }
 
 // handleMyInitialPassword shows the CALLER their own seed-derived initial

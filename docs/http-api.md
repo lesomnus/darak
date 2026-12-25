@@ -194,7 +194,7 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 
 ### POST /api/password
 
-요청 본문 `{"current": string, "new": string}`. 성공 **200** `{"sessions_closed": n}`.
+요청 본문 `{"current": string, "new": string}`. 성공 **200** `{"sessions_closed": bool}`.
 
 **세션이 있어도 지금 비밀번호를 요구한다.** 세션은 12시간짜리 bearer 토큰이고, 그것 하나가 새면 계정을 주인에게서 빼앗을 수 있게 되기 때문이다. 이 검사가 "쿠키를 가진 누군가"와 "계정 주인"을 가른다.
 
@@ -207,7 +207,7 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 
 바뀌는 곳은 **tdbsam 하나**이므로 SMB 비밀번호가 같이 바뀐다. 둘은 애초에 다른 것이 아니다([ADR-2](../nas-design.md#adr-2-인증은-tdbsam-하나-sso-미채택)).
 
-성공하면 **같은 사용자의 다른 세션이 전부 닫힌다**(요청을 보낸 세션만 남는다). `sessions_closed`가 그 수다. 비밀번호가 샜다고 판단해 바꾸는 사람에게 필요한 유일한 수단이고, SMB 쪽에는 닫을 세션이 없다 — 거기는 다음 접속에 새 비밀번호를 요구받는다.
+성공하면 **같은 사용자의 다른 세션이 전부 닫힌다**(요청을 보낸 세션만 남는다). `sessions_closed`는 그것이 됐는지다. 몇 개였는지는 알 수 없다 — 서버에 세션 목록이 없다. `false`면 **비밀번호는 바뀌었지만 다른 세션은 만료까지 살아 있다**(기록을 쓰지 못한 것이고, 로그에 ERROR로 남는다). 비밀번호가 샜다고 판단해 바꾸는 사람에게 필요한 유일한 수단이고, SMB 쪽에는 닫을 세션이 없다 — 거기는 다음 접속에 새 비밀번호를 요구받는다.
 
 규칙은 길이 하나뿐이고 복잡도 정책은 없다. 기호와 숫자를 요구하는 규칙은 사람을 뻔한 패턴과 포스트잇으로 몰고, 이 배포의 실질적 방어는 다른 곳에 있다(인터넷 미노출, 한 줄로 닫히는 계정).
 
@@ -615,6 +615,8 @@ usersync는 사용자가 바꾼 뒤에도 같은 값을 계속 출력하므로, 
 | `pending` | 기다리는 중. 2 분이 지나면 이 상태로 스트림이 끝난다 |
 
 이 서버가 그 자리에서 하는 것: 권한이 줄어든 사용자의 **헬퍼를 끝내고**(그룹을 기동 시점에 고정하므로), 정지된 계정의 **웹 세션을 모두 닫는다**. SMB 세션은 SMB 파드의 usersync 가 닫고 `closed_sessions` 로 보고한다.
+
+정지는 기록했는데 웹 세션을 닫지 못했으면 **503** `{"error", "code": "sessions-open"}` 이다. 정지는 그대로 반영되지만 그 계정의 쿠키는 만료까지 통한다. 같은 요청을 다시 보내는 것이 재시도다.
 
 `GET /api/admin/live` 는 `{"enabled", "generation", "source": {"roster_sha256","overlay_generation","issues"}, "pods", "overlay", "effective", "effective_error"?}` — `effective` 는 `usersync roster --annotated` 의 출력 그대로다. live 레이어가 없으면 쓰기 라우트는 모두 **409** 다.
 

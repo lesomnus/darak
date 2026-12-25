@@ -145,12 +145,26 @@ func (s *Sessions) Delete(token string) {}
 // to now, so every cookie issued earlier stops verifying. The caller keeps their
 // own session because the handler re-issues their cookie with a fresh iat after
 // this returns. The count the old table could give is not knowable without one,
-// so it reports whether the epoch moved, not how many tokens it invalidated.
-func (s *Sessions) DeleteOthers(user, keep string) int {
-	if err := s.epochs.bump(user, time.Now()); err != nil {
-		return 0
-	}
-	return 1
+// so it reports whether they were closed, not how many there were.
+//
+// An error means none were: every one of them goes on working until it expires.
+// Whoever asked has to be told, because they asked in order to shut somebody out.
+func (s *Sessions) DeleteOthers(user, keep string) error {
+	return s.epochs.bump(user, time.Now())
+}
+
+// sessionsStillOpen answers an operation that was carried out, did says which,
+// but could not close the account's sessions afterwards.
+//
+// A 5xx although something was done: an administrator who is told it worked stops
+// there, and the account goes on being used through the cookies it has. Every
+// operation that answers this can be repeated, and repeating it is the retry. The
+// code is for the page, which without one puts its own words to a 503.
+func sessionsStillOpen(w http.ResponseWriter, did string) {
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error": did + " 그러나 이 계정으로 이미 열려 있던 웹 세션은 닫지 못했습니다. 다시 시도해 주세요.",
+		"code":  "sessions-open",
+	})
 }
 
 // Sweep and Len exist for the old table's callers. A signed cookie holds no

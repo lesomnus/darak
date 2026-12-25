@@ -110,6 +110,7 @@ func (s *Server) handleTeamGrants(w http.ResponseWriter, r *http.Request) {
 //
 //	POST /api/admin/users/<user>/suspend  {"suspended": true|false, "reason": "..."}
 //	→ 200 {"generation": N}
+//	→ 503 where it was recorded but the sessions could not be closed
 //
 // Stopping is immediate on this server: the account's web sessions are closed
 // and its helper ended before this answers. Everything else — tdbsam, NSS, open
@@ -133,8 +134,10 @@ func (s *Server) handleSuspend(w http.ResponseWriter, r *http.Request, name stri
 	if writeLiveError(w, r, err) {
 		return
 	}
+	var closeErr error
 	if *suspended {
-		s.sessions.DeleteOthers(name, "")
+		// The other two do not wait on this: each shuts a way in of its own.
+		closeErr = s.sessions.DeleteOthers(name, "")
 		s.gates.suspended(name)
 		s.evict(name)
 	} else {
@@ -142,6 +145,11 @@ func (s *Server) handleSuspend(w http.ResponseWriter, r *http.Request, name stri
 	}
 	slog.Info("live: account suspension changed", "by", userOf(r), "account", name,
 		"suspended", *suspended, "generation", gen)
+	if closeErr != nil {
+		slog.Error("an account was suspended but its sessions could not be closed", "by", userOf(r), "account", name, "err", closeErr)
+		sessionsStillOpen(w, "정지는 기록했습니다.")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"generation": gen})
 }
 

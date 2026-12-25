@@ -59,6 +59,9 @@ export function LivePanel({
       setReason('')
       load()
     } catch (e) {
+      // Not reloaded, and the form is left filled in. A suspension can be recorded
+      // and still fail to close the account's sessions; doing it again is the
+      // retry, and an account already listed as suspended cannot be picked.
       onError(e instanceof Error ? e.message : '변경하지 못했습니다.')
     } finally {
       setBusy(false)

@@ -171,8 +171,9 @@ export const api = {
    * Changes this person's own password.
    *
    * The current one is required by the server even though a session exists; see
-   * internal/server/password.go. Answers with how many other sessions were
-   * closed, which is worth showing.
+   * internal/server/password.go. Answers with whether the other sessions were
+   * closed. False is worth showing: the password was changed all the same, and
+   * whoever else is signed in still is.
    */
   changePassword: (current: string, next: string) =>
     request<{ sessions_closed: boolean }>('/api/password', {
@@ -428,6 +429,11 @@ export const api = {
 
   adminLive: (signal?: AbortSignal) => request<LiveState>('/api/admin/live', { signal }),
 
+  /**
+   * Suspends an account, or lifts that. A 503 with the code `sessions-open` means
+   * it was suspended and its web sessions could not be closed; asking again is
+   * the retry.
+   */
   adminSuspend: (user: string, suspended: boolean, reason = '') =>
     request<{ generation: number }>(`/api/admin/users/${encodeURIComponent(user)}/suspend`, {
       method: 'POST',
