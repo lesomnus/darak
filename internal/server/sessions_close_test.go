@@ -161,3 +161,98 @@ func TestASuspensionThatCouldNotCloseSessionsStillStopsKeys(t *testing.T) {
 		t.Errorf("after = %d %s, want 403", rec.Code, rec.Body)
 	}
 }
+
+// An administrator resets a password because it may have leaked, and whoever has
+// it may be signed in already. The administrator's own reset is no different,
+// except that they stay on the page they did it from.
+func TestAnAdministratorsResetClosesTheAccountsSessions(t *testing.T) {
+	h, _, _ := sessionHarness(t)
+	alice, bob, carol := h.login("alice"), h.login("bob"), h.login("carol")
+
+	rec := sessionPost(t, h, alice, "/api/admin/users/bob/password", `{"password":"a-new-password"}`, http.StatusNoContent)
+	sessionIs(t, h, bob, http.StatusUnauthorized, "whose password was reset")
+	sessionIs(t, h, carol, http.StatusOK, "somebody else")
+	sessionIs(t, h, alice, http.StatusOK, "the administrator")
+	if cs := rec.Result().Cookies(); len(cs) != 0 {
+		t.Errorf("resetting somebody else's password set %v", cs)
+	}
+
+	rec = sessionPost(t, h, alice, "/api/admin/users/alice/password", `{"password":"a-new-password"}`, http.StatusNoContent)
+	sessionIs(t, h, alice, http.StatusUnauthorized, "the administrator's sign-in from before their own reset")
+	cs := rec.Result().Cookies()
+	if len(cs) != 1 || cs[0].Name != CookieName {
+		t.Fatalf("cookies = %v, want the administrator's own re-issued", cs)
+	}
+	sessionIs(t, h, cs[0], http.StatusOK, "the administrator after their own reset")
+}
+
+// A reset that was refused changed nothing, and closes nothing.
+func TestAResetThatFailedClosesNoSessions(t *testing.T) {
+	h, _, _ := sessionHarness(t)
+	alice, bob := h.login("alice"), h.login("bob")
+	sessionPost(t, h, alice, "/api/admin/users/bob/password", `{"password":"short"}`, http.StatusServiceUnavailable)
+	sessionIs(t, h, bob, http.StatusOK, "after a reset that was refused")
+}
+
+// Locking an account shuts every way in, as suspending it does: the cookies it
+// has, its keys before the gate would next be asked, and the helper that is
+// running. Unlocking lets the gate be asked again, and brings no cookie back.
+func TestLockingAnAccountShutsEveryWayIn(t *testing.T) {
+	keyed, _, _ := withKeys(t)
+	// bob: this harness has a Samba account for alice and for him, and no one may
+	// lock their own. His key reaches the account once he has signed in with SSO.
+	h, _, evicted := sessionHarness(t, keyed, func(c *Config) {
+		if _, err := c.Logins.Record("bob", keyIssuer, "p-bob", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	})
+	alice, bob := h.login("alice"), h.login("bob")
+	key := func(want int, when string) {
+		t.Helper()
+		if rec := h.with("GET", "/api/whoami", "Bearer rt_bob", "", nil); rec.Code != want {
+			t.Errorf("%s: a key answered %d %s, want %d", when, rec.Code, rec.Body, want)
+		}
+	}
+	key(http.StatusOK, "before")
+
+	sessionPost(t, h, alice, "/api/admin/users/bob/smb", `{"enabled":false}`, http.StatusNoContent)
+	sessionIs(t, h, bob, http.StatusUnauthorized, "locked")
+	key(http.StatusForbidden, "locked")
+	if len(*evicted) != 1 || (*evicted)[0] != "bob" {
+		t.Errorf("evicted = %v, want bob's helper ended", *evicted)
+	}
+
+	sessionPost(t, h, alice, "/api/admin/users/bob/smb", `{"enabled":true}`, http.StatusNoContent)
+	key(http.StatusOK, "unlocked")
+	sessionIs(t, h, bob, http.StatusUnauthorized, "a sign-in from before the lock, unlocked")
+	if len(*evicted) != 1 {
+		t.Errorf("evicted = %v, want nothing ended by unlocking", *evicted)
+	}
+}
+
+// Both were done and neither did what it was for. The answer says both, and
+// asking again is the retry.
+func TestAResetOrLockThatCouldNotCloseSessionsSaysSo(t *testing.T) {
+	for _, tt := range []struct{ op, body, did string }{
+		{"password", `{"password":"a-new-password"}`, "비밀번호는 재설정했습니다"},
+		{"smb", `{"enabled":false}`, "계정은 잠갔습니다"},
+	} {
+		t.Run(tt.op, func(t *testing.T) {
+			h, epochs, evicted := sessionHarness(t)
+			alice, bob := h.login("alice"), h.login("bob")
+			mend := sessionBreak(t, epochs)
+			path := "/api/admin/users/bob/" + tt.op
+
+			rec := sessionPost(t, h, alice, path, tt.body, http.StatusServiceUnavailable)
+			sessionStillOpen(t, rec, tt.did)
+			sessionIs(t, h, bob, http.StatusOK, "not closed, as the answer says")
+			if tt.op == "smb" && len(*evicted) != 1 {
+				t.Errorf("evicted = %v, want the helper ended all the same", *evicted)
+			}
+
+			mend()
+			sessionPost(t, h, alice, path, tt.body, http.StatusNoContent)
+			sessionIs(t, h, bob, http.StatusUnauthorized, "after the retry")
+		})
+	}
+}

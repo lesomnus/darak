@@ -353,6 +353,11 @@ export const api = {
     return request<ActivityReport>('/api/admin/activity' + (qs ? `?${qs}` : ''), { signal })
   },
 
+  /**
+   * Locks an account, or unlocks it. Locking closes its web sessions as well. A
+   * 503 with the code `sessions-open` means it was locked and they could not be
+   * closed; asking again is the retry.
+   */
   adminSetSmb: (user: string, enabled: boolean) =>
     request<void>(`/api/admin/users/${encodeURIComponent(user)}/smb`, {
       method: 'POST',
@@ -371,6 +376,7 @@ export const api = {
       `/api/admin/users/${encodeURIComponent(user)}/initial-password`,
     ),
 
+  /** Resets a password and closes the account's web sessions; fails as adminSetSmb does. */
   adminSetPassword: (user: string, password: string) =>
     request<void>(`/api/admin/users/${encodeURIComponent(user)}/password`, {
       method: 'POST',
