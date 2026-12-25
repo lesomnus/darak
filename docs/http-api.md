@@ -241,7 +241,7 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 | 401 | 자격증명 불일치 → `invalid username or password` |
 | 429 | 여러 번 틀려 기다려야 한다(§2.5) → `{"error", "code": "wait"}` + `Retry-After`. **비밀번호가 맞아도** 그렇다 |
 | 503 | 세션을 확인할 수 없는 동안(§2.5) → `cannot check the session right now; …`. 비밀번호는 확인하지 않는다 |
-| 503 | `ntlm_auth` 를 돌릴 수 없음 → `cannot verify credentials right now`. 401 과 구분하는 것이 요점이다 — "틀렸다" 와 "물어볼 수 없다" 는 다르다 |
+| 503 | `ntlm_auth` 를 돌릴 수 없거나, 물었는데 이름이나 비밀번호를 거절한 답이 아님(winbindd 가 멈췄거나 막 뜨는 중, 10 초 안에 답이 없음) → `cannot verify credentials right now`. 틀린 횟수로 세지 않고(§2.5), 이유는 서버 로그에 남는다. 401 과 구분하는 것이 요점이다 — "틀렸다" 와 "물어볼 수 없다" 는 다르다 |
 | 500 | 세션 생성 실패(엔트로피) → `could not start a session` |
 
 > 응답의 `user` 는 **요청 본문이 보낸 문자열을 그대로 되돌려준다.** 정규화하지 않는다. `^[a-z_][a-z0-9_.-]{0,31}$` 에 맞지 않는 이름은 아무에게도 묻지 않고 401 이다.
