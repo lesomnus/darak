@@ -52,6 +52,8 @@ export function explainKey(code: string, fallback: string): string {
       return '승인 시간이 지났습니다. 다시 만들어 주세요.'
     case 'somebody-else':
       return '지금 로그인한 계정이 아닌 다른 회사 계정으로 승인했습니다. 만들어진 토큰은 폐기했습니다.'
+    case 'somebody-else-not-ended':
+      return '지금 로그인한 계정이 아닌 다른 회사 계정으로 승인했습니다. 만들어진 토큰을 지금은 폐기하지 못했고, 잠시 뒤에 한 번 더 시도합니다. 승인한 계정의 토큰 목록에 아직 남아 있으면 그 계정에서 폐기해 주세요.'
     case 'refused':
       // The service's own sentence for the one that happens: names are unique
       // across every app, and the others' keys are not ours to list.

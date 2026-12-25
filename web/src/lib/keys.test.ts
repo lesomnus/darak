@@ -18,12 +18,22 @@ test('a name the service would refuse is refused while typing', () => {
 })
 
 test('every code the server answers has words here', () => {
-  for (const code of ['unlinked', 'name', 'taken', 'waiting', 'unavailable', 'denied', 'lapsed', 'somebody-else', 'none']) {
+  for (const code of ['unlinked', 'name', 'taken', 'waiting', 'unavailable', 'denied', 'lapsed', 'somebody-else', 'somebody-else-not-ended', 'none']) {
     assert.notEqual(explainKey(code, 'raw'), 'raw', code)
   }
   assert.match(explainKey('refused', 'you already have a key called that'), /이름/)
   assert.match(explainKey('refused', 'something new'), /something new/)
   assert.equal(explainKey('', 'raw'), 'raw')
+})
+
+// It still works, so whoever reads this has something left to do about it.
+test('a key that could not be ended is not said to have been', () => {
+  assert.match(explainKey('somebody-else', 'raw'), /다른 회사 계정으로 승인했습니다.*폐기했습니다/)
+  const not = explainKey('somebody-else-not-ended', 'raw')
+  assert.match(not, /다른 회사 계정으로 승인했습니다/)
+  assert.match(not, /폐기하지 못했/)
+  assert.match(not, /승인한 계정.*폐기해 주세요/)
+  assert.doesNotMatch(not, /폐기했습니다/)
 })
 
 test('an end that is near says how near', () => {
