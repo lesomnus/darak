@@ -298,9 +298,11 @@ func (s *Server) Handler() http.Handler {
 	if s.cfg.UI != nil {
 		mux.Handle("/", s.cfg.UI)
 	}
-	// Outermost, so it sees the Content-Type every handler below it settled on
-	// and can decide from that rather than from the route.
-	return Compress(mux)
+	// Compress is outside every handler, so it sees the Content-Type each settled
+	// on and can decide from that rather than from the route.
+	//
+	// punctual is outside it, so that it has the connection's own writer.
+	return punctual(Compress(mux))
 }
 
 // --- session plumbing ---
@@ -390,7 +392,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		User     string `json:"user"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+	if err := decodeSmall(w, r, 1<<16, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "malformed request")
 		return
 	}
@@ -928,7 +930,7 @@ func urlEscape(s string) string {
 // decodeBody reads a small JSON request body, answering 400 itself when it
 // cannot. It reports whether the caller should carry on.
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(v); err != nil {
+	if err := decodeSmall(w, r, 1<<16, v); err != nil {
 		writeError(w, http.StatusBadRequest, "malformed request")
 		return false
 	}

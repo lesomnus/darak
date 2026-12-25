@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -184,7 +183,7 @@ func (s *Server) handleAdminUserOp(w http.ResponseWriter, r *http.Request) {
 		Suspended *bool  `json:"suspended"`
 		Reason    string `json:"reason"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+	if err := decodeSmall(w, r, 1<<16, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "malformed request")
 		return
 	}
@@ -318,7 +317,7 @@ func (s *Server) handleTeamMembers(w http.ResponseWriter, r *http.Request) {
 		User   string `json:"user"`
 		Member *bool  `json:"member"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil || body.Member == nil {
+	if err := decodeSmall(w, r, 1<<16, &body); err != nil || body.Member == nil {
 		writeError(w, http.StatusBadRequest, "expected {\"user\": \"...\", \"member\": true|false}")
 		return
 	}

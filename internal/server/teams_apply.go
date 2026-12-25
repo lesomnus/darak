@@ -39,7 +39,7 @@ func (s *Server) handleTeamsApply(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Changes []admin.MembershipChange `json:"changes"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<18)).Decode(&body); err != nil {
+	if err := decodeSmall(w, r, maxSmallBody, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "expected {\"changes\": [...]}")
 		return
 	}
@@ -78,7 +78,7 @@ func (s *Server) handleTeamGrants(w http.ResponseWriter, r *http.Request) {
 		Grants []admin.Grant `json:"grants"`
 		Reason string        `json:"reason"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<18)).Decode(&body); err != nil || len(body.Grants) == 0 {
+	if err := decodeSmall(w, r, maxSmallBody, &body); err != nil || len(body.Grants) == 0 {
 		writeError(w, http.StatusBadRequest, "expected {\"grants\": [...]}")
 		return
 	}

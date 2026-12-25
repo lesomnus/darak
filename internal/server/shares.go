@@ -1,13 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"html/template"
+	"io"
 	"net/http"
 	"path"
 	"strings"
@@ -107,7 +108,7 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		TTLHours int    `json:"ttl_hours"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+	if err := decodeSmall(w, r, 1<<16, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "malformed request")
 		return
 	}
@@ -204,6 +205,14 @@ func (s *Server) handleSharePublic(w http.ResponseWriter, r *http.Request) {
 
 	password := ""
 	if r.Method == http.MethodPost {
+		// Bounded like the JSON bodies, and read here because ParseForm would take
+		// 10 MB: anybody with a link can post to it.
+		form, err := smallBody(w, r, 1<<16)
+		if err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(form))
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return

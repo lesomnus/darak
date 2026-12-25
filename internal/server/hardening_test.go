@@ -80,3 +80,26 @@ func TestAnIgnoredForwardedSchemeLeavesTheConfiguredOne(t *testing.T) {
 		}
 	}
 }
+
+// The password form is bounded like the JSON bodies, and refused like them.
+func TestAnOverlongShareFormIsRefused(t *testing.T) {
+	h, _ := newShareHarness(t)
+	alice := h.login("alice")
+	hardenUpload(t, h, alice, "x")
+	link := createShare(t, h, alice, "homes/alice/f.txt", "pw")
+
+	post := func(form string) int {
+		req := httptest.NewRequest("POST", "/s/"+link.Token, strings.NewReader(form))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h.srv.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	// The right password, so that nothing but the length can refuse it.
+	if got := post("password=pw&x=" + strings.Repeat("a", 64<<10)); got != http.StatusBadRequest {
+		t.Errorf("a form over 64 KiB = %d, want 400", got)
+	}
+	if got := post("password=pw&x=" + strings.Repeat("a", 60<<10)); got != http.StatusSeeOther {
+		t.Errorf("a form under 64 KiB = %d, want 303", got)
+	}
+}
