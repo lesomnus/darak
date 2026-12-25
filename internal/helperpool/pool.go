@@ -233,8 +233,9 @@ func (p *Pool) release(e *entry) {
 	if e.inUse == 0 {
 		e.idleSince = time.Now()
 		// A helper retired while it was busy is stopped by whoever drops the last
-		// reference, so an in-flight request is never cut off mid-operation.
-		if _, live := p.helpers[e.user]; !live {
+		// reference, so an in-flight request is never cut off mid-operation. The
+		// question is about this entry: its user may have a new one by now.
+		if p.helpers[e.user] != e {
 			go e.helper.Stop()
 		}
 	}

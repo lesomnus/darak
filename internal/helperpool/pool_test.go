@@ -487,3 +487,46 @@ func TestEndlessEvictionFailsTheRequest(t *testing.T) {
 		t.Errorf("resolver called %d times, want %d", calls, acquireAttempts)
 	}
 }
+
+// A helper retired while it is busy is stopped by whoever ends its last request.
+// By then the user may well have a new one, which says nothing about the old: it
+// still runs with the groups it was retired for, and nobody else will stop it.
+func TestARetiredHelperIsStoppedWhenItsLastRequestEnds(t *testing.T) {
+	for name, retire := range map[string]func(*Pool, *staticResolver){
+		"evicted": func(p *Pool, _ *staticResolver) { p.Evict("alice") },
+		"replaced on a group change": func(p *Pool, res *staticResolver) {
+			res.set("alice", Creds{UID: 3001, GID: 3001, Groups: []uint32{3001}})
+			p.mu.Lock()
+			p.helpers["alice"].credsAt = time.Time{} // due for another lookup
+			p.mu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, sp, res := newPool(t, Config{CredsTTL: time.Hour})
+			first, err := p.acquire(context.Background(), "alice")
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := p.acquire(context.Background(), "alice")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			retire(p, res)
+			statDot(t, p, "alice")
+			if sp.count() != 2 {
+				t.Fatalf("spawned %d helpers, want 2", sp.count())
+			}
+
+			p.release(first)
+			if sp.stopped(0) {
+				t.Fatal("the retired helper was stopped with a request still in flight")
+			}
+			p.release(second)
+			waitStopped(t, sp, 0, "the retired helper is still running after its last request ended")
+			if sp.stopped(1) {
+				t.Error("the user's new helper was stopped along with the old one")
+			}
+		})
+	}
+}
