@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, filesUrl } from '../api'
 import type { Entry } from '../types'
-import { compareNames, domainRoot, formatSize, sortEntriesBy, TRASH_DIR } from '../lib/format'
+import { compareNames, domainRoot, formatSize, isTrash, sortEntriesBy, TRASH_DIR } from '../lib/format'
 import { planFromEntries, planFromInput, takeEntries, topLevelNames, type UploadPlan } from '../lib/uploadPlan'
 import { runUpload, type UploadProgress } from '../lib/upload'
 import { foldOf, needleOf, scoreFolded, type Match } from '../lib/fuzzy'
@@ -159,7 +159,9 @@ export function Browser({
     }
   })
 
-  const inTrash = path.endsWith('/' + TRASH_DIR)
+  // By the domain and not by the name: this is what offers to delete for good,
+  // and in a folder that is merely called .trash the server does not.
+  const inTrash = isTrash(path, listedDomain)
   const starred = isFavourite(path)
   // A file can only be written inside a permission domain; the two top levels
   // are navigation, not places to put things.

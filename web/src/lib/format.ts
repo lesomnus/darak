@@ -193,3 +193,17 @@ export function domainRoot(path: string): string | null {
   if (parts[0] !== 'homes' && parts[0] !== 'teams') return null
   return `${parts[0]}/${parts[1]}`
 }
+
+/**
+ * Whether a folder is its domain's trash, where a delete is for good.
+ *
+ * The name alone does not say so: a `.trash` anywhere else is an ordinary folder
+ * to the server, and what is deleted in it goes to the domain's trash. `domain`
+ * is the one the listing reported, since a shared folder is a domain of its own
+ * and its path does not show it; null, before there is a listing, falls back to
+ * the path.
+ */
+export function isTrash(path: string, domain: string | null): boolean {
+  const root = domain ?? domainRoot(path)
+  return root !== null && path === `${root}/${TRASH_DIR}`
+}
