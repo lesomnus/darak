@@ -176,9 +176,23 @@ func (v *attempt) idle(now time.Time) bool {
 }
 
 // attemptKey is what one count is kept for: a thing with a password, from one
-// address. The thing is an account name or a link's token, and neither has a NUL
+// client. The thing is an account name or a link's token, and neither has a NUL
 // in it.
-func attemptKey(what, addr string) string { return what + "\x00" + addr }
+//
+// addr is a whole address, as clientAddr gives it and as a log would want it. It
+// becomes a client here and nowhere else: an IPv6 address is counted as the /64 it
+// is in, which is what one person is given, and in which they can be at a new
+// address for every guess.
+func attemptKey(what, addr string) string {
+	if a, err := netip.ParseAddr(addr); err == nil {
+		if a = a.Unmap(); a.Is6() {
+			addr = netip.PrefixFrom(a, 64).Masked().String()
+		} else {
+			addr = a.String()
+		}
+	}
+	return what + "\x00" + addr
+}
 
 // retryAfter puts a wait on an answer, and returns it in whole seconds. Rounded
 // up, or whoever does as it says comes back a moment too early.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -322,6 +323,32 @@ func TestBehindAProxyTheAddressIsTheOneItAppended(t *testing.T) {
 	// The two that fall back are counted together, under the connection.
 	attemptsShut(t, h, "bob", proxy, "unknown")
 	attemptsWants(t, attemptsSignIn(h, "bob", "right", proxy), http.StatusTooManyRequests, "the proxy's own address")
+}
+
+// Whoever has an IPv6 address has the /64 it is in, which is more addresses than
+// there are guesses to make. So it is the /64 that waits. An IPv4 address is one
+// client, however it is written.
+func TestAnIPv6ClientIsCountedByItsNetwork(t *testing.T) {
+	const proxy = "10.0.0.1:1000"
+	for name, tc := range map[string]struct{ first, same, other string }{
+		"IPv6":                 {"2001:db8:1:2::1", "2001:db8:1:2:ffff::9", "2001:db8:1:3::1"},
+		"IPv4":                 {"203.0.113.5", "203.0.113.5", "203.0.113.6"},
+		"IPv4 written as IPv6": {"::ffff:203.0.113.5", "203.0.113.5", "::ffff:203.0.113.6"},
+	} {
+		check := func(how string, h *harness, from func(addr string) (string, []string)) {
+			t.Helper()
+			remote, forwarded := from(tc.first)
+			attemptsShut(t, h, "alice", remote, forwarded...)
+			remote, forwarded = from(tc.same)
+			attemptsWants(t, attemptsSignIn(h, "alice", "right", remote, forwarded...), http.StatusTooManyRequests, name+", "+how+": the same client")
+			remote, forwarded = from(tc.other)
+			attemptsWants(t, attemptsSignIn(h, "alice", "right", remote, forwarded...), http.StatusOK, name+", "+how+": another")
+		}
+		direct, _, _ := attemptsServer(t)
+		check("connected", direct, func(addr string) (string, []string) { return net.JoinHostPort(addr, "1000"), nil })
+		behind, _, _ := attemptsServer(t, func(c *Config) { c.ForwardedFor = true })
+		check("forwarded", behind, func(addr string) (string, []string) { return proxy, []string{addr} })
+	}
 }
 
 // With no proxy to append to it, the header is only what somebody typed.
