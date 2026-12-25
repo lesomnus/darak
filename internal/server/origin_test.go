@@ -258,7 +258,9 @@ func TestAKeyLetsNothingOffWhereItIsNotRead(t *testing.T) {
 	h, _ := originHarness(t)
 	alice := h.login("alice")
 	n := 0
-	for _, m := range regexp.MustCompile(`mux\.HandleFunc\("(?:(\w+) )?([^"]+)", s\.(\w+)`).FindAllStringSubmatch(string(src), -1) {
+	// patient is not a gate: it is around a route that takes an upload, and what
+	// decides who is answered is whatever it is around.
+	for _, m := range regexp.MustCompile(`mux\.HandleFunc\("(?:(\w+) )?([^"]+)", s\.(?:patient\(s\.)?(\w+)`).FindAllStringSubmatch(string(src), -1) {
 		method, target, by := m[1], m[2], m[3]
 		if method == "GET" || by == "keyed" || by == "authed" || by == "authedOrAnon" || by == "handleDav" {
 			continue
