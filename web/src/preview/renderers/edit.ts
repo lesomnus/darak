@@ -106,11 +106,15 @@ const mod: RendererModule = {
       fontSize: 13,
     })
 
-    let saved = original
+    // As the editor gives it back, which has one kind of line ending where the
+    // file may have two: a file nobody touched is not an edited one.
+    let saved = editor.getValue()
     // A disposed editor reads as empty. A save can outlast its editor, waiting
     // for the server or for an answer, and must not then store that.
     let last: string | null = null
     const read = () => last ?? editor.getValue()
+    // The one answer to whether anything would be lost.
+    const differs = () => read() !== saved
 
     const doSave = createSaver(bytes.etag, {
       read,
@@ -132,13 +136,13 @@ const mod: RendererModule = {
           bom = decoded.bom
           editor.setValue(decoded.text)
           saved = editor.getValue()
-          ctx.setDirty?.(false)
+          ctx.onEdited?.()
         }
         return now.etag
       },
       stored: (text) => {
         saved = text
-        ctx.setDirty?.(read() !== text)
+        ctx.onEdited?.()
       },
     })
     // Ctrl/Cmd-S saves without leaving the keyboard. An action and not a command:
@@ -155,9 +159,8 @@ const mod: RendererModule = {
         ),
     })
 
-    const sub = editor.onDidChangeModelContent(() => {
-      ctx.setDirty?.(editor.getValue() !== saved)
-    })
+    ctx.setDiffers?.(differs)
+    const sub = editor.onDidChangeModelContent(() => ctx.onEdited?.())
     ctx.setSaver?.(doSave)
 
     return () => {

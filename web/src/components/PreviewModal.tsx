@@ -44,11 +44,12 @@ export function PreviewModal({
   const [activeId, setActiveId] = useState(renderers[0]?.id ?? '')
   const [loading, setLoading] = useState(true)
   const [saver, setSaver] = useState<(() => Promise<void>) | null>(null)
+  // For drawing only, and behind the editor by as long as that takes.
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   // Asked by another view as well: it takes the editor away as surely as closing
   // does.
-  const mayLeave = useUnsaved(dirty ? [path] : [])
+  const { unsaved, mayLeave } = useUnsaved()
 
   useEffect(() => {
     ref.current?.showModal()
@@ -78,7 +79,8 @@ export function PreviewModal({
           fetchBytes: (max) => fetchBytes(path, max),
           onError,
           setSaver: (fn) => !cancelled && setSaver(() => fn),
-          setDirty: (d) => !cancelled && setDirty(d),
+          setDiffers: (differs) => !cancelled && unsaved.watch(path, differs),
+          onEdited: () => !cancelled && setDirty(unsaved.changed(path)),
           askConflict: async (openable) =>
             (await dialogs.choose(conflictQuestion(entry.name, openable))) ?? 'cancel',
         }),
@@ -99,6 +101,7 @@ export function PreviewModal({
 
     return () => {
       cancelled = true
+      unsaved.watch(path, null)
       cleanup?.()
       host.replaceChildren()
     }
@@ -137,7 +140,7 @@ export function PreviewModal({
         if (e.nativeEvent.cancelable) void requestClose()
       }}
       onClose={() => {
-        if (dirty) ref.current?.showModal()
+        if (unsaved.paths().length > 0) ref.current?.showModal()
         void requestClose()
       }}
     >

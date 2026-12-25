@@ -3,6 +3,7 @@ import { api, filesUrl } from '../api'
 import { useDialogs } from '../lib/dialogs'
 import { conflictQuestion } from '../lib/saving'
 import { useNotice } from '../lib/useNotice'
+import type { Unsaved } from '../lib/unsaved'
 import { useUnsaved } from '../lib/useUnsaved'
 import { fetchBytes, resolveTheme } from '../preview/bytes'
 import { renderersFor, toPreviewFile, type Cleanup, type Renderer } from '../preview/registry'
@@ -39,9 +40,9 @@ export function Workspace({
   const [active, setActive] = useState<string | null>(null)
   // path -> whether that tab has unsaved changes. Kept here, not in the tab
   // list, so a FilePane can report its own dirtiness up without the parent
-  // re-mounting it.
+  // re-mounting it. For drawing only: leaving goes by what the editors answer.
   const [dirty, setDirty] = useState<Record<string, boolean>>({})
-  const mayLeave = useUnsaved(Object.keys(dirty).filter((path) => dirty[path]))
+  const { unsaved, mayLeave } = useUnsaved()
 
   const open = useCallback((path: string, entry: Entry) => {
     setTabs((cur) => (cur.some((t) => t.path === path) ? cur : [...cur, { path, entry }]))
@@ -152,6 +153,7 @@ export function Workspace({
                     path={t.path}
                     entry={t.entry}
                     onError={onError}
+                    unsaved={unsaved}
                     onDirty={(d) => setPaneDirty(t.path, d)}
                   />
                 </div>
@@ -293,11 +295,13 @@ function FilePane({
   path,
   entry,
   onError,
+  unsaved,
   onDirty,
 }: {
   path: string
   entry: Entry
   onError: (message: string) => void
+  unsaved: Unsaved
   onDirty: (dirty: boolean) => void
 }) {
   const dialogs = useDialogs()
@@ -342,7 +346,8 @@ function FilePane({
           fetchBytes: (max) => fetchBytes(path, max),
           onError,
           setSaver: (fn) => !cancelled && setSaver(() => fn),
-          setDirty: (d) => !cancelled && setDirty(d),
+          setDiffers: (differs) => !cancelled && unsaved.watch(path, differs),
+          onEdited: () => !cancelled && setDirty(unsaved.changed(path)),
           askConflict: async (openable) =>
             (await dialogs.choose(conflictQuestion(entry.name, openable))) ?? 'cancel',
         }),
@@ -363,6 +368,7 @@ function FilePane({
 
     return () => {
       cancelled = true
+      unsaved.watch(path, null)
       cleanup?.()
       host.replaceChildren()
     }

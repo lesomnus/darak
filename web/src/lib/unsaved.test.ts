@@ -23,27 +23,73 @@ function page() {
   }
 }
 
+/** An editor that can be typed in, and that tells of it as the real one does. */
+function editor(unsaved: ReturnType<typeof createUnsaved>, path: string) {
+  let text = 'opened'
+  const differs = () => text !== 'opened'
+  unsaved.watch(path, differs)
+  return {
+    type: (now: string) => {
+      text = now
+      unsaved.changed(path)
+    },
+    /** Changed with nobody told yet. */
+    slip: (now: string) => {
+      text = now
+    },
+  }
+}
+
 test('leaving is asked about only while something is unsaved', () => {
   const p = page()
-  const tell = createUnsaved(p.target)
+  const unsaved = createUnsaved(p.target)
+  const a = editor(unsaved, 'a.txt')
   assert.equal(p.listeners(), 0)
   assert.equal(p.asks(), false)
-  tell('pane', true)
+  a.type('edited')
   assert.equal(p.asks(), true)
-  tell('pane', false)
+  assert.deepEqual(unsaved.paths(), ['a.txt'])
+  a.type('opened')
   assert.equal(p.asks(), false)
+  assert.deepEqual(unsaved.paths(), [])
   // Not merely quiet: a page that listens can be kept out of the back/forward cache.
   assert.equal(p.listeners(), 0)
 })
 
 test('one editor being saved does not speak for another', () => {
   const p = page()
-  const tell = createUnsaved(p.target)
-  tell('pane', true)
-  tell('workspace', true)
+  const unsaved = createUnsaved(p.target)
+  const a = editor(unsaved, 'a.txt')
+  const b = editor(unsaved, 'b.txt')
+  a.type('edited')
+  b.type('edited')
   assert.equal(p.listeners(), 1)
-  tell('pane', false)
+  assert.deepEqual(unsaved.paths(), ['a.txt', 'b.txt'])
+  a.type('opened')
   assert.equal(p.asks(), true)
-  tell('workspace', false)
+  assert.deepEqual(unsaved.paths(), ['b.txt'])
+  b.type('opened')
+  assert.equal(p.listeners(), 0)
+})
+
+test('the editor is asked at that moment, not remembered', () => {
+  const p = page()
+  const unsaved = createUnsaved(p.target)
+  const a = editor(unsaved, 'a.txt')
+  a.slip('edited')
+  assert.deepEqual(unsaved.paths(), ['a.txt'])
+  a.type('edited')
+  a.slip('opened')
+  assert.deepEqual(unsaved.paths(), [])
+  assert.equal(p.asks(), false)
+})
+
+test('an editor that is gone has nothing unsaved', () => {
+  const p = page()
+  const unsaved = createUnsaved(p.target)
+  const a = editor(unsaved, 'a.txt')
+  a.type('edited')
+  unsaved.watch('a.txt', null)
+  assert.deepEqual(unsaved.paths(), [])
   assert.equal(p.listeners(), 0)
 })
