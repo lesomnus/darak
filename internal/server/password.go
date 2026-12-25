@@ -139,13 +139,20 @@ func (s *Server) handleMyInitialPassword(w http.ResponseWriter, r *http.Request)
 		http.NotFound(w, r)
 		return
 	}
+	// Before it is worked out, which starts processes as checking it does.
+	done, ok := turn(r.Context(), s.reveals)
+	if !ok {
+		return
+	}
+	defer done()
+
 	user := userOf(r)
 	password, err := s.cfg.Admin.InitialPassword(r.Context(), user)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "초기 비밀번호를 계산할 수 없습니다: "+err.Error())
 		return
 	}
-	ok, err := s.cfg.Auth.Authenticate(r.Context(), user, password)
+	ok, err = s.cfg.Auth.Authenticate(r.Context(), user, password)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "지금 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
 		return

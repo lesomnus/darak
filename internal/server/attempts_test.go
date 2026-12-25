@@ -756,3 +756,88 @@ func TestPasswordChangesSentAtOnceAreNotAllLookedAt(t *testing.T) {
 	}
 	attemptsWants(t, attemptsChange(t.Context(), h, alice, "x", "a-new-password", "192.0.2.2:1000"), http.StatusUnauthorized, "after giving up")
 }
+
+// attemptsReveals is a credential store that takes its time over the passwords
+// this server derives, and none over the ones people type. It keeps the most it
+// was ever asked at once.
+type attemptsReveals struct {
+	started, release chan struct{}
+	now, most        atomic.Int32
+}
+
+func (a *attemptsReveals) Authenticate(_ context.Context, _, password string) (bool, error) {
+	if !strings.HasPrefix(password, "Hd-") {
+		return true, nil
+	}
+	n := a.now.Add(1)
+	defer a.now.Add(-1)
+	for most := a.most.Load(); n > most && !a.most.CompareAndSwap(most, n); most = a.most.Load() {
+	}
+	a.started <- struct{}{}
+	<-a.release
+	return true, nil
+}
+
+// Showing somebody their initial password starts processes, and whoever has a
+// session can ask in a loop. They get the two turns there are for it between
+// them, and none of the ones people sign in by.
+func TestAskingForInitialPasswordsHoldsUpNoSignIn(t *testing.T) {
+	store := &attemptsReveals{started: make(chan struct{}, 100), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(store.release) })
+	defer release()
+	h, _ := adminHarnessWith(t, store)
+	alice := h.login("alice") // an administrator
+
+	codes := make(chan int, 100)
+	var wg sync.WaitGroup
+	for range 2 * checksMost {
+		for _, target := range []string{"/api/password/initial", "/api/admin/users/bob/initial-password"} {
+			wg.Go(func() { codes <- h.do("GET", target, nil, alice).Code })
+		}
+	}
+	for range revealsMost {
+		<-store.started
+	}
+	time.Sleep(50 * time.Millisecond) // for the rest to have got as far as they get
+	if n := store.most.Load(); n != revealsMost {
+		t.Errorf("%d were being checked at once, want %d", n, revealsMost)
+	}
+
+	in := make(chan int, 1)
+	go func() { in <- attemptsSignIn(h, "bob", "right", attemptsHere).Code }()
+	select {
+	case code := <-in:
+		if code != http.StatusOK {
+			t.Errorf("a sign-in meanwhile = %d, want 200", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("a sign-in waited for them")
+	}
+
+	// Waiting ends with the request, or this would not come back.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, target := range []string{"/api/password/initial", "/api/admin/users/bob/initial-password"} {
+		req := httptest.NewRequest("GET", target, nil).WithContext(ctx)
+		req.AddCookie(alice)
+		gone := make(chan struct{})
+		go func() { h.srv.ServeHTTP(httptest.NewRecorder(), req); close(gone) }()
+		select {
+		case <-gone:
+		case <-time.After(10 * time.Second):
+			t.Errorf("%s went on waiting for a turn when nobody was left to answer", target)
+		}
+	}
+
+	release()
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("one that waited its turn = %d, want 200", code)
+		}
+	}
+	if n := store.most.Load(); n != revealsMost {
+		t.Errorf("%d were checked at once, want %d", n, revealsMost)
+	}
+}

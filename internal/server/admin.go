@@ -108,6 +108,13 @@ func (s *Server) handleAdminAudit(w http.ResponseWriter, r *http.Request) {
 // an NT hash; there is nothing to show. For somebody who has changed theirs the
 // only route is a reset, which is the button next to this one.
 func (s *Server) handleAdminInitialPassword(w http.ResponseWriter, r *http.Request, name string) {
+	// Before it is worked out, which starts processes as checking it does.
+	done, ok := turn(r.Context(), s.reveals)
+	if !ok {
+		return
+	}
+	defer done()
+
 	password, err := s.cfg.Admin.InitialPassword(r.Context(), name)
 	if err != nil {
 		if errors.Is(err, admin.ErrUnknownUser) {
@@ -118,7 +125,7 @@ func (s *Server) handleAdminInitialPassword(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	ok, err := s.cfg.Auth.Authenticate(r.Context(), name, password)
+	ok, err = s.cfg.Auth.Authenticate(r.Context(), name, password)
 	if err != nil {
 		// Unverifiable. Showing it anyway would be showing something that may
 		// already be wrong, which is the failure this check exists to prevent.

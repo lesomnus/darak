@@ -191,6 +191,9 @@ type Server struct {
 	// checks holds one entry for each password somebody typed that is being
 	// checked.
 	checks chan struct{}
+	// reveals is the same for the initial passwords, which this server works out
+	// itself. Apart, so that asking for one in a loop holds up nobody's sign-in.
+	reveals chan struct{}
 	// guesses is the same for the passwords tried on share links. Apart, so that
 	// a flood of those, which only takes a link, holds up nobody's sign-in.
 	guesses chan struct{}
@@ -240,6 +243,7 @@ func New(cfg Config) (*Server, error) {
 		signins:  newAttempts(cfg.FreeFailures, cfg.MaxWait),
 		unlocks:  newAttempts(cfg.FreeFailures, cfg.MaxWait),
 		checks:   make(chan struct{}, checksMost),
+		reveals:  make(chan struct{}, revealsMost),
 		guesses:  make(chan struct{}, guessesMost),
 
 		unlockKey: unlockKey(cfg.CookieKey),

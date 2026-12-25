@@ -51,6 +51,13 @@ const (
 	// short and people sign in twice a day, so eight is more than they need and few
 	// enough not to be felt.
 	checksMost = 8
+	// revealsMost is how many initial passwords may be being worked out and checked
+	// at once, for the person themselves or for an administrator. That is a usersync
+	// and an ntlm_auth at least for each, and whoever has a session can ask in a loop. It is
+	// apart from checksMost so that doing so keeps nobody from signing in, and small
+	// because almost nobody ever asks. There is no wait after a "no" here: the
+	// password is one this server derived, so a "no" is nobody's wrong guess.
+	revealsMost = 2
 	// guessesMost is how many passwords tried on share links may be looked at at
 	// once, which is how many guesses can be made at the moment a wait runs out
 	// (Server.guessShare).
