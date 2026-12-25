@@ -272,6 +272,12 @@ textarea:focus-visible {
   margin: 0 0 0.75rem;
   color: var(--muted);
 }
+/* What went wrong is not a hint, and the rule above would make it look like
+   one: it is more specific than .error. */
+.login p.error,
+.login .error p {
+  color: var(--error);
+}
 .login label {
   display: grid;
   gap: 0.3rem;
