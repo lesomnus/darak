@@ -103,8 +103,12 @@ func (s *Store) now() time.Time {
 	return time.Now()
 }
 
-// Load replaces the contents from previously saved JSON. Expired links are
-// dropped rather than loaded and immediately refused.
+// Load replaces the contents from previously saved JSON.
+//
+// Expired links are loaded too, so that what is in memory is what is in the
+// file: every write loads the file first, and Sweep could not clear from it what
+// that load had already hidden. So whatever reads the links has to refuse an
+// expired one itself.
 func (s *Store) Load(data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -121,10 +125,9 @@ func (s *Store) loadLocked(data []byte) error {
 		}
 	}
 	s.m = make(map[string]*Link, len(links))
-	now := s.now()
 	for i := range links {
 		l := links[i]
-		if l.Token == "" || l.Expired(now) {
+		if l.Token == "" {
 			continue
 		}
 		s.m[l.Token] = &l
