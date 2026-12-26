@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lesomnus/darak/internal/helper"
 	"github.com/lesomnus/darak/internal/helperpool"
@@ -195,6 +196,75 @@ func TestTrashNamesAreUsableFromWindows(t *testing.T) {
 	}
 	if !strings.HasPrefix(names[0], "2026-08-08T13-22-05_") {
 		t.Errorf("trash name = %q, want a readable timestamp prefix", names[0])
+	}
+}
+
+// Both overwrites and deletes have to fit the timestamp and any collision
+// suffix into the same filename limit as the name that was accepted.
+func TestLongTrashNames(t *testing.T) {
+	const domain = "teams/design"
+	const prefix = "2026-08-08T13-22-05_"
+	for _, size := range []int{219, 235, 236, 255} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			fs, root := newFS(t)
+			ctx := t.Context()
+			// The available space for a shortened stem is not a multiple
+			// of three, so a byte slice alone would cut a Korean letter.
+			const ext = ".txt"
+			n := size - len(ext)
+			name := strings.Repeat("가", n/3) + strings.Repeat("x", n%3) + ext
+			p := domain + "/" + name
+			for _, v := range []string{"first", "second", "third"} {
+				if _, err := fs.Write(ctx, "alice", p, strings.NewReader(v), 0o660); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := fs.Remove(ctx, "alice", p); err != nil {
+				t.Fatal(err)
+			}
+			names := trashOf(t, root, domain)
+			if size <= 235 && !slices.Contains(names, prefix+name) {
+				t.Errorf("shortened a name that fits: %v", names)
+			}
+			var got []string
+			for _, entry := range names {
+				if len(entry) > 255 || !utf8.ValidString(entry) ||
+					!strings.HasPrefix(entry, prefix+"가") || !strings.HasSuffix(entry, ext) {
+					t.Errorf("bad trash name %q (%d bytes)", entry, len(entry))
+				}
+				got = append(got, read(t, root, path.Join(domain, TrashDir, entry)))
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, []string{"first", "second", "third"}) {
+				t.Errorf("trash holds %v", got)
+			}
+		})
+	}
+}
+
+func TestLongFoldersKeepDistinctTrashNames(t *testing.T) {
+	fs, root := newFS(t)
+	const domain = "homes/alice"
+	for _, id := range []string{"a", "b"} {
+		// Same prefix, same second, and too long even for the extension.
+		dir := path.Join(domain, id, "."+strings.Repeat("x", 253)+id)
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, dir, "file"), []byte(id), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.Remove(t.Context(), "alice", dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	for _, name := range trashOf(t, root, domain) {
+		got = append(got, read(t, root, path.Join(domain, TrashDir, name, "file")))
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("trash holds %v, want both folders and their contents", got)
 	}
 }
 

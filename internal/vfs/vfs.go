@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lesomnus/darak/internal/wire"
 	"golang.org/x/sys/unix"
@@ -514,8 +515,37 @@ func DirMode(p string) (uint32, error) {
 // The timestamp uses '-' rather than ':' because the trash is visible over SMB
 // and Windows cannot open a file whose name contains a colon — the entry would
 // be there and unreachable from the client that most often needs it.
-func (f *FS) trashName(p string) string {
-	return f.now().UTC().Format("2006-01-02T15-04-05") + "_" + path.Base(p)
+func (f *FS) trashName(p string, collision bool) (string, error) {
+	const limit = 255 // bytes in one filename, including the timestamp
+	prefix := f.now().UTC().Format("2006-01-02T15-04-05") + "_"
+	base := path.Base(p)
+	if !collision && len(prefix)+len(base) <= limit {
+		return prefix + base, nil
+	}
+
+	// Two different names can have the same first few hundred bytes.
+	// Disambiguate a shortened name even on the first attempt.
+	suffix, err := randomSuffix()
+	if err != nil {
+		return "", err
+	}
+	suffix = "-" + suffix
+	room := limit - len(prefix) - len(suffix)
+	if len(base) <= room {
+		return prefix + base + suffix, nil
+	}
+
+	// Keep the extension usable. A dotfile or an extension that is
+	// itself too long gets the same treatment as a name without one.
+	ext := path.Ext(base)
+	if len(ext) >= room || ext == "." {
+		ext = ""
+	}
+	cut := room - len(ext)
+	for cut > 0 && !utf8.RuneStart(base[cut]) {
+		cut--
+	}
+	return prefix + base[:cut] + suffix + ext, nil
 }
 
 // Write stores src at p, following the write protocol:
@@ -634,8 +664,11 @@ func (f *FS) linkToTrash(ctx context.Context, user, p, domain string) error {
 
 	// A second overwrite within the same second would collide; the suffix makes
 	// the name unique without losing the timestamp's readability.
-	name := f.trashName(p)
 	for attempt := 0; ; attempt++ {
+		name, err := f.trashName(p, attempt != 0)
+		if err != nil {
+			return err
+		}
 		resp, _, err := f.do(ctx, user, &wire.Request{
 			Op: wire.OpLink, Path: p, Path2: path.Join(trash, name),
 		})
@@ -651,11 +684,6 @@ func (f *FS) linkToTrash(ctx context.Context, user, p, domain string) error {
 			if attempt >= 8 {
 				return errnoOf("link", name, resp.Errno)
 			}
-			suffix, err := randomSuffix()
-			if err != nil {
-				return err
-			}
-			name = f.trashName(p) + "-" + suffix
 		default:
 			return errnoOf("link", p, resp.Errno)
 		}
@@ -741,8 +769,11 @@ func (f *FS) Remove(ctx context.Context, user, p string) error {
 // The overwrite path (linkToTrash) has always retried on a collision. This is
 // the same loop; it was missing here because rename does not report one.
 func (f *FS) moveToTrash(ctx context.Context, user, p, trash string) error {
-	name := f.trashName(p)
 	for attempt := 0; ; attempt++ {
+		name, err := f.trashName(p, attempt != 0)
+		if err != nil {
+			return err
+		}
 		resp, _, err := f.do(ctx, user, &wire.Request{
 			Op: wire.OpRename, Path: p, Path2: path.Join(trash, name),
 			Flags: unix.RENAME_NOREPLACE,
@@ -757,11 +788,6 @@ func (f *FS) moveToTrash(ctx context.Context, user, p, trash string) error {
 			if attempt >= 8 {
 				return errnoOf("remove", p, resp.Errno)
 			}
-			suffix, err := randomSuffix()
-			if err != nil {
-				return err
-			}
-			name = f.trashName(p) + "-" + suffix
 		case unix.EINVAL:
 			// The filesystem does not know the flag. Refusing the delete is the
 			// only honest answer left: falling back to a plain rename would be
