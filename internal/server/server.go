@@ -1265,6 +1265,10 @@ func writeFSError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	if e.Op == "publish" && e.Err == unix.EWOULDBLOCK {
+		keyError(w, http.StatusServiceUnavailable, "publish-busy", "폴더가 사용 중이라 저장하지 못했습니다. 잠시 뒤 다시 올려 주세요.")
+		return
+	}
 	switch e.Err {
 	case unix.ENOENT, unix.ENOTDIR:
 		writeError(w, http.StatusNotFound, "not found")

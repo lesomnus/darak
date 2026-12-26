@@ -269,6 +269,14 @@ func TestAnUnsupportedKindOfFileIs400(t *testing.T) {
 	}
 }
 
+func TestBusyPublishCanBeRetried(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeFSError(rec, &vfs.Errno{Op: "publish", Path: "homes/alice/f.txt", Err: unix.EWOULDBLOCK})
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "publish-busy") {
+		t.Fatalf("busy publish = %d %s", rec.Code, rec.Body)
+	}
+}
+
 // filesDownloads is each way to download homes/alice/f.txt, as a function that
 // does it.
 func filesDownloads(t *testing.T, h *harness) map[string]func() *httptest.ResponseRecorder {
