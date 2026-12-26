@@ -69,19 +69,7 @@ type treeWalk struct {
 // tree that is half removed is simply a smaller one. An answer with HasMore has
 // always removed something, so asking until there is no more comes to an end.
 func (h *Helper) purge(req *wire.Request) (*wire.Response, int) {
-	dir, base, err := split(req.Path)
-	if err != nil {
-		return fail(req.ID, err)
-	}
-	// Not resolveParent, which lets a link in the path lead elsewhere in the root.
-	// The server decided that this may be removed for good by reading the path, and
-	// with a link in it the path is not where the folder is: whoever can write to
-	// a team's folder could put one where its trash was, and have a colleague who
-	// empties the trash remove something live.
-	parent, err := unix.Openat2(h.rootFD, dir, &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: resolveFlags | unix.RESOLVE_NO_SYMLINKS,
-	})
+	parent, base, err := h.directParent(req.Path)
 	if err != nil {
 		return fail(req.ID, err)
 	}

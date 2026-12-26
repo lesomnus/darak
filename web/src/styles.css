@@ -2275,6 +2275,14 @@ dialog menu {
   width: 100%;
   margin-top: 0.5rem;
 }
+.restore-dialog .dialog-message {
+  overflow-wrap: anywhere;
+}
+.restore-dialog select,
+.restore-dialog input {
+  min-width: 0;
+  width: 100%;
+}
 .dialog-actions {
   display: flex;
   justify-content: flex-end;

@@ -156,7 +156,7 @@ curl -H "Authorization: Bearer $TOKEN" https://darak.example.com/api/files/teams
 | 키에 필요한 것 | 라우트 |
 |---|---|
 | 읽기 (`/darak.FileService/Read`) | `GET /api/files/` · `GET /api/search/` · `GET /api/whoami` |
-| 쓰기 (`/darak.FileService/Write`) | `PUT`·`DELETE /api/files/` · `POST /api/dirs/` · `POST /api/rename/` · `POST /api/move/` |
+| 쓰기 (`/darak.FileService/Write`) | `PUT`·`DELETE /api/files/` · `POST /api/dirs/` · `POST /api/rename/` · `POST /api/move/` · `POST /api/restore/` |
 
 `GET /api/whoami` 는 키로 물으면 `"key": {"read": bool, "write": bool}` 를 더해 답한다.
 
@@ -426,6 +426,7 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 | `POST /api/dirs/<path>` | mkdir (재귀 아님) |
 | `POST /api/rename/<path>` | `{"name": string}` → 204. 같은 폴더 안에서 이름만 바꾼다 |
 | `POST /api/move/<path>` | `{"dir": string}` → 204. 이름은 그대로 두고 그 폴더로 옮긴다. 이미 있는 이름은 409 |
+| `POST /api/restore/<path>` | `{"dir": string, "name": string}` → 204. 휴지통에서 지정한 폴더와 이름으로 복원한다 (§4.3) |
 | `GET /api/search/<path>?q=` | 아래를 훑어 이름이 맞는 것을 스트리밍 (§4.5) |
 
 전부 세션이나 개인 키(§2.6)를 요구한다. **권한 검사는 이 계층에 없다** — 요청은 그 사용자로 실행되고 커널이 판정한다.
@@ -473,6 +474,8 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 <domain>/.trash/<UTC yyyy-mm-ddTHH-MM-SS>_<basename>
 ```
 
+시각과 충돌 방지용 접미사를 포함한 이름이 255바이트를 넘을 때만 이름을 줄인다. UTF-8 문자 경계에서 자르고 임의의 식별자를 붙인다. 확장자가 들어갈 공간이 있으면 식별자 뒤에 확장자를 유지한다. 삭제와 덮어쓰기 모두 같은 규칙을 쓴다.
+
 여전히 공간을 차지하고, `GET` 으로 목록에 뜨고 내려받을 수 있으며, SMB 에도 보인다. **`<domain>/.trash` 바로 안의 것을 다시 `DELETE` 해야 진짜 지워진다.**
 
 이름만 `.trash` 인 다른 폴더(`teams/x/sub/.trash`)는 휴지통이 아니다. 그 안의 것을 지우면 여느 삭제처럼 `<domain>/.trash` 로 간다. 휴지통 안의 하위 폴더에 있는 파일도 바로 지워지지 않고 휴지통 맨 위로 옮겨진다. 공유 폴더의 도메인은 공유 폴더 자체이므로(§4.1) 거기서는 공유 폴더의 `.trash` 가 휴지통이다.
@@ -501,6 +504,19 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 
 > `RENAME_NOREPLACE` 를 모르는 파일시스템에서는 삭제를 **거부**합니다. 평범한 rename 으로 물러서면 그게 바로 막으려던 조용한 덮어쓰기이고, 하필 그런 배포가 알아채기 가장 어렵습니다.
 
+#### 휴지통에서 복원
+
+```http
+POST /api/restore/teams/design/.trash/2026-12-26T12-00-00_report.xlsx
+Content-Type: application/json
+
+{"dir":"teams/design/reports","name":"report.xlsx"}
+```
+
+권한 도메인의 휴지통 바로 아래에 있는 파일이나 폴더를 같은 도메인의 기존 폴더로 옮긴다. 공유 폴더는 자체 도메인이다. `dir` 에는 휴지통 바깥의 폴더 경로를 앞뒤 `/` 없이 쓰고 `name` 에는 경로 구분자가 없는 새 이름을 쓴다. 휴지통에는 원래 하위 경로와 줄이기 전 이름을 따로 보관하지 않으므로 둘 다 보낸다.
+
+한 번의 `RENAME_NOREPLACE` 로 옮긴다. 목적지에 이름이 있으면 **409** `restore-name-taken` 으로 답하고 양쪽 모두 그대로 둔다. 다른 이름을 골라 다시 요청할 수 있다. 두 부모 경로 중 하나라도 심볼릭 링크를 거치면 **400** `through-a-link`, 공유 폴더 경계를 넘으면 **409** 다.
+
 ### 4.4 PUT 이 하는 일
 
 메서드+경로만 봐서는 예상하기 어려운 것들:
@@ -511,7 +527,9 @@ CSP 가 붙어 있는 이유는 SVG 다. `<img>` 로 그릴 때는 SVG 안의 �
 4. **mode 는 호출자가 정할 수 없다** — 경로가 정한다. 홈 아래 0600, 팀 아래 0660.
 5. 결과는 **새 inode** 이므로 이전 `ETag` 는 무효가 된다.
 
-**기본은 last-write-wins 다.** 아무 말 없는 PUT 은 그 자리에 무엇이 있든 덮어쓰고, 진 쪽의 판은 휴지통에 남는다([ADR-6](../nas-design.md)).
+**기본은 last-write-wins 다.** 같은 경로에 두 PUT 이 모두 성공하면 마지막 판이 보이고 직전 판은 휴지통에 남는다([ADR-6](../nas-design.md)). 본문은 동시에 받을 수 있다. 헬퍼가 이전 판을 휴지통에 연결하고 새 판으로 교체하는 동안에만 같은 부모 디렉터리의 다른 PUT 이 기다린다.
+
+약 5초 동안 부모 디렉터리 잠금을 얻지 못하면 **503** `publish-busy` 로 답한다. 이 요청은 기존 파일을 교체하지 않았다. 잠시 뒤 업로드를 다시 시도할 수 있다.
 
 **`If-Match` 를 보내면 그 판일 때만 덮어쓴다.** 지금 `GET` 이 줄 `ETag` 와 비교해서, 다르면 **412** 이고 아무것도 쓰지 않는다 — 임시 파일도 휴지통 사본도 생기지 않는다.
 
@@ -800,7 +818,7 @@ SMB 쪽 기록은 smbd 의 `full_audit` 로그를 읽어 만든다. 그 형식�
 ## 8. 이 API 가 하지 않는 것
 
 - **복사가 없다.**
-- **잠금이 없다.** PUT 이 `If-Match` 를 보지만(§4.4) 비교와 쓰기 사이는 비어 있고, DELETE 와 이동은 보지 않는다.
+- **편집 잠금을 제공하지 않는다.** PUT 이 `If-Match` 를 보지만(§4.4) 비교와 쓰기 사이는 비어 있고, DELETE 와 이동은 보지 않는다.
 - **일괄 연산이 없다.** 파일 하나에 요청 하나다.
 - **목록 페이지네이션이 없다.**
 - **내용 검색이 없다.** `GET /api/search/`(§4.5)는 **이름만** 봅니다. 파일을 열지 않습니다.

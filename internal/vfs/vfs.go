@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lesomnus/darak/internal/wire"
 	"golang.org/x/sys/unix"
@@ -413,6 +414,17 @@ func (f *FS) Chmod(ctx context.Context, user, p string, mode uint32) error {
 // (that would open it to another team) or out of one (that would take it from
 // them) — and the root of a share cannot be moved at all; see ErrShareRoot.
 func (f *FS) Move(ctx context.Context, user, from, to string) error {
+	return f.move(ctx, user, from, to, false)
+}
+
+// Restore moves a direct child of the domain's trash back into that domain.
+// A single rename picks both the new name and directory, so a collision
+// leaves the item in the trash under its old name.
+func (f *FS) Restore(ctx context.Context, user, from, to string) error {
+	return f.move(ctx, user, from, to, true)
+}
+
+func (f *FS) move(ctx context.Context, user, from, to string, restore bool) error {
 	fromDomain, err := f.domainRoot(ctx, from)
 	if err != nil {
 		return err
@@ -427,8 +439,17 @@ func (f *FS) Move(ctx context.Context, user, from, to string) error {
 	if fromDomain != toDomain {
 		return fmt.Errorf("%w: %q is in %q, %q is in %q", ErrCrossDomain, from, fromDomain, to, toDomain)
 	}
+	flags := uint32(unix.RENAME_NOREPLACE)
+	if restore {
+		trash := path.Join(fromDomain, TrashDir)
+		if path.Clean(from) != from || path.Dir(from) != trash ||
+			path.Clean(to) != to || to == trash || strings.HasPrefix(to, trash+"/") {
+			return &Errno{Op: "restore", Path: from, Err: unix.EINVAL}
+		}
+		flags |= wire.FlagNoSymlinkParents
+	}
 	resp, _, err := f.do(ctx, user, &wire.Request{
-		Op: wire.OpRename, Path: from, Path2: to, Flags: unix.RENAME_NOREPLACE,
+		Op: wire.OpRename, Path: from, Path2: to, Flags: flags,
 	})
 	if err != nil {
 		return err
@@ -514,8 +535,37 @@ func DirMode(p string) (uint32, error) {
 // The timestamp uses '-' rather than ':' because the trash is visible over SMB
 // and Windows cannot open a file whose name contains a colon — the entry would
 // be there and unreachable from the client that most often needs it.
-func (f *FS) trashName(p string) string {
-	return f.now().UTC().Format("2006-01-02T15-04-05") + "_" + path.Base(p)
+func (f *FS) trashName(p string, collision bool) (string, error) {
+	const limit = 255 // bytes in one filename, including the timestamp
+	prefix := f.now().UTC().Format("2006-01-02T15-04-05") + "_"
+	base := path.Base(p)
+	if !collision && len(prefix)+len(base) <= limit {
+		return prefix + base, nil
+	}
+
+	// Two different names can have the same first few hundred bytes.
+	// Disambiguate a shortened name even on the first attempt.
+	suffix, err := randomSuffix()
+	if err != nil {
+		return "", err
+	}
+	suffix = "-" + suffix
+	room := limit - len(prefix) - len(suffix)
+	if len(base) <= room {
+		return prefix + base + suffix, nil
+	}
+
+	// Keep the extension usable. A dotfile or an extension that is
+	// itself too long gets the same treatment as a name without one.
+	ext := path.Ext(base)
+	if len(ext) >= room || ext == "." {
+		ext = ""
+	}
+	cut := room - len(ext)
+	for cut > 0 && !utf8.RuneStart(base[cut]) {
+		cut--
+	}
+	return prefix + base[:cut] + suffix + ext, nil
 }
 
 // Write stores src at p, following the write protocol:
@@ -586,17 +636,9 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 		return nil, contentError(p, err)
 	}
 
-	// 3. Pin the current version in the trash. The target keeps existing.
-	if err = f.linkToTrash(ctx, user, p, domain); err != nil {
-		return nil, err
-	}
-
-	// 4. One atomic rename.
-	resp, _, err = f.do(ctx, user, &wire.Request{Op: wire.OpRename, Path: tmp, Path2: p})
-	if err != nil {
-		return nil, err
-	}
-	if err = errnoOf("rename", p, resp.Errno); err != nil {
+	// 3 and 4. Pin the previous version and replace it in one helper
+	// request. No writer needs to wait for another's upload or fsync.
+	if err = f.publish(ctx, user, p, domain, path.Base(tmp)); err != nil {
 		return nil, err
 	}
 
@@ -621,43 +663,50 @@ func (f *FS) discard(ctx context.Context, user, tmp string) {
 	_ = f.unlink(ctx, user, tmp)
 }
 
-// linkToTrash hard-links the current version of p into its domain's trash.
-//
-// The link is attempted unconditionally rather than after a stat: checking first
-// leaves a window in which the file appears, and it would then be overwritten
-// with no copy kept. An absent target is simply nothing to preserve.
-func (f *FS) linkToTrash(ctx context.Context, user, p, domain string) error {
+// publish retries only when the helper confirms it made no change. A
+// collision needs a fresh trash name. A busy lock needs only a short wait;
+// unlike an upload, that wait has a limit even if the client stays.
+func (f *FS) publish(ctx context.Context, user, p, domain, tmp string) error {
 	trash, err := f.ensureTrash(ctx, user, domain)
 	if err != nil {
 		return err
 	}
-
-	// A second overwrite within the same second would collide; the suffix makes
-	// the name unique without losing the timestamp's readability.
-	name := f.trashName(p)
-	for attempt := 0; ; attempt++ {
+	name, err := f.trashName(p, false)
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	wait := time.Millisecond
+	collisions := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		resp, _, err := f.do(ctx, user, &wire.Request{
-			Op: wire.OpLink, Path: p, Path2: path.Join(trash, name),
+			Op: wire.OpPublish, Path: p, Path2: path.Join(trash, name), Name: tmp,
 		})
 		if err != nil {
 			return err
 		}
-		switch unix.Errno(resp.Errno) {
-		case 0:
-			return nil
-		case unix.ENOENT:
-			return nil // no current version: nothing to keep
-		case unix.EEXIST:
-			if attempt >= 8 {
-				return errnoOf("link", name, resp.Errno)
-			}
-			suffix, err := randomSuffix()
+		if resp.Has&wire.HasMore == 0 {
+			return errnoOf("publish", p, resp.Errno)
+		}
+		switch {
+		case resp.Errno == uint32(unix.EEXIST) && collisions < 8:
+			collisions++
+			name, err = f.trashName(p, true)
 			if err != nil {
 				return err
 			}
-			name = f.trashName(p) + "-" + suffix
+		case resp.Errno == uint32(unix.EWOULDBLOCK) && time.Now().Before(deadline):
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
+			wait = min(wait*2, 50*time.Millisecond)
 		default:
-			return errnoOf("link", p, resp.Errno)
+			return errnoOf("publish", p, resp.Errno)
 		}
 	}
 }
@@ -738,11 +787,13 @@ func (f *FS) Remove(ctx context.Context, user, p string) error {
 // whose answer to last-write-wins is "the previous version is in the trash",
 // the trash quietly eating a version is the one failure that is not allowed.
 //
-// The overwrite path (linkToTrash) has always retried on a collision. This is
-// the same loop; it was missing here because rename does not report one.
+// As on the overwrite path, a collision gets a fresh name.
 func (f *FS) moveToTrash(ctx context.Context, user, p, trash string) error {
-	name := f.trashName(p)
 	for attempt := 0; ; attempt++ {
+		name, err := f.trashName(p, attempt != 0)
+		if err != nil {
+			return err
+		}
 		resp, _, err := f.do(ctx, user, &wire.Request{
 			Op: wire.OpRename, Path: p, Path2: path.Join(trash, name),
 			Flags: unix.RENAME_NOREPLACE,
@@ -757,11 +808,6 @@ func (f *FS) moveToTrash(ctx context.Context, user, p, trash string) error {
 			if attempt >= 8 {
 				return errnoOf("remove", p, resp.Errno)
 			}
-			suffix, err := randomSuffix()
-			if err != nil {
-				return err
-			}
-			name = f.trashName(p) + "-" + suffix
 		case unix.EINVAL:
 			// The filesystem does not know the flag. Refusing the delete is the
 			// only honest answer left: falling back to a plain rename would be

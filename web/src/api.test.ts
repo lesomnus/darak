@@ -1,13 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
-
-// api.ts is written for Vite, which finds './types' without its extension.
-registerHooks({
-  resolve: (specifier, context, next) =>
-    next(specifier === './types' ? './types.ts' : specifier, context),
-})
-const { api } = await import('./api.ts')
+import { api } from './api.ts'
 
 /** What a form shows, which is the error's message, for an answer. The sign-in's,
  *  where nothing else is said. */
@@ -51,4 +44,25 @@ test('a wrong current password is said to be that, and an ended session that one
     '지금 쓰는 비밀번호가 맞지 않습니다.',
   )
   assert.equal(await told(401, { error: 'session expired' }, change), '로그인이 필요합니다.')
+})
+
+test('restore asks for one move under the chosen name and requires a 204', async () => {
+  const real = globalThis.fetch
+  const source = 'teams/design/.trash/old #1%.txt'
+  const dir = 'teams/design/회의 자료'
+  const name = '보고서.txt'
+  const calls: string[] = []
+  globalThis.fetch = async (url, init) => {
+    calls.push(`${init?.method} ${url}`)
+    assert.deepEqual(JSON.parse(String(init?.body)), { dir, name })
+    return new Response(null, { status: 204 })
+  }
+  try {
+    await api.restore(source, dir, name)
+    assert.deepEqual(calls, ['POST /api/restore/teams/design/.trash/old%20%231%25.txt'])
+    globalThis.fetch = async () => new Response('<!doctype html>')
+    await assert.rejects(api.restore(source, dir, name), /복원 결과/)
+  } finally {
+    globalThis.fetch = real
+  }
 })

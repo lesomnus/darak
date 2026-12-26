@@ -22,7 +22,7 @@ import {
   type TeamsView,
   type TeamWhoami,
   type ShareLink,
-} from './types'
+} from './types.ts'
 
 /**
  * Builds a URL for a path inside the served tree.
@@ -226,7 +226,8 @@ export const api = {
 
   remove: (path: string) => request<void>(filesUrl(path), { method: 'DELETE' }),
 
-  mkdir: (path: string) => request<void>(dirsUrl(path), { method: 'POST' }),
+  mkdir: (path: string, signal?: AbortSignal) =>
+    request<void>(dirsUrl(path), { method: 'POST', signal }),
 
   /**
    * Rename in place. `name` is a bare new basename; the server keeps the file in
@@ -244,6 +245,14 @@ export const api = {
    */
   move: (path: string, dir: string) =>
     request<void>(moveUrl(path), { method: 'POST', body: { dir } }),
+
+  /** Restore from the trash in one move, even when the name also changes. */
+  restore: async (path: string, dir: string, name: string): Promise<void> => {
+    const url = '/api/restore/' + path.split('/').map(encodeURIComponent).join('/')
+    const res = await send(url, { method: 'POST', body: { dir, name } })
+    // An older deployment might answer an unknown URL with the app's HTML.
+    if (res.status !== 204) throw new Error('서버에서 복원 결과를 확인하지 못했습니다.')
+  },
 
   /**
    * Walks below `path` and yields the names that match, as they are found.
@@ -362,8 +371,8 @@ export const api = {
    * whether the file carries a POSIX ACL that narrowing the mode could hide.
    * `acl` is not derivable from the listing — it is not in the mode bits.
    */
-  modeInfo: (path: string) =>
-    request<{ mode: string; dir: boolean; acl: boolean }>(modeUrl(path)),
+  modeInfo: (path: string, signal?: AbortSignal) =>
+    request<{ mode: string; dir: boolean; acl: boolean }>(modeUrl(path), { signal }),
 
   adminUsers: (signal?: AbortSignal) => request<Inventory>('/api/admin/users', { signal }),
 

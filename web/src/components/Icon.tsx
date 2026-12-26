@@ -29,6 +29,7 @@ export type IconName =
   | 'home'
   | 'team'
   | 'trash'
+  | 'restore'
   | 'link'
   | 'upload'
   | 'download'
@@ -90,6 +91,7 @@ export function Icon({ name, size = 20, className, ...rest }: Props) {
 }
 
 const PATHS: Record<IconName, ReactNode> = {
+  restore: <path d="M4 4v6h6M4 10a8.5 8.5 0 1 1 1.5 8M12 8v5l3 2" />,
   folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
   pencil: <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" />,
   list: <path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01" />,
