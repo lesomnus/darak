@@ -244,10 +244,11 @@ way first — the obvious way to keep a copy — leaves a window where the name 
 not exist at all, and a reader landing in it gets `ENOENT` rather than either
 version.
 
-There is no lock manager. Concurrent writers are last-write-wins, which is only
-reasonable because losing work is always undoable: the replaced version is in the
-trash, and so is anything deleted. That guarantee covers the web path only —
-SMB writes in place, and the people who mount it are the ones who chose to.
+Concurrent web uploads can stream in parallel. The helper holds an exclusive
+`flock` on the parent directory just for the link and rename. That lets the
+last write win while keeping each version it replaces in the trash, even when
+two users write through separate helpers. SMB writes in place and takes no
+part in this protocol.
 
 A `PUT` may carry `If-Match` to say which version it means to replace, and is
 answered 412 if the file is another one by now. The web editor does, and asks
