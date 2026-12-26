@@ -22,7 +22,7 @@ import {
   type TeamsView,
   type TeamWhoami,
   type ShareLink,
-} from './types'
+} from './types.ts'
 
 /**
  * Builds a URL for a path inside the served tree.
@@ -226,7 +226,8 @@ export const api = {
 
   remove: (path: string) => request<void>(filesUrl(path), { method: 'DELETE' }),
 
-  mkdir: (path: string) => request<void>(dirsUrl(path), { method: 'POST' }),
+  mkdir: (path: string, signal?: AbortSignal) =>
+    request<void>(dirsUrl(path), { method: 'POST', signal }),
 
   /**
    * Rename in place. `name` is a bare new basename; the server keeps the file in
@@ -362,8 +363,8 @@ export const api = {
    * whether the file carries a POSIX ACL that narrowing the mode could hide.
    * `acl` is not derivable from the listing — it is not in the mode bits.
    */
-  modeInfo: (path: string) =>
-    request<{ mode: string; dir: boolean; acl: boolean }>(modeUrl(path)),
+  modeInfo: (path: string, signal?: AbortSignal) =>
+    request<{ mode: string; dir: boolean; acl: boolean }>(modeUrl(path), { signal }),
 
   adminUsers: (signal?: AbortSignal) => request<Inventory>('/api/admin/users', { signal }),
 

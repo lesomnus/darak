@@ -1,14 +1,12 @@
-import { api, uploadFile } from '../api'
-import { ApiError } from '../types'
-import type { UploadPlan } from './uploadPlan'
-
-// Sending a plan built by ./uploadPlan. Kept apart from it so the planning,
-// which is pure, can be tested under Node without a browser or a server.
+import { api, uploadFile } from '../api.ts'
+import { ApiError } from '../types.ts'
+import type { UploadPlan } from './uploadPlan.ts'
 
 export interface UploadProgress {
-  /** Bytes sent across every file so far. */
+  /** Bytes sent across every file so far. Includes partial transfers. */
   sent: number
   total: number
+  /** Files dealt with, including failures and files below a failed folder. */
   filesDone: number
   filesTotal: number
   /** What is being sent right now, for the status line. */
@@ -24,6 +22,7 @@ export interface UploadFailure {
 // file does not hold up the small ones behind it; more than this mostly adds
 // contention on the same disk and the same uplink.
 const CONCURRENCY = 3
+const server = { mkdir: api.mkdir, modeInfo: api.modeInfo, uploadFile }
 
 /**
  * Sends a plan into `base`. Directories first, in order; then files, a few at a
@@ -38,72 +37,89 @@ export async function runUpload(
   plan: UploadPlan,
   onProgress: (p: UploadProgress) => void,
   signal: AbortSignal,
+  target = server,
 ): Promise<UploadFailure[]> {
   const failures: UploadFailure[] = []
   const failedDirs = new Set<string>()
   const total = plan.files.reduce((n, f) => n + f.file.size, 0)
-  const sentBy = new Map<string, number>()
+  let sent = 0
   let filesDone = 0
-  let current = ''
-  const report = () => {
-    let sent = 0
-    for (const v of sentBy.values()) sent += v
+  const report = (current: string) => {
     onProgress({ sent, total, filesDone, filesTotal: plan.files.length, current })
+  }
+
+  // Only report the first folder we couldn't make, once for the whole subtree.
+  const blocked = (rel: string) => {
+    if (failedDirs.size === 0) return false
+    for (let i = rel.indexOf('/'); i >= 0; i = rel.indexOf('/', i + 1)) {
+      if (failedDirs.has(rel.slice(0, i))) return true
+    }
+    return false
+  }
+
+  async function ensureDir(path: string) {
+    try {
+      await target.mkdir(path, signal)
+    } catch (e) {
+      if (signal.aborted || !(e instanceof ApiError && e.status === 409)) throw e
+      // A file gets the same 409 as a folder. Check just its type without
+      // downloading its contents — an empty folder has no later PUT to fail.
+      if (!(await target.modeInfo(path, signal)).dir) {
+        throw new Error('같은 이름의 파일이 있어 폴더를 만들 수 없습니다.')
+      }
+    }
   }
 
   for (const dir of plan.dirs) {
     if (signal.aborted) return failures
-    current = dir + '/'
-    report()
+    if (blocked(dir)) continue
+    report(dir + '/')
     try {
-      await api.mkdir(`${base}/${dir}`)
+      await ensureDir(`${base}/${dir}`)
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) continue
+      if (signal.aborted) return failures
       failedDirs.add(dir)
       failures.push({ rel: dir + '/', message: messageOf(e) })
     }
   }
 
-  // A file under a folder that could not be made would only fail again, once
-  // per file; it is reported under the folder instead.
-  const blocked = (rel: string) => {
-    const parts = rel.split('/')
-    for (let i = 1; i < parts.length; i++) if (failedDirs.has(parts.slice(0, i).join('/'))) return true
-    return false
-  }
-  const queue = plan.files.filter((f) => {
-    if (!blocked(f.rel)) return true
-    filesDone++
-    return false
-  })
-
+  // Take one item before yielding, without shifting the rest of a large queue.
+  let next = 0
   async function worker() {
-    for (;;) {
-      const item = queue.shift()
-      if (!item || signal.aborted) return
-      current = item.rel
-      report()
-      try {
-        await uploadFile(
-          `${base}/${item.rel}`,
-          item.file,
-          (n) => {
-            sentBy.set(item.rel, n)
-            report()
-          },
-          signal,
-        )
-      } catch (e) {
-        if (signal.aborted) return
-        sentBy.set(item.rel, item.file.size) // so the bar still reaches the end
-        failures.push({ rel: item.rel, message: messageOf(e) })
+    while (!signal.aborted) {
+      const item = plan.files[next++]
+      if (!item) return
+      const { rel, file } = item
+      if (!blocked(rel)) {
+        // XHR reports a cumulative count per request. Only the difference is
+        // new, even when the final byte count comes again on load.
+        let loaded = 0
+        report(rel)
+        try {
+          await target.uploadFile(
+            `${base}/${rel}`,
+            file,
+            (n) => {
+              sent += n - loaded
+              loaded = n
+              report(rel)
+            },
+            signal,
+          )
+          // A success accounts for the whole body even if the final progress
+          // event was missing. For a failure only the reported bytes count.
+          sent += file.size - loaded
+        } catch (e) {
+          if (signal.aborted) return
+          failures.push({ rel, message: messageOf(e) })
+        }
       }
       filesDone++
-      report()
+      report(rel)
     }
   }
 
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, worker))
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, plan.files.length) }, worker))
   return failures
 }
 
