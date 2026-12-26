@@ -1,13 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
-
-// api.ts is written for Vite, which finds './types' without its extension.
-registerHooks({
-  resolve: (specifier, context, next) =>
-    next(specifier === './types' ? './types.ts' : specifier, context),
-})
-const { api } = await import('./api.ts')
+import { api } from './api.ts'
 
 /** What a form shows, which is the error's message, for an answer. The sign-in's,
  *  where nothing else is said. */
