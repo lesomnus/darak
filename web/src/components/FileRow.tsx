@@ -34,6 +34,7 @@ export function FileRow({
   onToggleFavourite,
   onChmod,
   onRename,
+  onRestore,
   onMove,
 }: {
   row: Row
@@ -57,6 +58,7 @@ export function FileRow({
   onToggleFavourite: () => void
   onChmod: () => void
   onRename: () => void
+  onRestore?: () => void
   /** Move `from` into a directory `toDir`. Absent where a move cannot land here
    *  (an anonymous or read-only listing, the trash); when present, this row is a
    *  drag source, and a directory row is also a drop target. */
@@ -238,6 +240,12 @@ export function FileRow({
                 // the row; without this the row's own handler fires on the way.
                 onClick={(ev) => ev.stopPropagation()}
               >
+                {onRestore && (
+                  <Menu.Item className="menu-item" onSelect={onRestore}>
+                    <Icon name="restore" size={18} />
+                    복원
+                  </Menu.Item>
+                )}
                 {!entry.dir && (
                   <>
                     <Menu.Item className="menu-item" onSelect={onOpen}>
@@ -280,9 +288,6 @@ export function FileRow({
                 <Menu.Separator className="menu-sep" />
                 <Menu.Item className="menu-item danger" onSelect={onDelete}>
                   <Icon name="trash" size={18} />
-                  {/* Inside the trash there is nowhere further to move
-                      something, so the same action really deletes -- and says
-                      so. */}
                   {inTrash ? '완전히 지우기' : '휴지통으로 보내기'}
                 </Menu.Item>
               </Menu.Content>

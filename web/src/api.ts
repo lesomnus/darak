@@ -246,6 +246,14 @@ export const api = {
   move: (path: string, dir: string) =>
     request<void>(moveUrl(path), { method: 'POST', body: { dir } }),
 
+  /** Restore from the trash in one move, even when the name also changes. */
+  restore: async (path: string, dir: string, name: string): Promise<void> => {
+    const url = '/api/restore/' + path.split('/').map(encodeURIComponent).join('/')
+    const res = await send(url, { method: 'POST', body: { dir, name } })
+    // An older deployment might answer an unknown URL with the app's HTML.
+    if (res.status !== 204) throw new Error('서버에서 복원 결과를 확인하지 못했습니다.')
+  },
+
   /**
    * Walks below `path` and yields the names that match, as they are found.
    *

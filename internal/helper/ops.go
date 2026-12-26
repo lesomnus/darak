@@ -97,7 +97,7 @@ func (h *Helper) openLeased(rel string, flags uint64) (int, error) {
 	return unix.Open(procFD(pin), how, 0)
 }
 
-// openBeneath is the one place a path from a request reaches the kernel.
+// openBeneath resolves a file relative to the served root.
 func (h *Helper) openBeneath(rel string, flags uint64, mode uint64) (int, error) {
 	if rel == "" {
 		rel = "."
@@ -138,11 +138,24 @@ func split(rel string) (dir, base string, err error) {
 // not one of them: it follows a link in the final component, to wherever the
 // link points. Changing a mode therefore goes through chmodFD instead.
 func (h *Helper) resolveParent(rel string) (dirfd int, base string, err error) {
+	return h.parentWith(rel, 0)
+}
+
+// A restore or a permanent deletion depends on where the name sits. A link
+// in place of the trash, for example, would make a live file look deleted.
+func (h *Helper) directParent(rel string) (int, string, error) {
+	return h.parentWith(rel, unix.RESOLVE_NO_SYMLINKS)
+}
+
+func (h *Helper) parentWith(rel string, extra uint64) (dirfd int, base string, err error) {
 	dir, base, err := split(rel)
 	if err != nil {
 		return -1, "", err
 	}
-	fd, err := h.resolve(dir, unix.O_PATH|unix.O_DIRECTORY, 0)
+	fd, err := unix.Openat2(h.rootFD, dir, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: resolveFlags | extra,
+	})
 	if err != nil {
 		return -1, "", err
 	}
@@ -252,12 +265,17 @@ func (h *Helper) dispatch(req *wire.Request) (*wire.Response, int) {
 		return h.purge(req)
 
 	case wire.OpRename, wire.OpLink:
-		oldfd, oldbase, err := h.resolveParent(req.Path)
+		parent, flags := h.resolveParent, req.Flags
+		if req.Op == wire.OpRename && flags&wire.FlagNoSymlinkParents != 0 {
+			parent = h.directParent
+			flags &^= wire.FlagNoSymlinkParents
+		}
+		oldfd, oldbase, err := parent(req.Path)
 		if err != nil {
 			return fail(req.ID, err)
 		}
 		defer unix.Close(oldfd)
-		newfd, newbase, err := h.resolveParent(req.Path2)
+		newfd, newbase, err := parent(req.Path2)
 		if err != nil {
 			return fail(req.ID, err)
 		}
@@ -272,7 +290,7 @@ func (h *Helper) dispatch(req *wire.Request) (*wire.Response, int) {
 			}
 			return ok(req.ID)
 		}
-		if err := unix.Renameat2(oldfd, oldbase, newfd, newbase, uint(req.Flags)); err != nil {
+		if err := unix.Renameat2(oldfd, oldbase, newfd, newbase, uint(flags)); err != nil {
 			return fail(req.ID, err)
 		}
 		return ok(req.ID)

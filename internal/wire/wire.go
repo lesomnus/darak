@@ -93,6 +93,9 @@ const (
 	// fstatat itself — which would be a path-based call, and so a check the
 	// kernel would run against root instead of the user.
 	FlagWithStat uint32 = 1 << 1
+	// FlagNoSymlinkParents asks RENAME to follow no link on the way to either
+	// parent. The helper strips this bit before passing flags to renameat2.
+	FlagNoSymlinkParents uint32 = 1 << 31
 )
 
 // Request is one operation. It is a single flat message for every op: a control

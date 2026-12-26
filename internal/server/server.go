@@ -297,6 +297,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/dirs/", s.keyed(writing, s.handleMkdir))
 	mux.HandleFunc("POST /api/rename/", s.keyed(writing, s.handleRename))
 	mux.HandleFunc("POST /api/move/", s.keyed(writing, s.handleMove))
+	mux.HandleFunc("POST /api/restore/", s.keyed(writing, s.handleRestore))
 	mux.HandleFunc("GET /api/mode/", s.authedOrAnon(s.handleModeInfo))
 	// Changing a mode is an ownership act, not a file op: kept to signed-in users
 	// so an anonymous visitor cannot re-permission a public folder's contents.
@@ -1058,6 +1059,38 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// handleRestore leaves the choice of both name and directory to the person
+// restoring the item. The name in the trash does not say where it came from.
+func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
+	p := requestPath(r, "/api/restore/")
+	var body struct {
+		Dir  string `json:"dir"`
+		Name string `json:"name"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	if !validRenameName(path.Base(p)) || body.Dir == "" || strings.ContainsRune(body.Dir, 0) {
+		writeError(w, http.StatusBadRequest, "휴지통 항목과 복원할 폴더를 선택해 주세요.")
+		return
+	}
+	if !validRenameName(body.Name) {
+		writeError(w, http.StatusBadRequest, "복원할 이름을 확인해 주세요. 이름은 255바이트까지 쓸 수 있습니다.")
+		return
+	}
+	// Do not clean a path into a different choice. Restore checks both paths
+	// against the actual domain, including a share's own trash.
+	err := s.cfg.FS.Restore(r.Context(), userOf(r), p, body.Dir+"/"+body.Name)
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, unix.EEXIST):
+		keyError(w, http.StatusConflict, "restore-name-taken", "같은 이름이 이미 있습니다. 다른 이름을 입력해 주세요.")
+	default:
+		writeFSError(w, err)
+	}
+}
+
 // validRenameName reports whether s is a single path component safe to rename
 // to: a non-empty basename, not a directory dot-name, with no separator or NUL,
 // and not a hidden partial-upload name. A slash (or "..") would let a rename
@@ -1292,7 +1325,7 @@ func writeFSError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "something in it is mounted from elsewhere")
 	case unix.ELOOP:
 		// Links that lead round in a circle, or any link at all on the way to
-		// something that is to be removed for good.
+		// something that is to be removed for good or restored.
 		keyError(w, http.StatusBadRequest, "through-a-link", "the path goes through a link")
 	case unix.EXDEV:
 		// RESOLVE_BENEATH answers this way when a path would leave the root.

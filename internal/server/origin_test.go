@@ -150,6 +150,7 @@ func TestAFileIsNotChangedForAnotherOrigin(t *testing.T) {
 	for _, tt := range []struct{ method, target, body string }{
 		{"POST", "/api/rename/homes/alice/f.txt", `{"name":"g.txt"}`},
 		{"POST", "/api/move/homes/alice/f.txt", `{"dir":"homes/alice/d"}`},
+		{"POST", "/api/restore/homes/alice/.trash/old", `{"dir":"homes/alice","name":"old"}`},
 		{"DELETE", "/api/files/homes/alice/f.txt", ""},
 		{"PUT", "/api/files/homes/alice/f.txt", "overwritten"},
 	} {

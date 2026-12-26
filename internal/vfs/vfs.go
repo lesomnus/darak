@@ -414,6 +414,17 @@ func (f *FS) Chmod(ctx context.Context, user, p string, mode uint32) error {
 // (that would open it to another team) or out of one (that would take it from
 // them) — and the root of a share cannot be moved at all; see ErrShareRoot.
 func (f *FS) Move(ctx context.Context, user, from, to string) error {
+	return f.move(ctx, user, from, to, false)
+}
+
+// Restore moves a direct child of the domain's trash back into that domain.
+// A single rename picks both the new name and directory, so a collision
+// leaves the item in the trash under its old name.
+func (f *FS) Restore(ctx context.Context, user, from, to string) error {
+	return f.move(ctx, user, from, to, true)
+}
+
+func (f *FS) move(ctx context.Context, user, from, to string, restore bool) error {
 	fromDomain, err := f.domainRoot(ctx, from)
 	if err != nil {
 		return err
@@ -428,8 +439,17 @@ func (f *FS) Move(ctx context.Context, user, from, to string) error {
 	if fromDomain != toDomain {
 		return fmt.Errorf("%w: %q is in %q, %q is in %q", ErrCrossDomain, from, fromDomain, to, toDomain)
 	}
+	flags := uint32(unix.RENAME_NOREPLACE)
+	if restore {
+		trash := path.Join(fromDomain, TrashDir)
+		if path.Clean(from) != from || path.Dir(from) != trash ||
+			path.Clean(to) != to || to == trash || strings.HasPrefix(to, trash+"/") {
+			return &Errno{Op: "restore", Path: from, Err: unix.EINVAL}
+		}
+		flags |= wire.FlagNoSymlinkParents
+	}
 	resp, _, err := f.do(ctx, user, &wire.Request{
-		Op: wire.OpRename, Path: from, Path2: to, Flags: unix.RENAME_NOREPLACE,
+		Op: wire.OpRename, Path: from, Path2: to, Flags: flags,
 	})
 	if err != nil {
 		return err

@@ -196,6 +196,7 @@ func TestAKeyDoesNoMoreThanItWasGiven(t *testing.T) {
 		{"POST", "/api/dirs/homes/alice/d", ""},
 		{"POST", "/api/rename/homes/alice/a.txt", `{"name":"b"}`},
 		{"POST", "/api/move/homes/alice/a.txt", `{"dir":"homes/alice/d"}`},
+		{"POST", "/api/restore/homes/alice/.trash/a.txt", `{"dir":"homes/alice","name":"a.txt"}`},
 	} {
 		rec := h.with(tt.method, tt.target, "Bearer rt_read", tt.body, nil)
 		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Header().Get("WWW-Authenticate"), "insufficient_scope") {
@@ -289,6 +290,7 @@ func TestTheRoutesAKeyOpens(t *testing.T) {
 		"GET /api/whoami reading", "GET /api/files/ reading", "GET /api/search/ reading",
 		"PUT /api/files/ writing", "DELETE /api/files/ writing",
 		"POST /api/dirs/ writing", "POST /api/rename/ writing", "POST /api/move/ writing",
+		"POST /api/restore/ writing",
 		"DELETE /api/keys/this being",
 	}
 	slices.Sort(keyed)

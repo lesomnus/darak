@@ -14,6 +14,7 @@ import { DeepResults } from './DeepResults'
 import { FileRow, type Row } from './FileRow'
 import { ViewControls } from './ViewControls'
 import { ModeDialog } from './ModeDialog'
+import { RestoreDialog } from './RestoreDialog'
 import { PreviewModal } from './PreviewModal'
 import { previewable, toPreviewFile } from '../preview/registry'
 import { useDialogs } from '../lib/dialogs'
@@ -69,6 +70,7 @@ export function Browser({
   const uploadAbort = useRef<AbortController | null>(null)
   const [dragging, setDragging] = useState(false)
   const [chmodding, setChmodding] = useState<{ path: string; entry: Entry } | null>(null)
+  const [restoring, setRestoring] = useState<Entry | null>(null)
   const [previewing, setPreviewing] = useState<{ path: string; entry: Entry } | null>(null)
 
   // Sorted once per listing (or when the sort choice changes) rather than once
@@ -202,6 +204,7 @@ export function Browser({
     listings.open(path)
     setEntries(null)
     setDomain(null)
+    setRestoring(null)
     // Opening a directory puts you at ITS top. Without this the window keeps
     // whatever offset the previous listing was scrolled to, which with
     // windowing means arriving in the middle of a list you have not seen the
@@ -372,6 +375,7 @@ export function Browser({
         onToggleFavourite={() => onToggleFavourite(child)}
         onChmod={() => setChmodding({ path: child, entry })}
         onRename={() => void rename(entry)}
+        onRestore={inTrash && listedDomain ? () => setRestoring(entry) : undefined}
         // Drag a row onto a folder to move it there. Only offered where a write
         // could succeed (inside a permission domain, not the trash); the kernel
         // still has the final say on the drop.
@@ -616,6 +620,15 @@ export function Browser({
           path={previewing.path}
           entry={previewing.entry}
           onClose={() => setPreviewing(null)}
+          onError={onError}
+        />
+      )}
+      {restoring && inTrash && listedDomain && (
+        <RestoreDialog
+          entry={restoring}
+          domain={listedDomain}
+          onClose={() => setRestoring(null)}
+          onDone={() => void reload()}
           onError={onError}
         />
       )}
