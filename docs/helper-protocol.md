@@ -57,7 +57,7 @@ openat2(rootfd, rel, &{ .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS })
 
 FIFO 를 그냥 열면 반대쪽이 나타날 때까지 `openat2` 가 돌아오지 않는다. 서버의 요청은 context 로 끝나도 헬퍼의 고루틴은 남고, 그 헬퍼는 종료도 하지 못한다. 이 프로토콜로는 FIFO 를 만들 수 없지만 셸로는 만들 수 있다.
 
-그래서 `O_PATH` 가 아닌 모든 열기(`OPEN`·`SETXATTR`·`GETXATTR`·`READDIR`)는 `O_NONBLOCK` 을 붙여 연 뒤 `fstat` 으로 확인한다. 일반 파일과 디렉터리가 아니면(FIFO·소켓·장치) `EOPNOTSUPP` 다. 통과한 fd 에서는 `O_NONBLOCK` 을 다시 떼므로, 서버가 받는 것은 보통의 블로킹 fd 다.
+그래서 `O_PATH` 가 아닌 모든 열기(`OPEN`·`SETXATTR`·`GETXATTR`·`READDIR`·`PUBLISH`)는 `O_NONBLOCK` 을 붙여 연 뒤 `fstat` 으로 확인한다. 일반 파일과 디렉터리가 아니면(FIFO·소켓·장치) `EOPNOTSUPP` 다. 통과한 fd 에서는 `O_NONBLOCK` 을 다시 떼므로, 서버가 받는 것은 보통의 블로킹 fd 다.
 
 다른 프로세스(Samba, NFS 서버)가 lease 를 쥔 파일은 `O_NONBLOCK` 이면 `EAGAIN` 으로 실패한다. 이때는 inode 를 `O_PATH` 로 붙들어 일반 파일임을 확인한 뒤 `/proc/self/fd/N` 으로 다시 열어, 보통의 open 처럼 lease 가 풀리기를 기다린다.
 
@@ -68,7 +68,7 @@ FIFO 를 그냥 열면 반대쪽이 나타날 때까지 `openat2` 가 돌아오�
 따라서 이 연산들은 두 단계로 처리한다.
 
 1. 경로를 `dir` + `base` 로 쪼갠다. `base` 가 `""`·`.`·`..` 이거나 `/` 를 포함하면 거부.
-2. `dir` 을 `openat2(RESOLVE_BENEATH, O_PATH|O_DIRECTORY)` 로 연 dirfd 를 얻고, 그 dirfd 와 `base` 로 `*at()` 을 호출한다.
+2. `dir` 을 `openat2(RESOLVE_BENEATH, O_PATH|O_DIRECTORY)` 로 연 dirfd 를 얻고, 그 dirfd 와 `base` 로 `*at()` 을 호출한다. `PUBLISH` 가 잠글 폴더는 `O_RDONLY|O_DIRECTORY` 로 연다.
 
 `base` 는 단일 컴포넌트이므로 `*at()` 이 해석할 여지가 없고, dirfd 는 이미 커널이 루트 안임을 보장한 것이다.
 
@@ -99,8 +99,8 @@ FIFO 를 그냥 열면 반대쪽이 나타날 때까지 `openat2` 가 돌아오�
 | `flags` | u32 | open flags / rename flags / 옵션 비트 |
 | `mode` | u32 | 생성 mode. `umask(0)` 이므로 그대로 적용된다 |
 | `path` | string | root dirfd 기준 상대 경로 |
-| `path2` | string | `RENAME`/`LINK` 의 목적지 |
-| `name` | string | xattr 이름 |
+| `path2` | string | `RENAME`/`LINK` 의 목적지, `PUBLISH` 의 이전 판본 보관 경로 |
+| `name` | string | xattr 이름, `READDIR` 의 커서, `PUBLISH` 의 임시 파일명 |
 | `value` | bytes | xattr 값 |
 
 ### 응답
@@ -127,8 +127,9 @@ FIFO 를 그냥 열면 반대쪽이 나타날 때까지 `openat2` 가 돌아오�
 | `MKDIR` | `path`, `mode` | — | 부모 dirfd + base |
 | `UNLINK` | `path` | — | 〃 |
 | `RMDIR` | `path` | — | 〃 |
-| `RENAME` | `path`, `path2`, `flags` | — | `renameat2`. `RENAME_NOREPLACE` 등 |
-| `LINK` | `path`, `path2` | — | 휴지통 규약이 쓴다 |
+| `RENAME` | `path`, `path2`, `flags` | — | `renameat2`. 복원 시 비트 31을 켜면 양쪽 부모 경로를 `RESOLVE_NO_SYMLINKS` 로 열고 이 비트는 syscall 전에 뺀다 |
+| `LINK` | `path`, `path2` | — | 하드링크 하나를 만든다 |
+| `PUBLISH` | `path`, `path2`, `name` | 재시도 가능할 때 "더 있음" 비트 | 이전 판본을 보관하고 임시 파일을 원자적으로 공개한다 |
 | `STAT` | `path`, `flags` | stat | `flags` 비트 0 = 심볼릭 링크를 따라가지 않음 |
 | `CHMOD` | `path`, `mode` | — | `O_PATH` + `/proc/self/fd/N` (§3). 심볼릭 링크는 `EOPNOTSUPP` |
 | `SETXATTR` | `path`, `name`, `value` | — | |
@@ -138,6 +139,14 @@ FIFO 를 그냥 열면 반대쪽이 나타날 때까지 `openat2` 가 돌아오�
 `FSTAT` 은 없다. 서버는 자기가 들고 있는 fd 에 `fstat` 을 직접 호출할 수 있고, 그것은 fd 연산이므로 불변식을 깨지 않는다.
 
 `READDIR` 이 따로 있는 이유: 서버가 dirfd 를 받아 `getdents` 까지는 할 수 있지만, 각 엔트리의 stat 은 `fstatat(dirfd, name)` 이 되어 **경로 기반 호출**이다. 목록 화면은 항목마다 크기·수정시각이 필요하므로([nas-design §8](../nas-design.md)), 그 조합을 헬퍼 안에서 한 번에 끝낸다. 왕복도 N+1 회에서 1 회로 준다.
+
+### PUBLISH
+
+업로드와 임시 파일의 `fsync` 가 끝나면 헬퍼가 `path` 의 부모 디렉터리에 `flock(LOCK_EX | LOCK_NB)` 을 건다. 그 안에서 `path` 의 기존 판본을 `path2` 로 하드링크한 뒤 같은 디렉터리의 임시 파일 `name` 을 `path` 로 한 번에 바꾼다. 기존 판본이 없을 때는 `RENAME_NOREPLACE` 로 뒤늦게 생긴 파일을 보호한다. `name` 은 경로 구분자가 없는 이름 하나만 받는다.
+
+이 두 동작 동안만 잠근다. 호출자가 응답을 기다리다 떠나도 헬퍼는 교체 시도가 끝나야 잠금을 푼다. 여러 서버에서 같은 폴더를 쓰려면 디렉터리 잠금이 서버 간에도 공유되어야 한다. SMB 직접 쓰기는 이 잠금을 쓰지 않는다.
+
+변경 없이 재시도할 수 있을 때만 `HasMore` 를 함께 보낸다. 잠금 경합(`EWOULDBLOCK`)이면 서버가 요청 취소를 확인하면서 약 5초까지 재시도한다. 보관할 이름이 겹쳤으면(`EEXIST`) 새 이름으로 다시 보낸다.
 
 ### PURGE
 
@@ -150,7 +159,7 @@ FIFO 를 그냥 열면 반대쪽이 나타날 때까지 `openat2` 가 돌아오�
 보장하는 것:
 
 - **링크를 따라가지 않는다.** 하위 디렉터리는 `openat2(dirfd, name, O_DIRECTORY|O_NOFOLLOW, RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS|RESOLVE_NO_XDEV)` 로 연다. 심볼릭 링크는 링크 자체를 지운다. 목록에서는 디렉터리였는데 열 때 다른 것이 되어 있으면 그것을 지운다.
-- **받은 경로에도 링크가 있으면 안 된다.** 중간에 하나라도 있으면 파일이든 폴더든 지우지 않고 `ELOOP` 다. 다른 오퍼레이션은 루트 안을 가리키는 링크를 허용한다. 여기서는 서버가 경로를 읽고 휴지통이라고 판단했으므로, 링크가 끼면 판단한 곳과 지우는 곳이 달라진다. 팀 폴더의 `.trash` 는 팀원이면 누구나 링크로 바꿔 놓을 수 있다.
+- **받은 경로에도 링크가 있으면 안 된다.** 중간에 하나라도 있으면 파일이든 폴더든 지우지 않고 `ELOOP` 다. 복원을 위한 `RENAME` 의 부모 경로도 이 제한을 받는다. 여기서는 서버가 경로를 읽고 휴지통이라고 판단했으므로, 링크가 끼면 판단한 곳과 지우는 곳이 달라진다. 팀 폴더의 `.trash` 는 팀원이면 누구나 링크로 바꿔 놓을 수 있다.
 - **마운트를 넘지 않는다.** 만나면 거기서 멈추고 `EBUSY` 다. 그때까지 지운 것은 돌아오지 않는다. `st_dev` 비교만으로는 부족하다. 다른 팀과 공유하는 폴더는 같은 파일시스템의 bind mount 라서 `st_dev` 가 같다. 마운트 없이 `st_dev` 가 다른 경우(btrfs 서브볼륨)도 같은 답이다.
 - **사용자의 권한으로 지운다.** 지울 수 없는 것이 있으면 나머지를 다 지운 뒤 그 이유(`EACCES`·`EPERM` 등)로 답한다. 폴더는 그것과 함께 남는다.
 - **fd 를 65개까지만 쓴다.** 깊은 트리에서는 위쪽 디렉터리를 닫아 두었다가 돌아올 때 폴더에서부터 이름으로 다시 내려간다. `..` 는 쓰지 않는다. 디렉터리가 옮겨졌으면 옮겨진 곳으로 가기 때문이다. 스택은 고루틴 스택이 아니라 슬라이스다.
@@ -177,4 +186,4 @@ FIFO 를 그냥 열면 반대쪽이 나타날 때까지 `openat2` 가 돌아오�
 
 - **인가 판단.** 전부 커널이 한다. 헬퍼는 경로를 열려고 시도하고 결과를 그대로 돌려줄 뿐이다.
 - **경로 정규화.** `RESOLVE_BENEATH` 가 판단한다. 문자열을 손보지 않는다.
-- **쓰기 규약.** 임시 파일 → `fsync` → `link` → `rename` 순서는 [nas-design §6](../nas-design.md) 이 정하고 서버가 오퍼레이션을 조합해 구현한다. 헬퍼는 각 단계를 제공할 뿐 순서를 강제하지 않는다.
+- **휴지통 위치와 이름 선택.** [쓰기 규약](../nas-design.md) 에 따라 서버가 권한 도메인과 보관할 이름을 정한다. 헬퍼는 `PUBLISH` 에 지정된 경로에 이전 판본을 보관한다.

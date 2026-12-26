@@ -329,6 +329,60 @@ func (f doerFunc) Do(ctx context.Context, user string, req *wire.Request) (*wire
 	return f(ctx, user, req)
 }
 
+func TestPublishLockCanBeRetriedOrCancelled(t *testing.T) {
+	for _, cancelWait := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", cancelWait), func(t *testing.T) {
+			fs, root := newFS(t)
+			const dir = "homes/alice"
+			const p = dir + "/f"
+			if err := os.WriteFile(filepath.Join(root, p), []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			lock, err := os.Open(filepath.Join(root, dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			under := fs.Pool
+			attempts := 0
+			fs.Pool = doerFunc(func(ctx context.Context, user string, req *wire.Request) (*wire.Response, *os.File, error) {
+				resp, file, err := under.Do(ctx, user, req)
+				if req.Op == wire.OpPublish {
+					attempts++
+					if attempts == 1 {
+						if err != nil || resp.Errno != uint32(unix.EWOULDBLOCK) {
+							t.Fatalf("first publish = %+v, %v, want a busy lock", resp, err)
+						}
+						if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+							t.Fatal(err)
+						}
+						if cancelWait {
+							cancel()
+						}
+					}
+				}
+				return resp, file, err
+			})
+			_, err = fs.Write(ctx, "alice", p, strings.NewReader("new"), 0o600)
+			names := trashOf(t, root, dir)
+			if cancelWait {
+				if !errors.Is(err, context.Canceled) || attempts != 1 || len(names) != 0 || read(t, root, p) != "old" {
+					t.Errorf("cancel: err=%v, attempts=%d, trash=%v", err, attempts, names)
+				}
+			} else if err != nil || attempts != 2 || len(names) != 1 || read(t, root, p) != "new" ||
+				read(t, root, path.Join(dir, TrashDir, names[0])) != "old" {
+				t.Errorf("retry: err=%v, attempts=%d, trash=%v", err, attempts, names)
+			}
+			assertNoTempFiles(t, root, dir)
+		})
+	}
+}
+
 // A disk that fills up while the content is being copied is the kernel's verdict
 // as much as one that refuses the create, and has to reach the caller as one.
 // It comes from the descriptor and not from the helper, so nothing had put it in

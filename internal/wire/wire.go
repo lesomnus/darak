@@ -49,7 +49,11 @@ const (
 	// asked for, which is one place: vfs.FS.Remove.
 	OpPurge
 
-	opMax = OpPurge
+	// OpPublish replaces Path with the temporary file named by Name in
+	// the same directory, first linking the previous version at Path2.
+	OpPublish
+
+	opMax = OpPublish
 )
 
 var opNames = [...]string{
@@ -65,6 +69,7 @@ var opNames = [...]string{
 	OpGetXattr: "GETXATTR",
 	OpReadDir:  "READDIR",
 	OpPurge:    "PURGE",
+	OpPublish:  "PUBLISH",
 }
 
 func (o Op) String() string {
@@ -99,8 +104,8 @@ type Request struct {
 	Flags uint32
 	Mode  uint32
 	Path  string
-	Path2 string // RENAME and LINK destination
-	Name  string // xattr name; READDIR resume cursor
+	Path2 string // RENAME and LINK destination; PUBLISH backup
+	Name  string // xattr name; READDIR resume cursor; PUBLISH temp basename
 	Value []byte // xattr value
 }
 
@@ -140,6 +145,9 @@ const (
 	//
 	// From PURGE it means that the tree is not gone yet. Resume by asking the
 	// same again; there is no cursor, because what is left is the tree.
+	//
+	// From PUBLISH it marks the two errors safe to retry, with nothing
+	// changed: the directory lock was busy or the backup name was taken.
 	HasMore uint8 = 1 << 3
 	// HasValue means a byte string follows — the value read by GETXATTR. It is
 	// distinct from "the value is empty": an xattr can hold zero bytes, and the

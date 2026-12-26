@@ -42,6 +42,10 @@ type Helper struct {
 	// opening, if set, runs in purge between finding a directory and opening
 	// it, so a test can put something else under the name exactly there.
 	opening func(name string)
+
+	// publishing lets a test schedule a second writer at the point
+	// between linking the previous version and publishing the new one.
+	publishing func()
 }
 
 // New builds a Helper serving root over the socket in sock.

@@ -245,6 +245,9 @@ func (h *Helper) dispatch(req *wire.Request) (*wire.Response, int) {
 		}
 		return ok(req.ID)
 
+	case wire.OpPublish:
+		return h.publish(req)
+
 	case wire.OpPurge:
 		return h.purge(req)
 

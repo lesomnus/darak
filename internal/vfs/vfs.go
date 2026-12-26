@@ -616,17 +616,9 @@ func (f *FS) Write(ctx context.Context, user, p string, src io.Reader, mode uint
 		return nil, contentError(p, err)
 	}
 
-	// 3. Pin the current version in the trash. The target keeps existing.
-	if err = f.linkToTrash(ctx, user, p, domain); err != nil {
-		return nil, err
-	}
-
-	// 4. One atomic rename.
-	resp, _, err = f.do(ctx, user, &wire.Request{Op: wire.OpRename, Path: tmp, Path2: p})
-	if err != nil {
-		return nil, err
-	}
-	if err = errnoOf("rename", p, resp.Errno); err != nil {
+	// 3 and 4. Pin the previous version and replace it in one helper
+	// request. No writer needs to wait for another's upload or fsync.
+	if err = f.publish(ctx, user, p, domain, path.Base(tmp)); err != nil {
 		return nil, err
 	}
 
@@ -651,41 +643,50 @@ func (f *FS) discard(ctx context.Context, user, tmp string) {
 	_ = f.unlink(ctx, user, tmp)
 }
 
-// linkToTrash hard-links the current version of p into its domain's trash.
-//
-// The link is attempted unconditionally rather than after a stat: checking first
-// leaves a window in which the file appears, and it would then be overwritten
-// with no copy kept. An absent target is simply nothing to preserve.
-func (f *FS) linkToTrash(ctx context.Context, user, p, domain string) error {
+// publish retries only when the helper confirms it made no change. A
+// collision needs a fresh trash name. A busy lock needs only a short wait;
+// unlike an upload, that wait has a limit even if the client stays.
+func (f *FS) publish(ctx context.Context, user, p, domain, tmp string) error {
 	trash, err := f.ensureTrash(ctx, user, domain)
 	if err != nil {
 		return err
 	}
-
-	// A second overwrite within the same second would collide; the suffix makes
-	// the name unique without losing the timestamp's readability.
-	for attempt := 0; ; attempt++ {
-		name, err := f.trashName(p, attempt != 0)
-		if err != nil {
+	name, err := f.trashName(p, false)
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	wait := time.Millisecond
+	collisions := 0
+	for {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		resp, _, err := f.do(ctx, user, &wire.Request{
-			Op: wire.OpLink, Path: p, Path2: path.Join(trash, name),
+			Op: wire.OpPublish, Path: p, Path2: path.Join(trash, name), Name: tmp,
 		})
 		if err != nil {
 			return err
 		}
-		switch unix.Errno(resp.Errno) {
-		case 0:
-			return nil
-		case unix.ENOENT:
-			return nil // no current version: nothing to keep
-		case unix.EEXIST:
-			if attempt >= 8 {
-				return errnoOf("link", name, resp.Errno)
+		if resp.Has&wire.HasMore == 0 {
+			return errnoOf("publish", p, resp.Errno)
+		}
+		switch {
+		case resp.Errno == uint32(unix.EEXIST) && collisions < 8:
+			collisions++
+			name, err = f.trashName(p, true)
+			if err != nil {
+				return err
 			}
+		case resp.Errno == uint32(unix.EWOULDBLOCK) && time.Now().Before(deadline):
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
+			wait = min(wait*2, 50*time.Millisecond)
 		default:
-			return errnoOf("link", p, resp.Errno)
+			return errnoOf("publish", p, resp.Errno)
 		}
 	}
 }
@@ -766,8 +767,7 @@ func (f *FS) Remove(ctx context.Context, user, p string) error {
 // whose answer to last-write-wins is "the previous version is in the trash",
 // the trash quietly eating a version is the one failure that is not allowed.
 //
-// The overwrite path (linkToTrash) has always retried on a collision. This is
-// the same loop; it was missing here because rename does not report one.
+// As on the overwrite path, a collision gets a fresh name.
 func (f *FS) moveToTrash(ctx context.Context, user, p, trash string) error {
 	for attempt := 0; ; attempt++ {
 		name, err := f.trashName(p, attempt != 0)
