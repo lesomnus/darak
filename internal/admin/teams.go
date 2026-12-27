@@ -124,6 +124,9 @@ type DeclaredGroup struct {
 	// Shares are this group's subdirectories mounted, read-write, inside other
 	// groups' folders. See shares.go.
 	Shares []DeclaredShare `json:"shares,omitempty"`
+	// Folders are this group's subfolders that another group owns and writes.
+	// See folders.go.
+	Folders []DeclaredFolder `json:"folders,omitempty"`
 	// All is a hint that this is an `all` group (every active user, or a profile
 	// cohort). Its concrete membership is already resolved into Members by
 	// `usersync roster`, so this is informational only — the access and panel logic

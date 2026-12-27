@@ -20,7 +20,7 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/darak ./cmd/darak \
 #
 # Follows USERSYNC_PIN in deploy/prod/Dockerfile: bump the two together.
 FROM golang:1.27-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS usersync
-ARG USERSYNC_VERSION=35fa7185e4af28c39b1cf7c374a7c2bec3174177
+ARG USERSYNC_VERSION=8202142ae6692270fdbd470185992b84b1ba5f00
 RUN CGO_ENABLED=0 go install -trimpath github.com/lesomnus/usersync@${USERSYNC_VERSION}
 
 # The interface, as in deploy/prod.

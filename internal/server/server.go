@@ -1233,8 +1233,8 @@ func writeFSError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, vfs.ErrShareRoot):
 		writeError(w, http.StatusConflict,
-			"다른 팀과 공유 중인 폴더(또는 그것을 담은 폴더)는 옮기거나 지울 수 없습니다. "+
-				"공유를 끝내려면 관리자에게 요청하세요.")
+			"다른 팀과 공유 중이거나 다른 팀이 쓰도록 지정된 폴더(또는 그것을 담은 폴더)는 옮기거나 지울 수 없습니다. "+
+				"바꾸려면 관리자에게 요청하세요.")
 		return
 	case errors.Is(err, vfs.ErrNoDomain):
 		writeError(w, http.StatusForbidden, "not inside somebody's folder or a team's")

@@ -59,11 +59,16 @@
 # 35fa718 adds users[].sso_subject (usersync#44), which `usersync roster` prints
 # and internal/admin/ledger.go reads: whose an account is, where the roster says
 # (darak#59). The key is strict, so it has to be known here first as well.
+# 8202142 adds groups[].folders (usersync#54): a subfolder of an open team
+# folder that another group owns, which internal/admin/folders.go reads to give
+# each one its own trash (darak#94). Same reason again: this pod has to know the
+# key before a roster uses it. It also stops an anonymous SMB share forcing its
+# group on everyone connected (usersync#55), which is the file server's side.
 #
 # To build with another one, pass USERSYNC_VERSION rather than editing this: it
 # is an argument of its own so that passing it EMPTY, which is what a blank line
 # in deploy/prod/.env does, still means this pin and not "no version at all".
-ARG USERSYNC_PIN=35fa7185e4af28c39b1cf7c374a7c2bec3174177
+ARG USERSYNC_PIN=8202142ae6692270fdbd470185992b84b1ba5f00
 
 # The images below are pinned the same way, to what their tag was when somebody
 # last looked: a tag is moved by whoever publishes it. The digest is that of the
