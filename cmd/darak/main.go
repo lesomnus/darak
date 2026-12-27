@@ -416,8 +416,10 @@ func realMain() error {
 		fs.Reroute = adm.ReroutePath
 		// A share is a read-write mount of one team's subdirectory in another
 		// team's folder. Both ends are permission domains of their own, so the
-		// trash stays on the near side of the mount boundary.
-		fs.Shares = adm.ShareRoots
+		// trash stays on the near side of the mount boundary. So is a folder the
+		// roster gives to another team where it is: its group is not the team's
+		// around it, so that team's trash is not theirs to put anything in.
+		fs.Shares = adm.DomainRoots
 	}
 	if acts != nil {
 		fs.Record = func(ctx context.Context, user, action, p, to string) {

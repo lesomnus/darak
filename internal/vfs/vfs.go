@@ -152,9 +152,16 @@ type FS struct {
 	// trash, and what the other team deleted stays with the folder's owner when
 	// the share ends.
 	//
+	// A folder the roster gives to another team where it is (usersync#54) is
+	// listed too. No mount is involved, but its group is not the team's around
+	// it, and neither is the trash of the folder around it: a delete or an
+	// overwrite inside it by one of its own group would be refused there, so
+	// it keeps its own.
+	//
 	// Like Reroute it decides nothing: a root missing here makes a delete fail at
-	// the mount boundary (EXDEV), and a stale one puts a trash in a folder the
-	// same people could already write.
+	// the mount boundary (EXDEV) or at a trash that is not the user's (EACCES),
+	// and a stale one puts a trash in a folder the same people could already
+	// write.
 	Shares func(ctx context.Context) []string
 }
 
