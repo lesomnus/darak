@@ -38,7 +38,7 @@ services:
   # resolve to the same file. The engine listens without TLS, but only on that
   # shared network, which nothing outside the two containers is on.
   docker:
-    image: docker:29-dind
+    image: docker:29-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
 
     privileged: true
     network_mode: "service:dev"
