@@ -89,7 +89,7 @@ target "app" {
     "org.opencontainers.image.source"      = "https://github.com/lesomnus/darak",
     "org.opencontainers.image.revision"    = "${BUILD_HASH}",
     "org.opencontainers.image.version"     = "${APP_VERSION}",
-    "org.opencontainers.image.licenses"    = "MIT",
+    "org.opencontainers.image.licenses"    = "Apache-2.0",
   }
 
   tags = [
